@@ -666,6 +666,16 @@ impl PowerGrid {
         super::lmpf::prepare(slf, py, backend)
     }
 
+    /// Prepare an isolated bordered Schur-complement Q-limit and coordinated RVC study.
+    #[pyo3(signature = (remote_groups=None))]
+    fn prepare_qlim(
+        slf: Py<Self>,
+        py: Python<'_>,
+        remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+    ) -> PyResult<super::qlim::Study> {
+        super::qlim::prepare(slf, py, remote_groups)
+    }
+
     /// Trace a PV curve by scaling all current net injections together.
     #[pyo3(signature = (*, tol=1e-6, step0=0.2, step_max=1.0, step_min=1e-3, step_grow=1.3, step_shrink=0.5, max_corr_iter=10, max_points=300, base_max_iter=100))]
     #[allow(clippy::too_many_arguments)]
@@ -1783,6 +1793,10 @@ impl PowerGrid {
         dict.set_item("vm_min_pu", vm_min.into_pyarray(py))?;
         dict.set_item("vm_max_pu", vm_max.into_pyarray(py))?;
         Ok(dict)
+    }
+
+    pub(crate) fn mark_post_process_dirty(&mut self) {
+        self.post_process_dirty = true;
     }
 
     fn get_bus_results_impl<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
