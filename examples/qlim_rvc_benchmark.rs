@@ -26,7 +26,6 @@ struct PyQlimCase {
     zip_path: String,
     sn_mva: f64,
     n_bus: usize,
-    n_gen: usize,
     unconstrained_vm_pu: Vec<f64>,
     pandapower_scipy: PyBackendResult,
     pandapower_ls2g: PyBackendResult,
@@ -34,11 +33,7 @@ struct PyQlimCase {
 
 #[derive(Deserialize)]
 struct PyBackendResult {
-    converged: bool,
     median_ms: Option<f64>,
-    n_qmax: usize,
-    n_qmin: usize,
-    error: Option<String>,
     vm_pu: Option<Vec<f64>>,
 }
 
@@ -72,10 +67,8 @@ struct PyRvcMember {
 struct PyRvcBackendResult {
     converged: bool,
     median_ms: Option<f64>,
-    pf_calls: usize,
     v_targets: Vec<f64>,
     q_members: Vec<Vec<f64>>,
-    error: Option<String>,
     vm_pu: Option<Vec<f64>>,
 }
 
