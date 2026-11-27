@@ -102,7 +102,10 @@ struct RustQlimCaseOut {
     schur_bidi_error: Option<String>,
     schur_oneway_converged: bool,
     schur_oneway_max_dv_vs_pp: Option<f64>,
-    timings_ms: [f64; 4], // assemble, factor, resolve, schur
+    schur_bidi_promoted: usize,
+    schur_no_promote_median_ms: Option<f64>,
+    schur_promote_vs_nopromote_max_dv: Option<f64>,
+    timings_ms: [f64; 5], // assemble, factor, resolve, schur, promote
 }
 
 #[derive(Serialize)]
@@ -281,15 +284,51 @@ fn main() {
             _ => None,
         };
 
+        // Also benchmark pure Schur without promotion (for exact parity & crossover check)
+        let mut no_prom_med = None;
+        let mut prom_diff = None;
+        if rep.promoted_buses > 0 && rep.converged {
+            let opts_no_prom = QlimOptions {
+                enable_adaptive_promotion: false,
+                ..opts_bidi
+            };
+            let mut np_times = Vec::new();
+            let mut last_np = None;
+            for r in 0..=2 {
+                let t0 = Instant::now();
+                let r_np = prepared.run(opts_no_prom).expect("no_prom run failed");
+                let dt = t0.elapsed().as_secs_f64() * 1e3;
+                if r > 0 && r_np.converged {
+                    np_times.push(dt);
+                }
+                last_np = Some(r_np);
+            }
+            if !np_times.is_empty() {
+                no_prom_med = Some(median(&mut np_times));
+            }
+            if let Some(r_np) = last_np {
+                if r_np.converged {
+                    prom_diff = Some(
+                        rep.voltage
+                            .iter()
+                            .zip(r_np.voltage.iter())
+                            .map(|(a, b)| (a.norm() - b.norm()).abs())
+                            .fold(0.0_f64, f64::max),
+                    );
+                }
+            }
+        }
+
         let tm = [
             rep.timings.assemble.as_secs_f64() * 1e3,
             rep.timings.factor.as_secs_f64() * 1e3,
             rep.timings.resolve.as_secs_f64() * 1e3,
             rep.timings.schur.as_secs_f64() * 1e3,
+            rep.timings.promote.as_secs_f64() * 1e3,
         ];
 
         println!(
-            "{:17} | un_dV={:<9} | leg={:<8} (ok={:<5}) | schur={:<8} (ok={:<5}, it={:2}, Q+={:3}/Q-={:2}, kmax={:3}, dV_pp={:<9}, res={:.2e}) | pp={:<7} ls2g={:<7}",
+            "{:17} | un_dV={:<9} | leg={:<8} (ok={:<5}) | schur={:<8} (ok={:<5}, it={:2}, prom={:3}, kmax={:3}, res_cnt={:3}, Q+={:3}/Q-={:2}, dV_pp={:<9}, res={:.2e}) | pp={:<7} ls2g={:<7}",
             case.name,
             dv_un.map(|x| format!("{x:.2e}")).unwrap_or("-".into()),
             legacy_med.map(|x| format!("{x:.2}ms")).unwrap_or("FAIL".into()),
@@ -297,9 +336,11 @@ fn main() {
             schur_med.map(|x| format!("{x:.2}ms")).unwrap_or("FAIL".into()),
             rep.converged,
             rep.iterations,
+            rep.promoted_buses,
+            rep.max_border_size,
+            rep.extra_resolves,
             n_qmax,
             n_qmin,
-            rep.max_border_size,
             schur_dv_pp.map(|x| format!("{x:.2e}")).unwrap_or("-".into()),
             rep.max_residual,
             case.pandapower_scipy
@@ -311,6 +352,12 @@ fn main() {
                 .map(|x| format!("{x:.1}ms"))
                 .unwrap_or("FAIL".into()),
         );
+        if rep.promoted_buses > 0 {
+            println!(
+                "   -> promoted {} buses: phases=[asm {:.2}, fac {:.2}, res {:.2}, sch {:.2}, prom {:.2}] ms | no_prom={:?} ms | max|dV|_prom_vs_noprom={:?}",
+                rep.promoted_buses, tm[0], tm[1], tm[2], tm[3], tm[4], no_prom_med, prom_diff
+            );
+        }
         if !rep.converged {
             println!("   -> schur_bidi error: {:?}", rep.error);
         }
@@ -337,6 +384,9 @@ fn main() {
             schur_bidi_error: rep.error.clone(),
             schur_oneway_converged: rep_oneway.converged,
             schur_oneway_max_dv_vs_pp: oneway_dv_pp,
+            schur_bidi_promoted: rep.promoted_buses,
+            schur_no_promote_median_ms: no_prom_med,
+            schur_promote_vs_nopromote_max_dv: prom_diff,
             timings_ms: tm,
         });
     }

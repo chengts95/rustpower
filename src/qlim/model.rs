@@ -78,6 +78,18 @@ pub struct QlimOptions {
     pub schur_damping: f64,
     /// Use batched multi-RHS triangular solves (`Solve::resolve_multi`) for `J0 * Z = U`.
     pub use_multi_rhs: bool,
+    /// Target L2/L3 cache strip size (bytes) for cache-blocked multi-RHS solves
+    /// `b(n0) = clip(floor(M_strip / (8 * n0)), 4, 64)`.
+    pub multi_rhs_strip_bytes: usize,
+    /// Enable adaptive one-shot private re-partitioning when active local Q-limited
+    /// PV buses exceed `k*(n0) = min(promote_k_cap, floor(promote_z_budget_bytes / (8 * n0)))`.
+    /// Any promoted bus that subsequently releases back to PV is handled seamlessly
+    /// via a 1-nonzero RVC-style border port without another symbolic rebuild.
+    pub enable_adaptive_promotion: bool,
+    /// Upper cap `k_ratio` on pure-Schur local Q-limit border size before private promotion.
+    pub promote_k_cap: usize,
+    /// L3 memory budget `M_budget` (bytes) for the dense sensitivity basis `Z`.
+    pub promote_z_budget_bytes: usize,
 }
 
 impl Default for QlimOptions {
@@ -91,11 +103,30 @@ impl Default for QlimOptions {
             qlim_activation_tol: 0.5,
             schur_damping: 1e-10,
             use_multi_rhs: true,
+            multi_rhs_strip_bytes: 4 * 1024 * 1024,
+            enable_adaptive_promotion: true,
+            promote_k_cap: 48,
+            promote_z_budget_bytes: 6 * 1024 * 1024,
         }
     }
 }
 
 impl QlimOptions {
+    /// Cache-aware multi-RHS strip width `b(n0) = clip(floor(M_strip / (8 * n0)), 4, 64)`.
+    #[inline]
+    pub fn strip_width(&self, n_state: usize) -> usize {
+        let col_bytes = (8 * n_state).max(1);
+        (self.multi_rhs_strip_bytes / col_bytes).clamp(4, 64)
+    }
+
+    /// Adaptive Schur-vs-promotion crossover `k*(n0) = min(k_ratio, floor(M_budget / (8 * n0)))`.
+    #[inline]
+    pub fn promote_threshold(&self, n_state: usize) -> usize {
+        let col_bytes = (8 * n_state).max(1);
+        self.promote_k_cap
+            .min((self.promote_z_budget_bytes / col_bytes).max(8))
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !self.tol.is_finite() || self.tol <= 0.0 {
             return Err("QlimOptions.tol must be finite and positive".into());
@@ -203,6 +234,9 @@ pub struct QlimTimings {
     pub resolve: Duration,
     /// Time spent assembling `S = C - W^T Z`, dense `k x k` LU, and step recovery.
     pub schur: Duration,
+    /// Time spent in adaptive private re-partitioning (`permute_csc_to_csc_local_sort`,
+    /// `JacobianCache`, `mirror_positions`) when `k_local > k*(n0)`.
+    pub promote: Duration,
 }
 
 /// Result of one bordered Schur-complement Q-limit / remote-voltage solve.
@@ -214,6 +248,9 @@ pub struct QlimReport {
     pub extra_resolves: usize,
     pub max_residual: f64,
     pub max_border_size: usize,
+    /// Number of persistently saturated local PV buses promoted into the private
+    /// PQ partition when `k_local > k*(n0)` (0 when pure Schur stays below threshold).
+    pub promoted_buses: usize,
     /// Converged complex bus voltages in original (physical) bus order.
     pub voltage: DVector<Complex64>,
     /// Final per-bus status in original bus order.
@@ -572,5 +609,95 @@ impl SharedQlimBaseline {
 
     pub fn perm_index(&self, orig_bus: usize) -> usize {
         self.to_perm[orig_bus]
+    }
+
+    /// Build a private re-partitioned baseline where the selected local PV buses
+    /// (`promote_local[i] == true`) are absorbed into the `PQ` partition so their
+    /// voltage magnitudes live directly inside `J0`. Returns the new baseline,
+    /// the promoted bus specs (with updated `perm_bus < npq_new`), and the
+    /// permutation mapping `rel_from[new_perm] = old_perm`.
+    pub(crate) fn with_promoted_local_pvs(
+        &self,
+        promote_local: &[bool],
+    ) -> (SharedQlimBaseline, Vec<LocalPvSpec>, Vec<usize>) {
+        let n_bus = self.y_bus.ncols();
+        let n_active = self.npq + self.npv;
+        let mut old_pq = Vec::with_capacity(self.npq + self.npv);
+        let mut old_pv = Vec::with_capacity(self.npv);
+        for p in 0..self.npq {
+            old_pq.push(p);
+        }
+        for (local_idx, spec) in self.local_pv.iter().enumerate() {
+            if promote_local[local_idx] {
+                old_pq.push(spec.perm_bus);
+            } else {
+                old_pv.push(spec.perm_bus);
+            }
+        }
+        let new_npq = old_pq.len();
+        let new_npv = old_pv.len();
+        let mut rel_from = Vec::with_capacity(n_bus);
+        rel_from.extend_from_slice(&old_pq);
+        rel_from.extend_from_slice(&old_pv);
+        for p in n_active..n_bus {
+            rel_from.push(p);
+        }
+        let mut rel_to = vec![0usize; n_bus];
+        for (new_p, &old_p) in rel_from.iter().enumerate() {
+            rel_to[old_p] = new_p;
+        }
+        let y_new = permute_csc_to_csc_local_sort(&self.y_bus, &rel_from, &rel_to);
+        let mirror_new = mirror_positions(&y_new);
+        let mut s_new = DVector::zeros(n_bus);
+        let mut v_new = DVector::zeros(n_bus);
+        let mut from_new = vec![0usize; n_bus];
+        let mut to_new = vec![0usize; n_bus];
+        for (new_p, &old_p) in rel_from.iter().enumerate() {
+            s_new[new_p] = self.s_bus[old_p];
+            v_new[new_p] = self.v_bus_init[old_p];
+            let orig = self.from_perm[old_p];
+            from_new[new_p] = orig;
+            to_new[orig] = new_p;
+        }
+
+        let mut remaining_local_pv = Vec::with_capacity(new_npv);
+        let mut promoted_specs = Vec::with_capacity(self.npv - new_npv);
+        for (local_idx, spec) in self.local_pv.iter().enumerate() {
+            let mut updated = *spec;
+            updated.perm_bus = rel_to[spec.perm_bus];
+            if promote_local[local_idx] {
+                promoted_specs.push(updated);
+            } else {
+                remaining_local_pv.push(updated);
+            }
+        }
+
+        let remote_new: Vec<PreparedRemoteGroup> = self
+            .remote_groups
+            .iter()
+            .map(|grp| {
+                let mut g = grp.clone();
+                g.target_perm_bus = rel_to[grp.target_perm_bus];
+                for m in &mut g.members {
+                    m.perm_bus = rel_to[m.perm_bus];
+                }
+                g
+            })
+            .collect();
+
+        let promoted_base = SharedQlimBaseline {
+            y_bus: y_new,
+            s_bus: s_new,
+            v_bus_init: v_new,
+            npv: new_npv,
+            npq: new_npq,
+            to_perm: to_new,
+            from_perm: from_new,
+            mirror: mirror_new,
+            sbase: self.sbase,
+            local_pv: remaining_local_pv,
+            remote_groups: remote_new,
+        };
+        (promoted_base, promoted_specs, rel_from)
     }
 }
