@@ -52,7 +52,34 @@ impl PoSolve for FaerSolver {
         self.lu.as_ref().unwrap().solve_in_place(mat_ref);
         Ok(())
     }
+    fn resolve(&mut self, b: &mut [f64]) -> Result<(), &'static str> {
+        let lu = self
+            .lu
+            .as_ref()
+            .ok_or("Faer has no reusable numeric factorization")?;
+        let n = b.len();
+        let mat_ref = MatMut::from_column_major_slice_mut(b, n, 1);
+        lu.solve_in_place(mat_ref);
+        Ok(())
+    }
+    fn resolve_multi(&mut self, b: &mut [f64], nrhs: usize) -> Result<(), &'static str> {
+        if nrhs == 0 {
+            return Ok(());
+        }
+        let lu = self
+            .lu
+            .as_ref()
+            .ok_or("Faer has no reusable numeric factorization")?;
+        if !b.len().is_multiple_of(nrhs) {
+            return Err("Faer multi-RHS buffer length is not divisible by nrhs");
+        }
+        let n = b.len() / nrhs;
+        let mat_ref = MatMut::from_column_major_slice_mut(b, n, nrhs);
+        lu.solve_in_place(mat_ref);
+        Ok(())
+    }
     fn reset(&mut self) {
         self.symbolic = None;
+        self.lu = None;
     }
 }

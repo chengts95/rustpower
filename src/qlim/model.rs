@@ -1,0 +1,576 @@
+//! Data structures and source-World extraction for the bordered Schur-complement
+//! Q-limit and remote voltage control SubApp solver.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use bevy_ecs::prelude::*;
+use nalgebra::DVector;
+use nalgebra_sparse::CscMatrix;
+use num_complex::Complex64;
+
+use crate::basic::{
+    ecs::{
+        elements::*,
+        powerflow::{
+            init::{PVBus, SlackBus},
+            systems::PowerFlowMat,
+        },
+    },
+    jacobian_cache::mirror_positions,
+    sparse::utils::permute_csc_to_csc_local_sort,
+};
+
+/// Reactive-power bounds for a bus or generator, in per-unit on `sbase`.
+#[derive(Clone, Copy, Debug)]
+pub struct BusQLimits {
+    pub min_pu: f64,
+    pub max_pu: f64,
+}
+
+/// One participating generator in a coordinated remote voltage regulation group.
+///
+/// The generator reactive output is parameterized as
+/// `Q_i(lambda) = clip(q0_pu + alpha * lambda, q_min_pu, q_max_pu)`.
+#[derive(Clone, Debug)]
+pub struct RemoteVoltageMember {
+    /// Physical (original) bus matrix index of the generator bus.
+    pub bus_index: usize,
+    /// Positive reactive-power participation factor (normalized across the group).
+    pub alpha: f64,
+    /// Optional reference reactive power in p.u. Clamped into `[q_min_pu, q_max_pu]`.
+    pub q0_pu: Option<f64>,
+    /// Lower reactive limit in p.u.
+    pub q_min_pu: f64,
+    /// Upper reactive limit in p.u.
+    pub q_max_pu: f64,
+}
+
+/// Coordinated remote voltage regulation specification (supports 1 or more generators).
+#[derive(Clone, Debug)]
+pub struct RemoteVoltageGroup {
+    /// Physical (original) bus matrix index of the regulated remote bus.
+    pub target_bus_index: usize,
+    /// Desired target voltage magnitude in p.u.
+    pub v_set_pu: f64,
+    /// Participating generators sharing reactive output for this target bus.
+    pub members: Vec<RemoteVoltageMember>,
+}
+
+/// Solver options for bordered Schur-complement Q-limit and remote voltage control.
+#[derive(Clone, Copy, Debug)]
+pub struct QlimOptions {
+    /// Infinity-norm convergence tolerance for power balance and complementarity residuals.
+    pub tol: f64,
+    /// Maximum outer Newton iterations.
+    pub max_iter: usize,
+    /// Dimensionless scaling factor for the box-MCP `mid` complementarity function.
+    /// For local PV buses, `gamma_g = gamma_scale * max(1.0, |B_gg|)`.
+    pub gamma_scale: f64,
+    /// Enforce local PV generator reactive-power limits (`Qmin <= Q_g <= Qmax`).
+    pub enable_local_qlim: bool,
+    /// Allow previously clamped local PV buses to release back to PV when reactive demand recedes.
+    pub allow_pv_release: bool,
+    /// Activate local PV Q-limit switching once base mismatch `||F0||_inf` drops below this threshold
+    /// (prevents clamping spurious flat-start reactive spikes before angles settle).
+    pub qlim_activation_tol: f64,
+    /// Small regularization added to the dense `k x k` Schur complement only if singular.
+    pub schur_damping: f64,
+    /// Use batched multi-RHS triangular solves (`Solve::resolve_multi`) for `J0 * Z = U`.
+    pub use_multi_rhs: bool,
+}
+
+impl Default for QlimOptions {
+    fn default() -> Self {
+        Self {
+            tol: 1e-6,
+            max_iter: 50,
+            gamma_scale: 1.0,
+            enable_local_qlim: true,
+            allow_pv_release: true,
+            qlim_activation_tol: 0.5,
+            schur_damping: 1e-10,
+            use_multi_rhs: true,
+        }
+    }
+}
+
+impl QlimOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.tol.is_finite() || self.tol <= 0.0 {
+            return Err("QlimOptions.tol must be finite and positive".into());
+        }
+        if self.max_iter == 0 {
+            return Err("QlimOptions.max_iter must be positive".into());
+        }
+        if !self.gamma_scale.is_finite() || self.gamma_scale <= 0.0 {
+            return Err("QlimOptions.gamma_scale must be finite and positive".into());
+        }
+        Ok(())
+    }
+}
+
+/// Per-PV-bus reactive limit metadata in the private permuted bus ordering.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LocalPvSpec {
+    /// Permuted bus index in `npq..n_active`.
+    pub perm_bus: usize,
+    /// Original (merged) bus index.
+    pub orig_bus: usize,
+    pub v_set_pu: f64,
+    pub q_fixed_pu: f64,
+    pub q_min_pu: f64,
+    pub q_max_pu: f64,
+    /// Natural susceptance scale `max(1.0, |Im(Y_kk)|)` for oscillation-free box-MCP switching.
+    pub b_scale: f64,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedRemoteMember {
+    /// Permuted bus index (guaranteed `< npq` in the private baseline).
+    pub perm_bus: usize,
+    pub orig_bus: usize,
+    pub alpha: f64,
+    pub q0_pu: f64,
+    pub q_min_pu: f64,
+    pub q_max_pu: f64,
+}
+
+impl PreparedRemoteMember {
+    #[inline]
+    pub fn q_at(&self, lambda: f64) -> f64 {
+        (self.q0_pu + self.alpha * lambda).clamp(self.q_min_pu, self.q_max_pu)
+    }
+
+    #[inline]
+    pub fn is_unsaturated(&self, lambda: f64, eps: f64) -> bool {
+        let raw = self.q0_pu + self.alpha * lambda;
+        raw > self.q_min_pu + eps && raw < self.q_max_pu - eps
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PreparedRemoteGroup {
+    pub target_perm_bus: usize,
+    pub target_orig_bus: usize,
+    pub v_set_pu: f64,
+    pub members: Vec<PreparedRemoteMember>,
+    pub lambda_min: f64,
+    pub lambda_max: f64,
+    pub b_scale: f64,
+}
+
+/// Final per-bus reactive-control status reported after solving.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BusQStatus {
+    Pq,
+    Pv,
+    QMin,
+    QMax,
+    RemoteControlledGen,
+    Slack,
+}
+
+/// Final status of a coordinated remote voltage regulation group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteGroupStatus {
+    Regulating,
+    AllAtQMin,
+    AllAtQMax,
+    Conflicting,
+}
+
+/// Per-group summary for remote voltage control.
+#[derive(Clone, Debug)]
+pub struct RemoteGroupResult {
+    pub target_bus_index: usize,
+    pub v_set_pu: f64,
+    pub v_actual_pu: f64,
+    pub lambda: f64,
+    pub status: RemoteGroupStatus,
+    /// `(bus_index, q_gen_pu)` for each participating generator.
+    pub member_q_pu: Vec<(usize, f64)>,
+}
+
+/// Per-phase wall-clock timing breakdown of one bordered Schur-complement solve.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QlimTimings {
+    /// Time spent evaluating `S_calc`, `F0`, `J0`, and border `(U, W^T, C)`.
+    pub assemble: Duration,
+    /// Time spent in base `J0` factorization + base RHS solve (`Solve::solve`).
+    pub factor: Duration,
+    /// Time spent in bordered multi-RHS / single-RHS solves (`J0 Z = U`).
+    pub resolve: Duration,
+    /// Time spent assembling `S = C - W^T Z`, dense `k x k` LU, and step recovery.
+    pub schur: Duration,
+}
+
+/// Result of one bordered Schur-complement Q-limit / remote-voltage solve.
+#[derive(Clone, Debug, Default, Resource)]
+pub struct QlimReport {
+    pub converged: bool,
+    pub iterations: usize,
+    pub factorizations: usize,
+    pub extra_resolves: usize,
+    pub max_residual: f64,
+    pub max_border_size: usize,
+    /// Converged complex bus voltages in original (physical) bus order.
+    pub voltage: DVector<Complex64>,
+    /// Final per-bus status in original bus order.
+    pub bus_status: Vec<BusQStatus>,
+    /// Final reactive-power injection (`Im(S_calc) - Q_fixed`, in MVar) in original bus order.
+    pub bus_q_gen_mvar: Vec<f64>,
+    /// Results for every configured remote voltage control group.
+    pub remote_groups: Vec<RemoteGroupResult>,
+    pub timings: QlimTimings,
+    pub elapsed: Duration,
+    pub error: Option<String>,
+}
+
+/// Immutable baseline snapshot extracted from an initialized source [`World`].
+///
+/// The source `World` is never mutated. When remote voltage control groups are
+/// specified, participating generator buses are placed in the PQ partition of this
+/// private baseline so their terminal voltage is free and their reactive injection
+/// enters cleanly as a 1-nonzero border column.
+#[derive(Clone, Resource)]
+pub struct SharedQlimBaseline {
+    pub(crate) y_bus: CscMatrix<Complex64>,
+    pub(crate) s_bus: DVector<Complex64>,
+    pub(crate) v_bus_init: DVector<Complex64>,
+    pub(crate) npv: usize,
+    pub(crate) npq: usize,
+    pub(crate) to_perm: Vec<usize>,
+    pub(crate) from_perm: Vec<usize>,
+    pub(crate) mirror: Vec<usize>,
+    pub(crate) sbase: f64,
+    pub(crate) local_pv: Vec<LocalPvSpec>,
+    pub(crate) remote_groups: Vec<PreparedRemoteGroup>,
+}
+
+impl SharedQlimBaseline {
+    /// Extract an immutable numerical baseline from an initialized source `World`.
+    pub fn from_world(
+        world: &mut World,
+        remote_groups: &[RemoteVoltageGroup],
+    ) -> Result<Self, String> {
+        let base_mat = world
+            .get_resource::<PowerFlowMat>()
+            .ok_or("initialize the power-flow model before preparing QLim SubApp")?
+            .clone();
+        let sbase = world
+            .get_resource::<PFCommonData>()
+            .ok_or("QLim SubApp requires PFCommonData")?
+            .sbase;
+        let node_agg = world.get_resource::<NodeAggRes>().cloned();
+        let merged_index = |i: usize| {
+            node_agg
+                .as_ref()
+                .map_or(i, |a| a.original_to_merged[i])
+        };
+
+        let n_bus = base_mat.v_bus_init.len();
+        let mut bus_limits: Vec<Option<BusQLimits>> = vec![None; n_bus];
+        let mut q_fixed_orig = vec![0.0; n_bus];
+
+        {
+            let mut gen_q = world.query_filtered::<(
+                &TargetBusMatrixIndex,
+                Option<&PQLim>,
+            ), (With<TargetPMW>, With<TargetVmPu>, Without<OutOfService>)>();
+            for (bus, lim) in gen_q.iter(world) {
+                let idx = merged_index(bus.0);
+                if idx >= n_bus {
+                    continue;
+                }
+                let (min_mvar, max_mvar) =
+                    lim.map_or((f64::NEG_INFINITY, f64::INFINITY), |l| (l.q.min, l.q.max));
+                let entry = bus_limits[idx].get_or_insert(BusQLimits {
+                    min_pu: 0.0,
+                    max_pu: 0.0,
+                });
+                entry.min_pu += min_mvar / sbase;
+                entry.max_pu += max_mvar / sbase;
+            }
+        }
+        {
+            let mut inj_q = world.query::<(&BusMatrixIndex, &SBusInjPu)>();
+            for (idx, s) in inj_q.iter(world) {
+                let b = merged_index(idx.0);
+                if b < n_bus {
+                    q_fixed_orig[b] += s.0.im;
+                }
+            }
+        }
+
+        // Validate remote groups and collect participating original bus indices.
+        let mut remote_gen_buses = HashSet::new();
+        let mut seen_targets = HashSet::new();
+        for (g_idx, grp) in remote_groups.iter().enumerate() {
+            if grp.members.is_empty() {
+                return Err(format!("remote voltage group {g_idx} has no members"));
+            }
+            if !grp.v_set_pu.is_finite() || grp.v_set_pu <= 0.0 {
+                return Err(format!(
+                    "remote voltage group {g_idx} has invalid v_set_pu={}",
+                    grp.v_set_pu
+                ));
+            }
+            let target = merged_index(grp.target_bus_index);
+            if target >= n_bus {
+                return Err(format!(
+                    "remote voltage group {g_idx} target bus {target} out of range ({n_bus})"
+                ));
+            }
+            if !seen_targets.insert(target) {
+                return Err(format!(
+                    "conflicting remote voltage control groups regulating the same bus {target}"
+                ));
+            }
+            let alpha_sum: f64 = grp.members.iter().map(|m| m.alpha).sum();
+            if !alpha_sum.is_finite() || alpha_sum <= 0.0 {
+                return Err(format!(
+                    "remote voltage group {g_idx} participation factors must sum to a positive value"
+                ));
+            }
+            for m in &grp.members {
+                if !m.alpha.is_finite() || m.alpha <= 0.0 {
+                    return Err(format!(
+                        "remote voltage group {g_idx} member {} has non-positive alpha={}",
+                        m.bus_index, m.alpha
+                    ));
+                }
+                if m.q_min_pu > m.q_max_pu {
+                    return Err(format!(
+                        "remote voltage group {g_idx} member {} has q_min_pu > q_max_pu",
+                        m.bus_index
+                    ));
+                }
+                let mb = merged_index(m.bus_index);
+                if mb >= n_bus {
+                    return Err(format!(
+                        "remote voltage group {g_idx} member bus {mb} out of range ({n_bus})"
+                    ));
+                }
+                if !remote_gen_buses.insert(mb) {
+                    return Err(format!(
+                        "generator bus {mb} cannot participate in multiple remote voltage groups"
+                    ));
+                }
+            }
+        }
+
+        // Determine if we need a private bus re-partition (only when a remote-control
+        // generator bus was originally in the PV partition of base_mat).
+        let base_n_active = base_mat.npq + base_mat.npv;
+        let need_repartition = remote_gen_buses
+            .iter()
+            .any(|&orig| base_mat.to_perm[orig] >= base_mat.npq);
+
+        // Verify none of the remote generators or targets are slack buses.
+        for &orig in &remote_gen_buses {
+            if base_mat.to_perm[orig] >= base_n_active {
+                return Err(format!(
+                    "slack bus {orig} cannot be used as a remote voltage control generator"
+                ));
+            }
+        }
+        for grp in remote_groups {
+            let target = merged_index(grp.target_bus_index);
+            if base_mat.to_perm[target] >= base_n_active {
+                return Err(format!(
+                    "slack bus {target} cannot be regulated by a remote voltage control group"
+                ));
+            }
+        }
+
+        let (y_bus, s_bus, v_bus_init, npq, npv, to_perm, from_perm) = if !need_repartition {
+            (
+                base_mat.y_bus,
+                base_mat.s_bus,
+                base_mat.v_bus_init,
+                base_mat.npq,
+                base_mat.npv,
+                base_mat.to_perm,
+                base_mat.from_perm,
+            )
+        } else {
+            // Re-partition privately on top of base_mat's permuted Ybus:
+            // move remote_gen_buses into the PQ block while preserving relative order.
+            let mut old_pq = Vec::with_capacity(base_mat.npq + remote_gen_buses.len());
+            let mut old_pv = Vec::with_capacity(base_mat.npv);
+            let mut old_slack = Vec::with_capacity(n_bus - base_n_active);
+            for p in 0..base_mat.npq {
+                old_pq.push(p);
+            }
+            for p in base_mat.npq..base_n_active {
+                let orig = base_mat.from_perm[p];
+                if remote_gen_buses.contains(&orig) {
+                    old_pq.push(p);
+                } else {
+                    old_pv.push(p);
+                }
+            }
+            for p in base_n_active..n_bus {
+                old_slack.push(p);
+            }
+            let new_npq = old_pq.len();
+            let new_npv = old_pv.len();
+            let mut rel_from = Vec::with_capacity(n_bus);
+            rel_from.extend_from_slice(&old_pq);
+            rel_from.extend_from_slice(&old_pv);
+            rel_from.extend_from_slice(&old_slack);
+            let mut rel_to = vec![0usize; n_bus];
+            for (new_p, &old_p) in rel_from.iter().enumerate() {
+                rel_to[old_p] = new_p;
+            }
+            let y_new = permute_csc_to_csc_local_sort(&base_mat.y_bus, &rel_from, &rel_to);
+            let mut s_new = DVector::zeros(n_bus);
+            let mut v_new = DVector::zeros(n_bus);
+            let mut from_new = vec![0usize; n_bus];
+            let mut to_new = vec![0usize; n_bus];
+            for (new_p, &old_p) in rel_from.iter().enumerate() {
+                s_new[new_p] = base_mat.s_bus[old_p];
+                v_new[new_p] = base_mat.v_bus_init[old_p];
+                let orig = base_mat.from_perm[old_p];
+                from_new[new_p] = orig;
+                to_new[orig] = new_p;
+            }
+            (y_new, s_new, v_new, new_npq, new_npv, to_new, from_new)
+        };
+
+        // Check that no remote voltage group targets a fixed (local) PV bus.
+        for grp in remote_groups {
+            let target = merged_index(grp.target_bus_index);
+            let target_perm = to_perm[target];
+            if target_perm >= npq && target_perm < npq + npv {
+                return Err(format!(
+                    "remote voltage control target bus {target} is already a local PV bus (conflicting voltage control)"
+                ));
+            }
+        }
+
+        let mirror = mirror_positions(&y_bus);
+
+        // Extract diagonal susceptance scale for every bus from Ybus.
+        let diag_b_of = |perm_bus: usize| -> f64 {
+            let cp = y_bus.col_offsets();
+            let ri = y_bus.row_indices();
+            let vals = y_bus.values();
+            for p in cp[perm_bus]..cp[perm_bus + 1] {
+                if ri[p] == perm_bus {
+                    return vals[p].im.abs().max(1.0);
+                }
+            }
+            1.0
+        };
+
+        // Build local PV specs for perm indices in `npq..npq+npv`.
+        let n_active = npq + npv;
+        let mut local_pv = Vec::with_capacity(npv);
+        for perm_bus in npq..n_active {
+            let orig_bus = from_perm[perm_bus];
+            let lim = bus_limits[orig_bus].unwrap_or(BusQLimits {
+                min_pu: f64::NEG_INFINITY,
+                max_pu: f64::INFINITY,
+            });
+            local_pv.push(LocalPvSpec {
+                perm_bus,
+                orig_bus,
+                v_set_pu: v_bus_init[perm_bus].norm(),
+                q_fixed_pu: q_fixed_orig[orig_bus],
+                q_min_pu: lim.min_pu,
+                q_max_pu: lim.max_pu,
+                b_scale: diag_b_of(perm_bus),
+            });
+        }
+
+        // Build normalized remote voltage groups.
+        let mut prepared_remote = Vec::with_capacity(remote_groups.len());
+        let mut s_bus = s_bus;
+        for grp in remote_groups {
+            let target_orig = merged_index(grp.target_bus_index);
+            let target_perm = to_perm[target_orig];
+            let alpha_sum: f64 = grp.members.iter().map(|m| m.alpha).sum();
+            let mut members = Vec::with_capacity(grp.members.len());
+            let mut lambda_min = f64::INFINITY;
+            let mut lambda_max = f64::NEG_INFINITY;
+            for m in &grp.members {
+                let orig = merged_index(m.bus_index);
+                let perm = to_perm[orig];
+                // Ensure the base fixed Q injection at participating generator bus
+                // does not double-count any initial generator Q.
+                s_bus[perm].im = q_fixed_orig[orig];
+                let alpha = m.alpha / alpha_sum;
+                let default_q0 = if m.q_min_pu.is_finite() && m.q_max_pu.is_finite() {
+                    0.5 * (m.q_min_pu + m.q_max_pu)
+                } else {
+                    0.0
+                };
+                let q0_pu = m.q0_pu.unwrap_or(default_q0).clamp(m.q_min_pu, m.q_max_pu);
+                let l_min = if m.q_min_pu.is_finite() {
+                    (m.q_min_pu - q0_pu) / alpha
+                } else {
+                    f64::NEG_INFINITY
+                };
+                let l_max = if m.q_max_pu.is_finite() {
+                    (m.q_max_pu - q0_pu) / alpha
+                } else {
+                    f64::INFINITY
+                };
+                lambda_min = lambda_min.min(l_min);
+                lambda_max = lambda_max.max(l_max);
+                members.push(PreparedRemoteMember {
+                    perm_bus: perm,
+                    orig_bus: orig,
+                    alpha,
+                    q0_pu,
+                    q_min_pu: m.q_min_pu,
+                    q_max_pu: m.q_max_pu,
+                });
+            }
+            prepared_remote.push(PreparedRemoteGroup {
+                target_perm_bus: target_perm,
+                target_orig_bus: target_orig,
+                v_set_pu: grp.v_set_pu,
+                members,
+                lambda_min,
+                lambda_max,
+                b_scale: diag_b_of(target_perm),
+            });
+        }
+
+        // Keep compiler happy about PVBus / SlackBus imports if queried later.
+        let _ = (std::any::TypeId::of::<PVBus>(), std::any::TypeId::of::<SlackBus>());
+
+        Ok(Self {
+            y_bus,
+            s_bus,
+            v_bus_init,
+            npv,
+            npq,
+            to_perm,
+            from_perm,
+            mirror,
+            sbase,
+            local_pv,
+            remote_groups: prepared_remote,
+        })
+    }
+
+    pub fn num_buses(&self) -> usize {
+        self.v_bus_init.len()
+    }
+
+    pub fn num_local_pv(&self) -> usize {
+        self.local_pv.len()
+    }
+
+    pub fn num_remote_groups(&self) -> usize {
+        self.remote_groups.len()
+    }
+
+    pub fn perm_index(&self, orig_bus: usize) -> usize {
+        self.to_perm[orig_bus]
+    }
+}

@@ -83,6 +83,24 @@ impl Solve for KLUSolver {
         Ok(())
     }
 
+    fn resolve_multi(&mut self, b: &mut [f64], nrhs: usize) -> Result<(), &'static str> {
+        if nrhs == 0 {
+            return Ok(());
+        }
+        if self.0.numeric.is_null() {
+            return Err("KLU has no reusable numeric factorization");
+        }
+        if !b.len().is_multiple_of(nrhs) {
+            return Err("KLU multi-RHS buffer length is not divisible by nrhs");
+        }
+        let n = b.len() / nrhs;
+        let status = unsafe { self.0.solve(b.as_mut_ptr(), n as i64, nrhs as i64) };
+        if status != 0 {
+            return Err("error occurred when reusing the KLU factorization (multi-RHS)");
+        }
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.0.reset();
     }

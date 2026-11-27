@@ -68,5 +68,23 @@ pub trait Solve {
         Err("linear solver does not retain a reusable factorization")
     }
 
+    /// Solve `nrhs` column-major right-hand sides stored contiguously in `b`
+    /// (`b.len() == n * nrhs`) using the most recent factorization.
+    /// Backends with native multi-RHS kernels (e.g. KLU, Faer) override this
+    /// to reuse sparse L/U factors across columns in cache / SIMD registers.
+    fn resolve_multi(&mut self, b: &mut [f64], nrhs: usize) -> Result<(), &'static str> {
+        if nrhs == 0 {
+            return Ok(());
+        }
+        if !b.len().is_multiple_of(nrhs) {
+            return Err("multi-RHS buffer length is not divisible by nrhs");
+        }
+        let n = b.len() / nrhs;
+        for col in b.chunks_exact_mut(n) {
+            self.resolve(col)?;
+        }
+        Ok(())
+    }
+
     fn reset(&mut self);
 }

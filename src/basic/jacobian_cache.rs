@@ -70,8 +70,7 @@ impl JacobianCache {
     }
 }
 
-#[cfg(test)]
-pub(super) fn mirror_positions(
+pub(crate) fn mirror_positions(
     ybus: &nalgebra_sparse::CscMatrix<num_complex::Complex64>,
 ) -> Vec<usize> {
     let cp = ybus.col_offsets();

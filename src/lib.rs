@@ -30,6 +30,7 @@ pub mod cpf;
 pub mod io;
 pub mod lm;
 pub mod native;
+pub mod qlim;
 #[cfg(feature = "python")]
 pub mod python;
 pub mod testcases;
