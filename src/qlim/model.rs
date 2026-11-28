@@ -72,6 +72,9 @@ pub struct QlimOptions {
     pub schur_damping: f64,
     /// Use batched multi-RHS triangular solves (`Solve::resolve_multi`) for `J0 * Z = U`.
     pub use_multi_rhs: bool,
+    /// Use the zero-copy wavefront-masked fused dual-sparse Schur kernel (`S = C - X^T Y`)
+    /// when supported by the sparse solver backend.
+    pub use_fused_schur: bool,
     /// Target L2/L3 cache strip size (bytes) for cache-blocked multi-RHS solves
     /// `b(n0) = clip(floor(M_strip / (8 * n0)), 4, 64)`.
     pub multi_rhs_strip_bytes: usize,
@@ -80,8 +83,12 @@ pub struct QlimOptions {
     /// Any promoted bus that subsequently releases back to PV is handled seamlessly
     /// via a 1-nonzero RVC-style border port without another symbolic rebuild.
     pub enable_adaptive_promotion: bool,
-    /// Upper cap `k_ratio` on pure-Schur local Q-limit border size before private promotion.
+    /// Upper cap `k_cap` on pure-Schur local Q-limit border size before private promotion.
     pub promote_k_cap: usize,
+    /// Small-grid relative state-dimension fraction `rho` (floored at 12) for promotion.
+    pub promote_k_frac: f64,
+    /// Maximum number of bounded private promotions per solve (for secondary cascades).
+    pub max_promotions: usize,
     /// L3 memory budget `M_budget` (bytes) for the dense sensitivity basis `Z`.
     pub promote_z_budget_bytes: usize,
 }
@@ -97,9 +104,12 @@ impl Default for QlimOptions {
             qlim_activation_tol: 0.5,
             schur_damping: 1e-10,
             use_multi_rhs: true,
+            use_fused_schur: true,
             multi_rhs_strip_bytes: 4 * 1024 * 1024,
-            enable_adaptive_promotion: true,
-            promote_k_cap: 48,
+            enable_adaptive_promotion: false,
+            promote_k_cap: 32,
+            promote_k_frac: 0.0625,
+            max_promotions: 4,
             promote_z_budget_bytes: 6 * 1024 * 1024,
         }
     }
@@ -113,12 +123,14 @@ impl QlimOptions {
         (self.multi_rhs_strip_bytes / col_bytes).clamp(4, 64)
     }
 
-    /// Adaptive Schur-vs-promotion crossover `k*(n0) = min(k_ratio, floor(M_budget / (8 * n0)))`.
+    /// Adaptive Schur-vs-promotion crossover:
+    /// `k*(n0) = min(k_cap, max(12, floor(rho * n0)), max(8, floor(M_budget / (8 * n0))))`.
     #[inline]
     pub fn promote_threshold(&self, n_state: usize) -> usize {
         let col_bytes = (8 * n_state).max(1);
-        self.promote_k_cap
-            .min((self.promote_z_budget_bytes / col_bytes).max(8))
+        let l3_cap = (self.promote_z_budget_bytes / col_bytes).max(8);
+        let rel_cap = (((n_state as f64) * self.promote_k_frac).floor() as usize).max(12);
+        self.promote_k_cap.min(rel_cap).min(l3_cap)
     }
 
     pub fn validate(&self) -> Result<(), String> {

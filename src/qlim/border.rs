@@ -29,7 +29,8 @@ use crate::basic::{
 use super::{
     kernels::{
         LocalPvMode, RemoteMode, classify_local_pv, classify_remote_group, fill_local_pv_u_col,
-        fill_local_pv_w_and_c_row, fill_remote_u_col, solve_dense_schur,
+        fill_local_pv_u_col_sparse, fill_local_pv_w_and_c_row, fill_remote_u_col,
+        fill_remote_u_col_sparse, solve_dense_schur,
     },
     model::{
         BusQStatus, LocalPvSpec, QlimOptions, QlimReport, QlimTimings, RemoteGroupResult,
@@ -40,24 +41,25 @@ use super::{
 /// Private numerical workspace owned by the QLim SubApp.
 #[derive(Resource)]
 pub struct QlimWorkspace<S: Solve> {
-    j_pattern: JacobianCache,
-    j_values: Vec<f64>,
-    ibus: Vec<Complex64>,
-    s_calc: Vec<Complex64>,
-    s_eff: Vec<Complex64>,
-    f0: Vec<f64>,
-    v: Vec<Complex64>,
-    v_m: Vec<f64>,
-    v_a: Vec<f64>,
-    v_norm: Vec<Complex64>,
-    inv_vmag: Vec<f64>,
-    solver: S,
+    pub(crate) j_pattern: JacobianCache,
+    pub(crate) j_values: Vec<f64>,
+    pub(crate) ibus: Vec<Complex64>,
+    pub(crate) s_calc: Vec<Complex64>,
+    pub(crate) s_eff: Vec<Complex64>,
+    pub(crate) f0: Vec<f64>,
+    pub(crate) v: Vec<Complex64>,
+    pub(crate) v_m: Vec<f64>,
+    pub(crate) v_a: Vec<f64>,
+    pub(crate) v_norm: Vec<Complex64>,
+    pub(crate) inv_vmag: Vec<f64>,
+    pub(crate) solver: S,
     /// Separate solver instance used only when adaptive promotion (`k_local > k*(n0)`)
     /// triggers, leaving `self.solver` and its base symbolic cache untouched.
     promoted_solver: S,
     // Reusable column-major scratch for multi-RHS Schur solves (`n_state * nrhs`).
-    z_buf: Vec<f64>,
-    w_rows: Vec<Vec<(usize, f64)>>,
+    pub(crate) z_buf: Vec<f64>,
+    pub(crate) u_cols: Vec<Vec<(usize, f64)>>,
+    pub(crate) w_rows: Vec<Vec<(usize, f64)>>,
 }
 
 struct PromotedState {
@@ -147,6 +149,7 @@ impl<S: Solve + Default> QlimWorkspace<S> {
             solver: S::default(),
             promoted_solver: S::default(),
             z_buf: Vec::new(),
+            u_cols: Vec::new(),
             w_rows: Vec::new(),
         }
     }
@@ -188,6 +191,7 @@ impl<S: Solve> QlimWorkspace<S> {
         let mut remote_modes = vec![RemoteMode::Regulating; n_remote];
         let mut remote_conflicting = vec![false; n_remote];
         let mut promoted: Option<PromotedState> = None;
+        let mut promotions_done = 0usize;
         let mut border = BorderState::new(n_bus);
 
         let mut factorizations = 0usize;
@@ -211,13 +215,16 @@ impl<S: Solve> QlimWorkspace<S> {
             }
             if options.enable_local_qlim && qlim_active {
                 self.classify_local_pvs(base, promoted.as_mut(), &mut pv_modes, options);
-                if promoted.is_none() && options.enable_adaptive_promotion {
+                if options.enable_adaptive_promotion && promotions_done < options.max_promotions {
                     let k_loc = pv_modes.iter().filter(|&&m| m != LocalPvMode::Pv).count();
-                    let n_state = base.npv + 2 * base.npq;
+                    let cur_base = promoted.as_ref().map_or(base, |p| &p.base);
+                    let n_state = cur_base.npv + 2 * cur_base.npq;
                     if k_loc > options.promote_threshold(n_state) {
                         timings.assemble += t_asm.elapsed();
                         let t_prom = Instant::now();
-                        promoted = Some(self.promote_active_pvs(base, &mut pv_modes));
+                        let prev = promoted.take();
+                        promoted = Some(self.promote_active_pvs(base, prev, &mut pv_modes));
+                        promotions_done += 1;
                         timings.promote += t_prom.elapsed();
                         continue;
                     }
@@ -456,23 +463,43 @@ impl<S: Solve> QlimWorkspace<S> {
     fn promote_active_pvs(
         &mut self,
         base: &SharedQlimBaseline,
+        prev: Option<PromotedState>,
         pv_modes: &mut Vec<LocalPvMode>,
     ) -> PromotedState {
+        let cur_base = prev.as_ref().map_or(base, |p| &p.base);
         let promote_mask: Vec<bool> = pv_modes.iter().map(|&m| m != LocalPvMode::Pv).collect();
-        let mut p_modes = Vec::new();
-        let mut p_q_rel = Vec::new();
+        let mut new_modes = Vec::new();
+        let mut new_q_rel = Vec::new();
         for (local_idx, &m) in pv_modes.iter().enumerate() {
             if m != LocalPvMode::Pv {
-                p_modes.push(m);
-                let spec = &base.local_pv[local_idx];
-                p_q_rel.push(if m == LocalPvMode::QMax {
+                new_modes.push(m);
+                let spec = &cur_base.local_pv[local_idx];
+                new_q_rel.push(if m == LocalPvMode::QMax {
                     spec.q_max_pu
                 } else {
                     spec.q_min_pu
                 });
             }
         }
-        let (p_base, p_specs, rel_from) = base.with_promoted_local_pvs(&promote_mask);
+        let (p_base, new_specs, rel_from) = cur_base.with_promoted_local_pvs(&promote_mask);
+        let mut rel_to = vec![0usize; rel_from.len()];
+        for (new_p, &old_p) in rel_from.iter().enumerate() {
+            rel_to[old_p] = new_p;
+        }
+
+        let (mut p_specs, mut p_modes, mut p_q_rel) = match prev {
+            Some(mut p) => {
+                for spec in &mut p.specs {
+                    spec.perm_bus = rel_to[spec.perm_bus];
+                }
+                (p.specs, p.modes, p.q_rel)
+            }
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
+        p_specs.extend(new_specs);
+        p_modes.extend(new_modes);
+        p_q_rel.extend(new_q_rel);
+
         let p_j_pattern = JacobianCache::build_from_permuted(
             p_base.y_bus.col_offsets(),
             p_base.y_bus.row_indices(),
@@ -714,11 +741,131 @@ impl<S: Solve> QlimWorkspace<S> {
         let k_rel = border.k_rel();
         let k_total = border.phi.len();
 
-        // 8a. Assemble non-zero U columns into column-major `z_buf`.
-        let t_u = Instant::now();
+        // 8a. Assemble sparse W^T rows and dense C block first (needed in both paths).
+        let t_w = Instant::now();
         if self.w_rows.len() < k_total {
             self.w_rows.resize_with(k_total, Vec::new);
         }
+        let mut c_mat = DMatrix::<f64>::zeros(k_total, k_total);
+        for i in 0..k_total {
+            self.w_rows[i].clear();
+            if i < k_local {
+                let g_perm = cur_base.local_pv[border.active_local_pv[i]].perm_bus;
+                fill_local_pv_w_and_c_row(
+                    cur_base,
+                    &cur_pat.pq_ends,
+                    &cur_pat.active_ends,
+                    &self.v,
+                    &self.inv_vmag,
+                    &self.s_calc,
+                    g_perm,
+                    i,
+                    &border.perm_to_local_border,
+                    &mut self.w_rows[i],
+                    &mut c_mat,
+                );
+            } else if i < k_local + k_rel {
+                let spec = &prom_specs.unwrap()[border.released_promoted[i - k_local]];
+                let gamma = options.gamma_scale * spec.b_scale;
+                self.w_rows[i].push((n_active + spec.perm_bus, gamma));
+            } else {
+                let g_idx = i - k_local - k_rel;
+                let grp = &cur_base.remote_groups[g_idx];
+                let gamma = options.gamma_scale * grp.b_scale;
+                match remote_modes[g_idx] {
+                    RemoteMode::Regulating => {
+                        let target_perm = grp.target_perm_bus;
+                        if target_perm < npq {
+                            self.w_rows[i].push((n_active + target_perm, gamma));
+                        } else if border.perm_to_local_border[target_perm] != usize::MAX {
+                            c_mat[(i, border.perm_to_local_border[target_perm])] = gamma;
+                        }
+                    }
+                    RemoteMode::AtMin | RemoteMode::AtMax => c_mat[(i, i)] = 1.0,
+                }
+            }
+        }
+        timings.assemble += t_w.elapsed();
+
+        // 8b. Fast Path: Zero-Copy Wavefront Masked Fused Dual-Sparse Schur (0 promotion!).
+        if options.use_fused_schur && options.use_multi_rhs && n_state >= 300 && k_total >= 4 {
+            let t_u = Instant::now();
+            if self.u_cols.len() < k_total {
+                self.u_cols.resize_with(k_total, Vec::new);
+            }
+            for j in 0..k_total {
+                self.u_cols[j].clear();
+                if j < k_local {
+                    let g_perm = cur_base.local_pv[border.active_local_pv[j]].perm_bus;
+                    fill_local_pv_u_col_sparse(
+                        cur_base,
+                        &cur_pat.pq_ends,
+                        &cur_pat.active_ends,
+                        &self.v,
+                        &self.inv_vmag,
+                        &self.s_calc,
+                        g_perm,
+                        &mut self.u_cols[j],
+                    );
+                } else if j < k_local + k_rel {
+                    let g_perm =
+                        prom_specs.unwrap()[border.released_promoted[j - k_local]].perm_bus;
+                    self.u_cols[j].push((n_active + g_perm, -1.0));
+                } else {
+                    let g_idx = j - k_local - k_rel;
+                    fill_remote_u_col_sparse(
+                        &cur_base.remote_groups[g_idx],
+                        remote_modes[g_idx],
+                        lambdas[g_idx],
+                        n_active,
+                        &mut self.u_cols[j],
+                    );
+                }
+            }
+            timings.assemble += t_u.elapsed();
+
+            let t_res = Instant::now();
+            let fused_ok = active_solver.factor_schur_fused(
+                n_state,
+                &self.u_cols[..k_total],
+                &self.w_rows[..k_total],
+                c_mat.as_mut_slice(),
+            );
+            if fused_ok {
+                timings.resolve += t_res.elapsed();
+                *extra_resolves += 1;
+
+                let t_sch = Instant::now();
+                let mut schur_rhs = DVector::<f64>::zeros(k_total);
+                for i in 0..k_total {
+                    let w_dot_d0: f64 = self.w_rows[i]
+                        .iter()
+                        .map(|&(col, val)| val * cur_f0[col])
+                        .sum();
+                    schur_rhs[i] = -border.phi[i] - w_dot_d0;
+                }
+                let Some((du, used_fallback)) =
+                    solve_dense_schur(&c_mat, &schur_rhs, options.schur_damping)
+                else {
+                    timings.schur += t_sch.elapsed();
+                    return Err("Schur complement solve failed".into());
+                };
+                if used_fallback {
+                    for (g_idx, mode) in remote_modes.iter().enumerate() {
+                        if *mode == RemoteMode::Regulating {
+                            remote_conflicting[g_idx] = true;
+                        }
+                    }
+                }
+                active_solver.backsolve_schur_fused(n_state, du.as_slice(), cur_f0);
+                timings.schur += t_sch.elapsed();
+                return Ok(du.iter().copied().collect());
+            }
+        }
+
+        // 8c. Fallback Path (small grids / k <= 3 / backends without factor extraction):
+        // Assemble non-zero U columns into column-major `z_buf` and run multi-RHS.
+        let t_u = Instant::now();
         let needed = n_state * k_total;
         if self.z_buf.len() < needed {
             self.z_buf.resize(needed, 0.0);
@@ -763,7 +910,6 @@ impl<S: Solve> QlimWorkspace<S> {
         }
         timings.assemble += t_u.elapsed();
 
-        // 8b. Cache-aware strip-blocked multi-RHS triangular solve `J0 * Z = U`.
         if n_nz_cols > 0 {
             let t_res = Instant::now();
             let batch = &mut self.z_buf[..n_state * n_nz_cols];
@@ -793,49 +939,6 @@ impl<S: Solve> QlimWorkspace<S> {
             }
             *extra_resolves += n_nz_cols;
         }
-
-        // 8c. Assemble sparse W^T rows and dense C block.
-        let t_w = Instant::now();
-        let mut c_mat = DMatrix::<f64>::zeros(k_total, k_total);
-        for i in 0..k_total {
-            self.w_rows[i].clear();
-            if i < k_local {
-                let g_perm = cur_base.local_pv[border.active_local_pv[i]].perm_bus;
-                fill_local_pv_w_and_c_row(
-                    cur_base,
-                    &cur_pat.pq_ends,
-                    &cur_pat.active_ends,
-                    &self.v,
-                    &self.inv_vmag,
-                    &self.s_calc,
-                    g_perm,
-                    i,
-                    &border.perm_to_local_border,
-                    &mut self.w_rows[i],
-                    &mut c_mat,
-                );
-            } else if i < k_local + k_rel {
-                let spec = &prom_specs.unwrap()[border.released_promoted[i - k_local]];
-                let gamma = options.gamma_scale * spec.b_scale;
-                self.w_rows[i].push((n_active + spec.perm_bus, gamma));
-            } else {
-                let g_idx = i - k_local - k_rel;
-                let grp = &cur_base.remote_groups[g_idx];
-                let gamma = options.gamma_scale * grp.b_scale;
-                match remote_modes[g_idx] {
-                    RemoteMode::Regulating => {
-                        let target_perm = grp.target_perm_bus;
-                        if target_perm < npq {
-                            self.w_rows[i].push((n_active + target_perm, gamma));
-                        } else if border.perm_to_local_border[target_perm] != usize::MAX {
-                            c_mat[(i, border.perm_to_local_border[target_perm])] = gamma;
-                        }
-                    }
-                    RemoteMode::AtMin | RemoteMode::AtMax => c_mat[(i, i)] = 1.0,
-                }
-            }
-        }
-        timings.assemble += t_w.elapsed();
 
         // 8d. Form S = C - W^T Z, solve S * delta_u = -Phi - W^T delta_0, and recover delta_0.
         let t_sch = Instant::now();

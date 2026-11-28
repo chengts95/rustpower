@@ -101,6 +101,20 @@ impl Solve for KLUSolver {
         Ok(())
     }
 
+    fn factor_schur_fused(
+        &mut self,
+        n: usize,
+        u_cols: &[Vec<(usize, f64)>],
+        w_rows: &[Vec<(usize, f64)>],
+        s_col_major: &mut [f64],
+    ) -> bool {
+        unsafe { self.0.factor_schur_fused(n, u_cols, w_rows, s_col_major) }
+    }
+
+    fn backsolve_schur_fused(&mut self, n: usize, delta_u: &[f64], delta0: &mut [f64]) {
+        unsafe { self.0.backsolve_schur_fused(n, delta_u, delta0) };
+    }
+
     fn reset(&mut self) {
         self.0.reset();
     }

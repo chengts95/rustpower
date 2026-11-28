@@ -1,11 +1,12 @@
 use crate::cpf::{CpfOptions, CpfReport as NativeReport};
+use crate::qlim::CpfQlimOptions;
 use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::{prelude::*, types::PyDict};
 
 #[pyclass(name = "CpfNose")]
 pub struct Nose {
-    lambda: f64,
-    voltage: Vec<num_complex::Complex64>,
+    pub(crate) lambda: f64,
+    pub(crate) voltage: Vec<num_complex::Complex64>,
 }
 
 #[pymethods]
@@ -124,8 +125,14 @@ pub fn run(
     max_corr_iter: usize,
     max_points: usize,
     base_max_iter: usize,
+    enforce_q_lims: bool,
+    remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+    allow_pv_release: bool,
+    base_lambda: f64,
+    trace_lower_branch_points: usize,
+    track_spectral: bool,
 ) -> PyResult<Report> {
-    let options = CpfOptions {
+    let cpf_options = CpfOptions {
         tol,
         step0,
         step_max,
@@ -136,10 +143,41 @@ pub fn run(
         max_points,
         base_max_iter,
     };
-    options
+    cpf_options
         .validate()
         .map_err(pyo3::exceptions::PyValueError::new_err)?;
-    grid.run_cpf(options)
-        .map(|inner| Report { inner })
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+
+    let has_remote = remote_groups.as_ref().is_some_and(|g| !g.is_empty());
+    let use_qlim_subapp = enforce_q_lims
+        || has_remote
+        || (base_lambda - 1.0).abs() > 1e-12
+        || trace_lower_branch_points > 0
+        || track_spectral;
+
+    if !use_qlim_subapp {
+        return grid
+            .run_cpf(cpf_options)
+            .map(|inner| Report { inner })
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err);
+    }
+
+    let qlim_opts = CpfQlimOptions {
+        cpf: cpf_options,
+        enable_local_qlim: enforce_q_lims,
+        allow_pv_release,
+        base_lambda,
+        trace_lower_branch_points,
+        track_spectral,
+        ..Default::default()
+    };
+    qlim_opts
+        .validate()
+        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+    let sbase = super::qlim::grid_sbase(grid);
+    let native_groups = super::qlim::to_native_groups(remote_groups, sbase);
+    let inner = grid
+        .run_cpf_qlim(qlim_opts, &native_groups)
+        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?
+        .to_cpf_report();
+    Ok(Report { inner })
 }

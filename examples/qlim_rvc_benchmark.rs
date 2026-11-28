@@ -83,6 +83,7 @@ struct RustQlimCaseOut {
     legacy_max_dv_vs_pp: Option<f64>,
     schur_bidi_converged: bool,
     schur_bidi_median_ms: Option<f64>,
+    schur_bidi_cold_ms: Option<f64>,
     schur_bidi_iters: usize,
     schur_bidi_fact: usize,
     schur_bidi_res: usize,
@@ -98,6 +99,8 @@ struct RustQlimCaseOut {
     schur_bidi_promoted: usize,
     schur_no_promote_median_ms: Option<f64>,
     schur_promote_vs_nopromote_max_dv: Option<f64>,
+    schur_dense_mrhs_median_ms: Option<f64>,
+    schur_fused_vs_dense_max_dv: Option<f64>,
     timings_ms: [f64; 5], // assemble, factor, resolve, schur, promote
 }
 
@@ -107,6 +110,7 @@ struct RustRvcScenarioOut {
     desc: String,
     converged: bool,
     median_ms: f64,
+    cold_ms: f64,
     iters: usize,
     residual: f64,
     v_targets: Vec<f64>,
@@ -206,7 +210,7 @@ fn main() {
             _ => None,
         };
 
-        // 3. New Bordered Schur SubApp (bidirectional Box-MCP)
+        // 3. New Bordered Schur SubApp (bidirectional Box-MCP: Warm + Cold)
         let mut prepared = prepare_qlim(app_un.world_mut(), &[]).expect("prepare_qlim failed");
         let opts_bidi = QlimOptions {
             tol: 1e-8,
@@ -215,9 +219,10 @@ fn main() {
             use_multi_rhs: true,
             ..Default::default()
         };
+        let n_schur_runs = if case.n_bus < 2000 { 10 } else { 5 };
         let mut schur_times = Vec::new();
         let mut last_rep = None;
-        for r in 0..=n_runs {
+        for r in 0..=n_schur_runs {
             let t0 = Instant::now();
             let rep = prepared.run(opts_bidi).expect("run failed");
             let dt = t0.elapsed().as_secs_f64() * 1e3;
@@ -231,6 +236,24 @@ fn main() {
             None
         } else {
             Some(median(&mut schur_times))
+        };
+        // Cold timing (symmetric with ls2g grid.tell_solver_need_reset() before every solve)
+        let mut schur_cold_times = Vec::new();
+        if rep.converged {
+            for _ in 0..n_schur_runs {
+                prepared.reset();
+                let t0 = Instant::now();
+                let rep_c = prepared.run(opts_bidi).expect("cold run failed");
+                let dt = t0.elapsed().as_secs_f64() * 1e3;
+                if rep_c.converged {
+                    schur_cold_times.push(dt);
+                }
+            }
+        }
+        let schur_cold_med = if schur_cold_times.is_empty() {
+            None
+        } else {
+            Some(median(&mut schur_cold_times))
         };
         let n_qmax = rep
             .bus_status
@@ -277,34 +300,37 @@ fn main() {
             _ => None,
         };
 
-        // Also benchmark pure Schur without promotion (for exact parity & crossover check)
-        let mut no_prom_med = None;
-        let mut prom_diff = None;
-        if rep.promoted_buses > 0 && rep.converged {
-            let opts_no_prom = QlimOptions {
+        // Also benchmark dense cache-blocked multi-RHS Schur (`use_fused_schur: false`, `prom=0`)
+        // to quantify the exact ablation speedup and bit-level parity of Dual-Sparse Fused Schur!
+        let mut dense_mrhs_med = None;
+        let mut fused_vs_dense_diff = None;
+        if case.n_bus >= 200 && rep.converged {
+            let opts_dense_mrhs = QlimOptions {
+                use_fused_schur: false,
                 enable_adaptive_promotion: false,
                 ..opts_bidi
             };
-            let mut np_times = Vec::new();
-            let mut last_np = None;
-            for r in 0..=2 {
+            let mut dm_times = Vec::new();
+            let mut last_dm = None;
+            let n_dm = if case.n_bus < 2000 { 5 } else { 3 };
+            for r in 0..=n_dm {
                 let t0 = Instant::now();
-                let r_np = prepared.run(opts_no_prom).expect("no_prom run failed");
+                let r_dm = prepared.run(opts_dense_mrhs).expect("dense_mrhs run failed");
                 let dt = t0.elapsed().as_secs_f64() * 1e3;
-                if r > 0 && r_np.converged {
-                    np_times.push(dt);
+                if r > 0 && r_dm.converged {
+                    dm_times.push(dt);
                 }
-                last_np = Some(r_np);
+                last_dm = Some(r_dm);
             }
-            if !np_times.is_empty() {
-                no_prom_med = Some(median(&mut np_times));
+            if !dm_times.is_empty() {
+                dense_mrhs_med = Some(median(&mut dm_times));
             }
-            if let Some(r_np) = last_np {
-                if r_np.converged {
-                    prom_diff = Some(
+            if let Some(r_dm) = last_dm {
+                if r_dm.converged {
+                    fused_vs_dense_diff = Some(
                         rep.voltage
                             .iter()
-                            .zip(r_np.voltage.iter())
+                            .zip(r_dm.voltage.iter())
                             .map(|(a, b)| (a.norm() - b.norm()).abs())
                             .fold(0.0_f64, f64::max),
                     );
@@ -321,12 +347,13 @@ fn main() {
         ];
 
         println!(
-            "{:17} | un_dV={:<9} | leg={:<8} (ok={:<5}) | schur={:<8} (ok={:<5}, it={:2}, prom={:3}, kmax={:3}, res_cnt={:3}, Q+={:3}/Q-={:2}, dV_pp={:<9}, res={:.2e}) | pp={:<7} ls2g={:<7}",
+            "{:17} | un_dV={:<9} | leg={:<8} (ok={:<5}) | schur={:<8}/{:<8} (ok={:<5}, it={:2}, prom={:3}, kmax={:3}, res_cnt={:3}, Q+={:3}/Q-={:2}, dV_pp={:<9}, res={:.2e}) | pp={:<7} ls2g={:<7}",
             case.name,
             dv_un.map(|x| format!("{x:.2e}")).unwrap_or("-".into()),
             legacy_med.map(|x| format!("{x:.2}ms")).unwrap_or("FAIL".into()),
             legacy_res.converged,
             schur_med.map(|x| format!("{x:.2}ms")).unwrap_or("FAIL".into()),
+            schur_cold_med.map(|x| format!("{x:.2}ms")).unwrap_or("FAIL".into()),
             rep.converged,
             rep.iterations,
             rep.promoted_buses,
@@ -345,10 +372,10 @@ fn main() {
                 .map(|x| format!("{x:.1}ms"))
                 .unwrap_or("FAIL".into()),
         );
-        if rep.promoted_buses > 0 {
+        if let Some(dm) = dense_mrhs_med {
             println!(
-                "   -> promoted {} buses: phases=[asm {:.2}, fac {:.2}, res {:.2}, sch {:.2}, prom {:.2}] ms | no_prom={:?} ms | max|dV|_prom_vs_noprom={:?}",
-                rep.promoted_buses, tm[0], tm[1], tm[2], tm[3], tm[4], no_prom_med, prom_diff
+                "   -> fused vs dense-mRHS ablation: fused={:.2}ms vs dense={:.2}ms ({:.2}x) | phases=[asm {:.2}, fac {:.2}, res {:.2}, sch {:.2}] ms | max|dV|={:?}",
+                schur_med.unwrap_or(0.0), dm, dm / schur_med.unwrap_or(1.0), tm[0], tm[1], tm[2], tm[3], fused_vs_dense_diff
             );
         }
         if !rep.converged {
@@ -365,6 +392,7 @@ fn main() {
             legacy_max_dv_vs_pp: legacy_dv_pp,
             schur_bidi_converged: rep.converged,
             schur_bidi_median_ms: schur_med,
+            schur_bidi_cold_ms: schur_cold_med,
             schur_bidi_iters: rep.iterations,
             schur_bidi_fact: rep.factorizations,
             schur_bidi_res: rep.extra_resolves,
@@ -378,8 +406,10 @@ fn main() {
             schur_oneway_converged: rep_oneway.converged,
             schur_oneway_max_dv_vs_pp: oneway_dv_pp,
             schur_bidi_promoted: rep.promoted_buses,
-            schur_no_promote_median_ms: no_prom_med,
-            schur_promote_vs_nopromote_max_dv: prom_diff,
+            schur_no_promote_median_ms: dense_mrhs_med,
+            schur_promote_vs_nopromote_max_dv: fused_vs_dense_diff,
+            schur_dense_mrhs_median_ms: dense_mrhs_med,
+            schur_fused_vs_dense_max_dv: fused_vs_dense_diff,
             timings_ms: tm,
         });
     }
@@ -424,7 +454,7 @@ fn main() {
         };
         let mut times = Vec::new();
         let mut last_rep = None;
-        for r in 0..=10 {
+        for r in 0..=20 {
             let t0 = Instant::now();
             let rep = prepared.run(opts).expect("rvc run");
             let dt = t0.elapsed().as_secs_f64() * 1e3;
@@ -435,6 +465,14 @@ fn main() {
         }
         let rep = last_rep.unwrap();
         let med_ms = median(&mut times);
+        let mut cold_times = Vec::new();
+        for _ in 0..20 {
+            prepared.reset();
+            let t0 = Instant::now();
+            let _ = prepared.run(opts).expect("rvc cold run");
+            cold_times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let cold_ms = median(&mut cold_times);
         let v_targets: Vec<f64> = sc
             .groups
             .iter()
@@ -475,9 +513,10 @@ fn main() {
             .unwrap_or("ERR".into());
 
         println!(
-            "{:24} | rust={:.3}ms (it={}, res={:.1e}) | pp_scipy={} | pp_ls2g={} | max|dV|={:<8} max|dQ|={:<8} Mvar",
+            "{:24} | rust={:.3}/{:.3}ms (it={}, res={:.1e}) | pp_scipy={} | pp_ls2g={} | max|dV|={:<8} max|dQ|={:<8} Mvar",
             sc.id,
             med_ms,
+            cold_ms,
             rep.iterations,
             rep.max_residual,
             pp_ms_str,
@@ -495,6 +534,7 @@ fn main() {
             desc: sc.desc.clone(),
             converged: rep.converged,
             median_ms: med_ms,
+            cold_ms,
             iters: rep.iterations,
             residual: rep.max_residual,
             v_targets,

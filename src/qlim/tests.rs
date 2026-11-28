@@ -524,3 +524,148 @@ fn pegase9241_large_scale_qlim_and_rvc() {
         "single-RHS and multi-RHS must agree (diff={diff})"
     );
 }
+
+#[test]
+fn cpf_qlim_and_rvc_snb_vs_lib_validation() {
+    use crate::cpf::{CpfOptions, CpfSolver};
+    use crate::basic::solver::DefaultSolver;
+
+    // 1. IEEE 118: unconstrained CPF via SubApp must match classic CpfSolver's lambda_max.
+    let mut app118_un = load_case_app("cases/IEEE118/data.zip");
+    let mat118 = app118_un
+        .world()
+        .resource::<crate::basic::ecs::powerflow::systems::PowerFlowMat>()
+        .clone();
+    let mut classic = CpfSolver::new(
+        &mat118.y_bus,
+        mat118.npv,
+        mat118.npq,
+        mat118.s_bus.clone(),
+        mat118.v_bus_init.clone(),
+        DefaultSolver::default(),
+    );
+    let cpf_opts = CpfOptions {
+        tol: 1e-6,
+        step0: 0.15,
+        step_max: 0.4,
+        step_min: 1e-4,
+        ..Default::default()
+    };
+    let rep_classic = classic.run(&mat118.y_bus, &cpf_opts).unwrap();
+    assert!(rep_classic.passed_nose(), "classic IEEE 118 CPF must pass nose");
+
+    let mut prep118_un = prepare_qlim(app118_un.world_mut(), &[]).unwrap();
+    let rep_un = prep118_un
+        .run_cpf(CpfQlimOptions {
+            cpf: cpf_opts,
+            enable_local_qlim: false,
+            track_spectral: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(rep_un.passed_nose(), "SubApp unconstrained CPF must pass nose");
+    let lmax_classic = rep_classic.nose.as_ref().unwrap().lambda;
+    let lmax_un = rep_un.nose.as_ref().unwrap().lambda;
+    assert!(
+        (lmax_classic - lmax_un).abs() < 1e-3,
+        "unconstrained CPF nose mismatch: classic={lmax_classic} vs subapp={lmax_un}"
+    );
+
+    // 2. IEEE 118 with local Q-limits: must reduce lambda_max cleanly while keeping J0 nonsingular.
+    let rep_qlim118 = prep118_un
+        .run_cpf(CpfQlimOptions {
+            cpf: CpfOptions {
+                tol: 1e-6,
+                step0: 0.12,
+                step_max: 0.30,
+                step_min: 1e-4,
+                max_points: 200,
+                ..Default::default()
+            },
+            enable_local_qlim: true,
+            trace_lower_branch_points: 8,
+            track_spectral: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        rep_qlim118.passed_nose(),
+        "IEEE 118 Q-limited CPF must pass nose (stop={})",
+        rep_qlim118.stop_reason()
+    );
+    let lmax_q118 = rep_qlim118.nose.as_ref().unwrap().lambda;
+    assert!(
+        lmax_q118 < lmax_un,
+        "Q-limits must reduce IEEE 118 loadability: {lmax_q118} vs {lmax_un}"
+    );
+    let min_j0_q118 = rep_qlim118
+        .points
+        .iter()
+        .filter_map(|p| p.sigma_min_j0)
+        .fold(f64::INFINITY, f64::min);
+    let min_s_q118 = rep_qlim118
+        .points
+        .iter()
+        .filter_map(|p| p.sigma_min_s)
+        .fold(f64::INFINITY, f64::min);
+    println!(
+        "[CPF IEEE118] classic={lmax_classic:.5} subapp_un={lmax_un:.5} | qlim={lmax_q118:.5} ({:?}, pts={}, min_sigJ0={min_j0_q118:.4}, min_sigS={min_s_q118:.4}, time={:?})",
+        rep_qlim118.bifurcation,
+        rep_qlim118.points.len(),
+        rep_qlim118.stats.elapsed,
+    );
+
+    // 3. IEEE 118 with local Q-limits + coordinated 2-unit RVC (simultaneous CPF-QLim-RVC!).
+    let mut app118 = load_case_app("cases/IEEE118/data.zip");
+    let groups118 = vec![RemoteVoltageGroup {
+        target_bus_index: 43,
+        v_set_pu: 1.00,
+        members: vec![
+            RemoteVoltageMember {
+                bus_index: 42,
+                alpha: 0.7,
+                q0_pu: Some(0.0),
+                q_min_pu: -0.5,
+                q_max_pu: 0.5,
+            },
+            RemoteVoltageMember {
+                bus_index: 44,
+                alpha: 0.3,
+                q0_pu: Some(0.0),
+                q_min_pu: -0.5,
+                q_max_pu: 0.5,
+            },
+        ],
+    }];
+    let mut prep118 = prepare_qlim(app118.world_mut(), &groups118).unwrap();
+    let rep_rvc118 = prep118
+        .run_cpf(CpfQlimOptions {
+            cpf: CpfOptions {
+                tol: 1e-6,
+                step0: 0.15,
+                step_max: 0.35,
+                step_min: 1e-4,
+                max_points: 200,
+                ..Default::default()
+            },
+            enable_local_qlim: true,
+            trace_lower_branch_points: 5,
+            track_spectral: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(
+        rep_rvc118.passed_nose(),
+        "IEEE 118 QLim+RVC CPF must pass nose (stop={})",
+        rep_rvc118.stop_reason()
+    );
+    println!(
+        "[CPF IEEE118+RVC] lambda_max={:.5} ({:?}, pts={}, fact={}, res={}, time={:?})",
+        rep_rvc118.lambda_max(),
+        rep_rvc118.bifurcation,
+        rep_rvc118.points.len(),
+        rep_rvc118.stats.factorizations,
+        rep_rvc118.stats.resolves,
+        rep_rvc118.stats.elapsed,
+    );
+}

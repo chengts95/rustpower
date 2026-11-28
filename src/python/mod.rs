@@ -94,6 +94,7 @@ pub fn rustpower(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<lmpf::Report>()?;
     m.add_class::<qlim::Study>()?;
     m.add_class::<qlim::Report>()?;
+    m.add_class::<qlim::PyCpfQlimReport>()?;
     m.add_class::<qlim::PyRemoteVoltageGroup>()?;
     m.add_class::<qlim::PyRemoteVoltageMember>()?;
     m.add_class::<qlim::PyRemoteGroupResult>()?;

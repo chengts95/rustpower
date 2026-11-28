@@ -16,6 +16,7 @@ use crate::basic::{
 
 use super::{
     border::QlimWorkspace,
+    cpf::{CpfQlimOptions, CpfQlimReport},
     model::{QlimOptions, QlimReport, RemoteVoltageGroup, SharedQlimBaseline},
 };
 
@@ -23,9 +24,27 @@ use super::{
 #[derive(Message)]
 struct ExecuteQlimSolve;
 
+/// Trigger message dispatched inside the QLim SubApp for each CPF-QLim/RVC trace.
+#[derive(Message)]
+struct ExecuteQlimCpf;
+
 /// SubApp-local configuration resource.
 #[derive(Resource, Clone, Copy, Debug)]
 struct ActiveQlimOptions(QlimOptions);
+
+/// SubApp-local CPF configuration resource.
+#[derive(Resource, Clone, Copy, Debug)]
+struct ActiveCpfQlimOptions(CpfQlimOptions);
+
+/// SubApp-local latest CPF result resource.
+#[derive(Resource)]
+struct LastCpfQlimResult(Result<CpfQlimReport, String>);
+
+impl Default for LastCpfQlimResult {
+    fn default() -> Self {
+        Self(Ok(CpfQlimReport::default()))
+    }
+}
 
 /// Bevy plugin installed inside the private QLim `SubApp`.
 pub struct QlimControlPlugin<S: Solve + Send + Sync + 'static = DefaultSolver> {
@@ -43,7 +62,8 @@ impl<S: Solve + Send + Sync + 'static> Default for QlimControlPlugin<S> {
 impl<S: Solve + Send + Sync + 'static> Plugin for QlimControlPlugin<S> {
     fn build(&self, app: &mut App) {
         app.add_message::<ExecuteQlimSolve>();
-        app.add_systems(Update, run_qlim_system::<S>);
+        app.add_message::<ExecuteQlimCpf>();
+        app.add_systems(Update, (run_qlim_system::<S>, run_qlim_cpf_system::<S>));
     }
 }
 
@@ -59,6 +79,20 @@ fn run_qlim_system<S: Solve + Send + Sync + 'static>(
     }
     events.clear();
     *report = workspace.solve(&baseline, &options.0);
+}
+
+fn run_qlim_cpf_system<S: Solve + Send + Sync + 'static>(
+    mut events: MessageReader<ExecuteQlimCpf>,
+    baseline: Res<SharedQlimBaseline>,
+    options: Res<ActiveCpfQlimOptions>,
+    mut workspace: ResMut<QlimWorkspace<S>>,
+    mut result: ResMut<LastCpfQlimResult>,
+) {
+    if events.is_empty() {
+        return;
+    }
+    events.clear();
+    result.0 = workspace.solve_cpf(&baseline, &options.0);
 }
 
 /// Reusable SubApp-backed Q-limit and coordinated remote-voltage-control solver.
@@ -87,6 +121,8 @@ impl<S: Solve + Default + Send + Sync + 'static> PreparedQlim<S> {
         sub_app.insert_resource(workspace);
         sub_app.insert_resource(ActiveQlimOptions(QlimOptions::default()));
         sub_app.insert_resource(QlimReport::default());
+        sub_app.insert_resource(ActiveCpfQlimOptions(CpfQlimOptions::default()));
+        sub_app.insert_resource(LastCpfQlimResult::default());
         sub_app.add_plugins(QlimControlPlugin::<S>::default());
         Ok(Self {
             sub_app,
@@ -105,6 +141,23 @@ impl<S: Solve + Default + Send + Sync + 'static> PreparedQlim<S> {
         self.sub_app.world_mut().write_message(ExecuteQlimSolve);
         self.sub_app.update();
         Ok(self.sub_app.world().resource::<QlimReport>().clone())
+    }
+
+    /// Trace a Q-limited and/or RVC-regulated continuation power-flow PV curve inside
+    /// the same isolated SubApp, reusing the invariant base `J0` symbolic factorization.
+    pub fn run_cpf(&mut self, options: CpfQlimOptions) -> Result<CpfQlimReport, String> {
+        options.validate()?;
+        self.sub_app
+            .world_mut()
+            .resource_mut::<ActiveCpfQlimOptions>()
+            .0 = options;
+        self.sub_app.world_mut().write_message(ExecuteQlimCpf);
+        self.sub_app.update();
+        self.sub_app
+            .world()
+            .resource::<LastCpfQlimResult>()
+            .0
+            .clone()
     }
 
     /// Access the immutable baseline snapshot stored in the SubApp.

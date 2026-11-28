@@ -86,5 +86,20 @@ pub trait Solve {
         Ok(())
     }
 
+    /// Optional Masked Fused Dual-Sparse Schur evaluation (`S -= W^T J0^{-1} U` without
+    /// materializing dense `Z = J0^{-1} U`). Returns `true` if handled by the backend.
+    fn factor_schur_fused(
+        &mut self,
+        _n: usize,
+        _u_cols: &[Vec<(usize, f64)>],
+        _w_rows: &[Vec<(usize, f64)>],
+        _s_row_major: &mut [f64],
+    ) -> bool {
+        false
+    }
+
+    /// Companion single-backsolve recovery `delta0 -= J0^{-1} U * delta_u` after `factor_schur_fused`.
+    fn backsolve_schur_fused(&mut self, _n: usize, _delta_u: &[f64], _delta0: &mut [f64]) {}
+
     fn reset(&mut self);
 }

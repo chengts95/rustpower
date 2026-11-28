@@ -12,6 +12,7 @@
 //!   redistribution upon individual Q saturation, and graceful release when all units saturate.
 
 pub mod border;
+pub mod cpf;
 mod kernels;
 pub mod model;
 pub mod subapp;
@@ -20,6 +21,7 @@ pub mod subapp;
 mod tests;
 
 pub use border::QlimWorkspace;
+pub use cpf::{BifurcationType, CpfQlimOptions, CpfQlimPoint, CpfQlimReport};
 pub use model::{
     BusQLimits, BusQStatus, QlimOptions, QlimReport, QlimTimings, RemoteGroupResult,
     RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember, SharedQlimBaseline,

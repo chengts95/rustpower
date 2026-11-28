@@ -677,7 +677,12 @@ impl PowerGrid {
     }
 
     /// Trace a PV curve by scaling all current net injections together.
-    #[pyo3(signature = (*, tol=1e-6, step0=0.2, step_max=1.0, step_min=1e-3, step_grow=1.3, step_shrink=0.5, max_corr_iter=10, max_points=300, base_max_iter=100))]
+    ///
+    /// Supports two execution modes seamlessly:
+    /// - Default (`enforce_q_lims=False`, `remote_groups=None`): classic unconstrained CPF.
+    /// - With `enforce_q_lims=True` or `remote_groups`: unified `(k+1)x(k+1)` Box-MCP CPF
+    ///   inside an isolated `SubApp` (bidirectional Q-limits + coordinated multi-gen RVC).
+    #[pyo3(signature = (*, tol=1e-6, step0=0.2, step_max=1.0, step_min=1e-3, step_grow=1.3, step_shrink=0.5, max_corr_iter=10, max_points=300, base_max_iter=100, enforce_q_lims=false, remote_groups=None, allow_pv_release=true, base_lambda=1.0, trace_lower_branch_points=0, track_spectral=false))]
     #[allow(clippy::too_many_arguments)]
     fn run_cpf(
         &mut self,
@@ -690,6 +695,12 @@ impl PowerGrid {
         max_corr_iter: usize,
         max_points: usize,
         base_max_iter: usize,
+        enforce_q_lims: bool,
+        remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+        allow_pv_release: bool,
+        base_lambda: f64,
+        trace_lower_branch_points: usize,
+        track_spectral: bool,
     ) -> PyResult<super::cpf::Report> {
         super::cpf::run(
             &mut self.inner,
@@ -702,6 +713,58 @@ impl PowerGrid {
             max_corr_iter,
             max_points,
             base_max_iter,
+            enforce_q_lims,
+            remote_groups,
+            allow_pv_release,
+            base_lambda,
+            trace_lower_branch_points,
+            track_spectral,
+        )
+    }
+
+    /// Trace a unified Box-MCP CPF PV curve with full Q-limit, RVC, SNB/LIB bifurcation,
+    /// and optional spectral (`sigma_min(J0)` vs. `sigma_min(S)`) diagnostics.
+    #[pyo3(signature = (*, tol=1e-6, step0=0.2, step_max=1.0, step_min=1e-3, step_grow=1.3, step_shrink=0.5, max_corr_iter=10, max_points=300, base_max_iter=100, enable_local_qlim=true, remote_groups=None, allow_pv_release=true, gamma_scale=1.0, use_multi_rhs=true, base_lambda=1.0, trace_lower_branch_points=0, track_spectral=false))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_cpf_qlim(
+        &mut self,
+        tol: f64,
+        step0: f64,
+        step_max: f64,
+        step_min: f64,
+        step_grow: f64,
+        step_shrink: f64,
+        max_corr_iter: usize,
+        max_points: usize,
+        base_max_iter: usize,
+        enable_local_qlim: bool,
+        remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+        allow_pv_release: bool,
+        gamma_scale: f64,
+        use_multi_rhs: bool,
+        base_lambda: f64,
+        trace_lower_branch_points: usize,
+        track_spectral: bool,
+    ) -> PyResult<super::qlim::PyCpfQlimReport> {
+        super::qlim::run_cpf_on_grid(
+            &mut self.inner,
+            tol,
+            step0,
+            step_max,
+            step_min,
+            step_grow,
+            step_shrink,
+            max_corr_iter,
+            max_points,
+            base_max_iter,
+            enable_local_qlim,
+            remote_groups,
+            allow_pv_release,
+            gamma_scale,
+            use_multi_rhs,
+            base_lambda,
+            trace_lower_branch_points,
+            track_spectral,
         )
     }
 

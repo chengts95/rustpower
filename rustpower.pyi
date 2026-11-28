@@ -222,7 +222,26 @@ class PowerGrid:
                 step_max: float = 1.0, step_min: float = 1e-3,
                 step_grow: float = 1.3, step_shrink: float = 0.5,
                 max_corr_iter: int = 10, max_points: int = 300,
-                base_max_iter: int = 100) -> CpfReport: ...
+                base_max_iter: int = 100,
+                enforce_q_lims: bool = False,
+                remote_groups: Optional[list[RemoteVoltageGroup]] = None,
+                allow_pv_release: bool = True,
+                base_lambda: float = 1.0,
+                trace_lower_branch_points: int = 0,
+                track_spectral: bool = False) -> CpfReport: ...
+    def run_cpf_qlim(self, *, tol: float = 1e-6, step0: float = 0.2,
+                     step_max: float = 1.0, step_min: float = 1e-3,
+                     step_grow: float = 1.3, step_shrink: float = 0.5,
+                     max_corr_iter: int = 10, max_points: int = 300,
+                     base_max_iter: int = 100,
+                     enable_local_qlim: bool = True,
+                     remote_groups: Optional[list[RemoteVoltageGroup]] = None,
+                     allow_pv_release: bool = True,
+                     gamma_scale: float = 1.0,
+                     use_multi_rhs: bool = True,
+                     base_lambda: float = 1.0,
+                     trace_lower_branch_points: int = 0,
+                     track_spectral: bool = False) -> CpfQlimReport: ...
     def prepare_n1(self, faults: Optional[Any] = None, *,
                    initialization: Literal["base-ac", "dc"] = "base-ac",
                    voltage_limits: bool = False,
@@ -547,6 +566,40 @@ class QlimReport:
     @property
     def timings_ms(self) -> dict[str, float]: ...
 
+class CpfQlimReport:
+    @property
+    def passed_nose(self) -> bool: ...
+    @property
+    def lambda_max(self) -> float: ...
+    @property
+    def stop_reason(self) -> str: ...
+    @property
+    def bifurcation_type(self) -> Literal["none", "snb", "lib"]: ...
+    @property
+    def trigger_buses(self) -> list[int]: ...
+    @property
+    def nose(self) -> Optional[CpfNose]: ...
+    @property
+    def lambda_values(self) -> np.ndarray: ...
+    @property
+    def voltages(self) -> np.ndarray: ...
+    @property
+    def corrector_iterations(self) -> np.ndarray: ...
+    @property
+    def clamped_qmax(self) -> np.ndarray: ...
+    @property
+    def clamped_qmin(self) -> np.ndarray: ...
+    @property
+    def active_border_k(self) -> np.ndarray: ...
+    @property
+    def t_lambda(self) -> np.ndarray: ...
+    @property
+    def sigma_min_j0(self) -> np.ndarray: ...
+    @property
+    def sigma_min_s(self) -> np.ndarray: ...
+    @property
+    def stats(self) -> dict[str, float | int]: ...
+
 class QlimStudy:
     @property
     def owner(self) -> PowerGrid: ...
@@ -566,5 +619,17 @@ class QlimStudy:
             enable_adaptive_promotion: bool = True,
             promote_k_cap: int = 48,
             promote_z_budget_bytes: int = 6 * 1024 * 1024) -> QlimReport: ...
+    def run_cpf(self, *, tol: float = 1e-6, step0: float = 0.2,
+                step_max: float = 1.0, step_min: float = 1e-3,
+                step_grow: float = 1.3, step_shrink: float = 0.5,
+                max_corr_iter: int = 10, max_points: int = 300,
+                base_max_iter: int = 100,
+                enable_local_qlim: bool = True,
+                allow_pv_release: bool = True,
+                gamma_scale: float = 1.0,
+                use_multi_rhs: bool = True,
+                base_lambda: float = 1.0,
+                trace_lower_branch_points: int = 0,
+                track_spectral: bool = False) -> CpfQlimReport: ...
     def reset(self) -> None: ...
     def apply(self) -> None: ...

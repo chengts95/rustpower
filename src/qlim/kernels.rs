@@ -118,6 +118,88 @@ pub(crate) fn fill_local_pv_u_col(
     u_col[g_perm] += s_calc[g_perm].re * inv_k;
 }
 
+/// Sparse counterpart of `fill_local_pv_u_col`: emits `(row, val)` pairs directly without zeroing `n_state`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fill_local_pv_u_col_sparse(
+    base: &SharedQlimBaseline,
+    pq_ends: &[usize],
+    active_ends: &[usize],
+    v: &[Complex64],
+    inv_vmag: &[f64],
+    s_calc: &[Complex64],
+    g_perm: usize,
+    u_out: &mut Vec<(usize, f64)>,
+) {
+    let start = base.y_bus.col_offsets()[g_perm];
+    let ri = base.y_bus.row_indices();
+    let y = base.y_bus.values();
+    let n_active = base.npq + base.npv;
+    let pq = pq_ends[g_perm];
+    let active = active_ends[g_perm];
+
+    let ek = v[g_perm].re;
+    let fk = v[g_perm].im;
+    let inv_k = inv_vmag[g_perm];
+
+    for t in 0..pq {
+        let p = start + t;
+        let i = ri[p];
+        let yi = y[p];
+        let vi = v[i];
+        let va_re = yi.re * ek - yi.im * fk;
+        let va_im = yi.re * fk + yi.im * ek;
+        let j11 = vi.im * va_re - vi.re * va_im;
+        let j21 = -(vi.re * va_re + vi.im * va_im);
+        u_out.push((i, -j21 * inv_k));
+        u_out.push((n_active + i, j11 * inv_k));
+    }
+    for t in pq..active {
+        let p = start + t;
+        let i = ri[p];
+        let yi = y[p];
+        let vi = v[i];
+        let va_re = yi.re * ek - yi.im * fk;
+        let va_im = yi.re * fk + yi.im * ek;
+        let j21 = -(vi.re * va_re + vi.im * va_im);
+        let mut val = -j21 * inv_k;
+        if i == g_perm {
+            val += s_calc[g_perm].re * inv_k;
+        }
+        u_out.push((i, val));
+    }
+}
+
+/// Sparse counterpart of `fill_remote_u_col`: emits `(row, val)` pairs directly.
+pub(crate) fn fill_remote_u_col_sparse(
+    grp: &PreparedRemoteGroup,
+    mode: RemoteMode,
+    lam: f64,
+    n_active: usize,
+    u_out: &mut Vec<(usize, f64)>,
+) -> bool {
+    if mode != RemoteMode::Regulating {
+        return false;
+    }
+    let eps = 1e-12;
+    let mut any_unsat = false;
+    for m in &grp.members {
+        if m.is_unsaturated(lam, eps) {
+            u_out.push((n_active + m.perm_bus, -m.alpha));
+            any_unsat = true;
+        }
+    }
+    if !any_unsat {
+        for m in &grp.members {
+            let raw = m.q0_pu + m.alpha * lam;
+            if raw >= m.q_min_pu - 1e-9 && raw <= m.q_max_pu + 1e-9 {
+                u_out.push((n_active + m.perm_bus, -m.alpha));
+                any_unsat = true;
+            }
+        }
+    }
+    any_unsat
+}
+
 /// Fill sparse remote-group column `U_m = dF0 / dlambda_m = -sum_{i in active} alpha_i * e_{Q_{g_i}}`.
 /// Returns `true` if at least one entry is non-zero.
 pub(crate) fn fill_remote_u_col(

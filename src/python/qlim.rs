@@ -5,7 +5,7 @@
 //! [`PreparedQlim`] snapshot tied to its source [`PowerGrid`] and never mutates
 //! the source grid unless [`Study::apply`] is called explicitly.
 
-use numpy::IntoPyArray;
+use numpy::{IntoPyArray, PyArray1, PyArray2};
 use pyo3::{
     exceptions::{PyRuntimeError, PyValueError},
     prelude::*,
@@ -15,9 +15,11 @@ use pyo3::{
 use crate::basic::ecs::elements::PFCommonData;
 use crate::basic::ecs::network::{DataOps, PowerFlow};
 use crate::basic::ecs::powerflow::systems::PowerFlowMat;
+use crate::cpf::CpfOptions;
 use crate::qlim::{
-    BusQStatus, PreparedQlim, QlimOptions, RemoteGroupStatus, RemoteVoltageGroup,
-    RemoteVoltageMember, prepare_qlim,
+    BifurcationType, BusQStatus, CpfQlimOptions, CpfQlimReport as NativeCpfQlimReport,
+    PreparedQlim, QlimOptions, RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
+    prepare_qlim,
 };
 
 use super::grid::PowerGrid;
@@ -382,6 +384,74 @@ impl Study {
         })
     }
 
+    /// Trace a Q-limited / RVC-regulated continuation PV curve inside this isolated SubApp.
+    #[pyo3(signature = (
+        *,
+        tol = 1e-6,
+        step0 = 0.2,
+        step_max = 1.0,
+        step_min = 1e-3,
+        step_grow = 1.3,
+        step_shrink = 0.5,
+        max_corr_iter = 10,
+        max_points = 300,
+        base_max_iter = 100,
+        enable_local_qlim = true,
+        allow_pv_release = true,
+        gamma_scale = 1.0,
+        use_multi_rhs = true,
+        base_lambda = 1.0,
+        trace_lower_branch_points = 0,
+        track_spectral = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_cpf(
+        &mut self,
+        tol: f64,
+        step0: f64,
+        step_max: f64,
+        step_min: f64,
+        step_grow: f64,
+        step_shrink: f64,
+        max_corr_iter: usize,
+        max_points: usize,
+        base_max_iter: usize,
+        enable_local_qlim: bool,
+        allow_pv_release: bool,
+        gamma_scale: f64,
+        use_multi_rhs: bool,
+        base_lambda: f64,
+        trace_lower_branch_points: usize,
+        track_spectral: bool,
+    ) -> PyResult<PyCpfQlimReport> {
+        let options = CpfQlimOptions {
+            cpf: CpfOptions {
+                tol,
+                step0,
+                step_max,
+                step_min,
+                step_grow,
+                step_shrink,
+                max_corr_iter,
+                max_points,
+                base_max_iter,
+            },
+            enable_local_qlim,
+            allow_pv_release,
+            gamma_scale,
+            use_multi_rhs,
+            base_lambda,
+            trace_lower_branch_points,
+            track_spectral,
+        };
+        options.validate().map_err(PyValueError::new_err)?;
+        let inner = self
+            .prepared
+            .run_cpf(options)
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PyCpfQlimReport { inner })
+    }
+
     /// Clear cached symbolic and numeric linear solver factors inside the SubApp.
     fn reset(&mut self) {
         self.prepared.reset();
@@ -430,23 +500,182 @@ impl Study {
     }
 }
 
-pub fn prepare(
-    grid: Py<PowerGrid>,
-    py: Python<'_>,
-    remote_groups: Option<Vec<PyRemoteVoltageGroup>>,
-) -> PyResult<Study> {
-    let mut g = grid.borrow_mut(py);
-    if !g.inner.world().contains_resource::<PowerFlowMat>() {
-        g.inner.run_pf();
+/// Report returned by unified Box-MCP CPF (`QlimStudy.run_cpf` / `PowerGrid.run_cpf_qlim`).
+#[pyclass(name = "CpfQlimReport")]
+pub struct PyCpfQlimReport {
+    pub(crate) inner: NativeCpfQlimReport,
+}
+
+#[pymethods]
+impl PyCpfQlimReport {
+    #[getter]
+    fn passed_nose(&self) -> bool {
+        self.inner.passed_nose()
     }
-    let sbase = g
-        .inner
-        .world()
+
+    #[getter]
+    fn lambda_max(&self) -> f64 {
+        self.inner.lambda_max()
+    }
+
+    #[getter]
+    fn stop_reason(&self) -> &'static str {
+        self.inner.stop_reason()
+    }
+
+    #[getter]
+    fn bifurcation_type(&self) -> &'static str {
+        match &self.inner.bifurcation {
+            BifurcationType::None => "none",
+            BifurcationType::SaddleNode => "snb",
+            BifurcationType::LimitInduced { .. } => "lib",
+        }
+    }
+
+    #[getter]
+    fn trigger_buses(&self) -> Vec<usize> {
+        match &self.inner.bifurcation {
+            BifurcationType::LimitInduced { trigger_buses } => trigger_buses.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[getter]
+    fn nose(&self) -> Option<super::cpf::Nose> {
+        self.inner.nose.as_ref().map(|n| super::cpf::Nose {
+            lambda: n.lambda,
+            voltage: n.voltage.as_slice().to_vec(),
+        })
+    }
+
+    #[getter]
+    fn lambda_values<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.lambda)
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn voltages<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<Bound<'py, PyArray2<num_complex::Complex64>>> {
+        let rows = self
+            .inner
+            .points
+            .iter()
+            .map(|p| p.voltage.as_slice().to_vec())
+            .collect::<Vec<_>>();
+        PyArray2::from_vec2(py, &rows)
+            .map_err(|e| PyValueError::new_err(format!("CPF voltage matrix mismatch: {e}")))
+    }
+
+    #[getter]
+    fn corrector_iterations<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.corrector_iterations as u64)
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn clamped_qmax<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.clamped_qmax as u64)
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn clamped_qmin<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.clamped_qmin as u64)
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn active_border_k<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.active_border_k as u64)
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn t_lambda<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.t_lambda)
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn sigma_min_j0<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.sigma_min_j0.unwrap_or(f64::NAN))
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn sigma_min_s<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<f64>> {
+        self.inner
+            .points
+            .iter()
+            .map(|p| p.sigma_min_s.unwrap_or(f64::NAN))
+            .collect::<Vec<_>>()
+            .into_pyarray(py)
+    }
+
+    #[getter]
+    fn stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let stats = PyDict::new(py);
+        stats.set_item("factorizations", self.inner.stats.factorizations)?;
+        stats.set_item("resolves", self.inner.stats.resolves)?;
+        stats.set_item("elapsed_seconds", self.inner.stats.elapsed.as_secs_f64())?;
+        Ok(stats)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "CpfQlimReport(points={}, passed_nose={}, bifurcation='{}', lambda_max={:.5}, stop_reason='{}')",
+            self.inner.points.len(),
+            self.inner.passed_nose(),
+            self.bifurcation_type(),
+            self.inner.lambda_max(),
+            self.inner.stop_reason(),
+        )
+    }
+}
+
+pub(crate) fn grid_sbase(grid: &crate::basic::ecs::network::PowerGrid) -> f64 {
+    grid.world()
         .get_resource::<PFCommonData>()
         .map(|c| c.sbase)
-        .unwrap_or(100.0);
+        .unwrap_or(100.0)
+}
 
-    let native_groups: Vec<RemoteVoltageGroup> = remote_groups
+pub(crate) fn to_native_groups(
+    remote_groups: Option<Vec<PyRemoteVoltageGroup>>,
+    sbase: f64,
+) -> Vec<RemoteVoltageGroup> {
+    remote_groups
         .unwrap_or_default()
         .into_iter()
         .map(|grp| RemoteVoltageGroup {
@@ -464,8 +693,20 @@ pub fn prepare(
                 })
                 .collect(),
         })
-        .collect();
+        .collect()
+}
 
+pub fn prepare(
+    grid: Py<PowerGrid>,
+    py: Python<'_>,
+    remote_groups: Option<Vec<PyRemoteVoltageGroup>>,
+) -> PyResult<Study> {
+    let mut g = grid.borrow_mut(py);
+    if !g.inner.world().contains_resource::<PowerFlowMat>() {
+        g.inner.run_pf();
+    }
+    let sbase = grid_sbase(&g.inner);
+    let native_groups = to_native_groups(remote_groups, sbase);
     let prepared = prepare_qlim(g.inner.world_mut(), &native_groups).map_err(PyValueError::new_err)?;
     drop(g);
     Ok(Study {
@@ -473,4 +714,54 @@ pub fn prepare(
         prepared,
         sbase,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cpf_on_grid(
+    grid: &mut crate::basic::ecs::network::PowerGrid,
+    tol: f64,
+    step0: f64,
+    step_max: f64,
+    step_min: f64,
+    step_grow: f64,
+    step_shrink: f64,
+    max_corr_iter: usize,
+    max_points: usize,
+    base_max_iter: usize,
+    enable_local_qlim: bool,
+    remote_groups: Option<Vec<PyRemoteVoltageGroup>>,
+    allow_pv_release: bool,
+    gamma_scale: f64,
+    use_multi_rhs: bool,
+    base_lambda: f64,
+    trace_lower_branch_points: usize,
+    track_spectral: bool,
+) -> PyResult<PyCpfQlimReport> {
+    let options = CpfQlimOptions {
+        cpf: CpfOptions {
+            tol,
+            step0,
+            step_max,
+            step_min,
+            step_grow,
+            step_shrink,
+            max_corr_iter,
+            max_points,
+            base_max_iter,
+        },
+        enable_local_qlim,
+        allow_pv_release,
+        gamma_scale,
+        use_multi_rhs,
+        base_lambda,
+        trace_lower_branch_points,
+        track_spectral,
+    };
+    options.validate().map_err(PyValueError::new_err)?;
+    let sbase = grid_sbase(grid);
+    let native_groups = to_native_groups(remote_groups, sbase);
+    let inner = grid
+        .run_cpf_qlim(options, &native_groups)
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(PyCpfQlimReport { inner })
 }

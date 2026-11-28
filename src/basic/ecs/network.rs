@@ -323,6 +323,24 @@ impl PowerGrid {
         }
         Ok(report)
     }
+
+    /// Trace a PV curve with unified Box-MCP local Q-limits and/or coordinated
+    /// multi-generator remote voltage control (RVC) inside an isolated `SubApp`.
+    ///
+    /// Leaves the source ECS `World` unmodified while reusing the invariant base
+    /// `J0` symbolic factorization across all active-set transitions and nose/LIB points.
+    pub fn run_cpf_qlim(
+        &mut self,
+        options: crate::qlim::CpfQlimOptions,
+        remote_groups: &[crate::qlim::RemoteVoltageGroup],
+    ) -> Result<crate::qlim::CpfQlimReport, String> {
+        options.validate()?;
+        if !self.world().contains_resource::<PowerFlowMat>() {
+            self.run_pf();
+        }
+        let mut prepared = crate::qlim::prepare_qlim(self.world_mut(), remote_groups)?;
+        prepared.run_cpf(options)
+    }
 }
 impl DataOps for PowerGrid {
     fn world(&self) -> &World {
