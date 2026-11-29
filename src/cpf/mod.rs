@@ -34,6 +34,22 @@
 //! Costs are reported as factorizations and resolves rather than outer iterations.
 //! Every tangent solve also counts as one factorization.
 
+pub mod driver;
+pub mod kernel;
+pub mod standard;
+pub mod study;
+
+pub use driver::run_continuation_driver;
+pub use kernel::{
+    BifurcationType, ContinuationCoords, CorrectorOutcome, CpfKernel, CpfKernelRes,
+    CpfPointRecord, CpfRunOptions, CpfStudyReport, LibCornerOutput, TangentOutput,
+};
+pub use standard::{StandardCpfKernel, StandardCpfPlugin};
+pub use study::{
+    CpfBaseline, CpfBusQLimit, CpfPluginErrorRes, CpfStudy, CpfStudyError, PreparedCpf,
+    PreparedCpfRes, prepare_cpf_for,
+};
+
 use nalgebra::DVector;
 use nalgebra_sparse::CscMatrix;
 use num_complex::Complex64;

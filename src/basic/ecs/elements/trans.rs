@@ -245,6 +245,7 @@ pub struct TransSnapShotReg;
 impl SnaptShotRegGroup for TransSnapShotReg {
     fn register_snap_shot(reg: &mut SnapshotRegistry) {
         reg.register::<TransformerID>();
+        reg.register::<Port4MatPatch>();
         reg.register_named::<TransformerDevice>("trafo");
         #[cfg(feature = "arrow")]
         {

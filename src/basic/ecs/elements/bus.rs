@@ -117,6 +117,7 @@ impl SnaptShotRegGroup for BusSnapShotReg {
     fn register_snap_shot(reg: &mut SnapshotRegistry) {
         reg.register::<BusID>();
         reg.register::<PPBusID>();
+        reg.register::<VBusPu>();
         reg.register::<Zone>();
         reg.register_with::<Name, NameWrapper>();
         VmLimitPerUnit::register_snap_shot(reg);

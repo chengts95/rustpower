@@ -68,6 +68,12 @@ pub trait Solve {
         Err("linear solver does not retain a reusable factorization")
     }
 
+    /// Solve the transposed system `A^T x = b` with the most recent factorization.
+    /// Used by zero-copy fused wavefront Schur in CPF (`(t^T J0^{-1}) U = (J0^{-T} t)^T U`).
+    fn resolve_transpose(&mut self, _b: &mut [f64]) -> Result<(), &'static str> {
+        Err("linear solver does not support transposed resolve")
+    }
+
     /// Solve `nrhs` column-major right-hand sides stored contiguously in `b`
     /// (`b.len() == n * nrhs`) using the most recent factorization.
     /// Backends with native multi-RHS kernels (e.g. KLU, Faer) override this

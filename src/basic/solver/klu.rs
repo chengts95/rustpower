@@ -83,6 +83,17 @@ impl Solve for KLUSolver {
         Ok(())
     }
 
+    fn resolve_transpose(&mut self, b: &mut [f64]) -> Result<(), &'static str> {
+        if self.0.numeric.is_null() {
+            return Err("KLU has no reusable numeric factorization");
+        }
+        let status = unsafe { self.0.tsolve(b.as_mut_ptr(), b.len() as i64, 1) };
+        if status != 0 {
+            return Err("error occurred when calling KLU transposed solve");
+        }
+        Ok(())
+    }
+
     fn resolve_multi(&mut self, b: &mut [f64], nrhs: usize) -> Result<(), &'static str> {
         if nrhs == 0 {
             return Ok(());

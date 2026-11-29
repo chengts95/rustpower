@@ -174,6 +174,11 @@ impl KLUSolver {
         (*self.common).status.into()
     }
 
+    pub unsafe fn tsolve(&mut self, b: *mut f64, n: i64, bn: i64) -> i64 {
+        klu_l_tsolve(self.symbolic, self.numeric, n, bn, b, self.common);
+        (*self.common).status.into()
+    }
+
     /// Extract single-block CSC factors `(L, U, P, Q, Rs, scale)` into caller-reused buffers.
     /// Returns `true` if `symbolic` and `numeric` are valid and `nzoff == 0` (single BTF block).
     #[allow(clippy::too_many_arguments)]

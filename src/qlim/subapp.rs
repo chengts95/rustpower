@@ -47,11 +47,11 @@ impl Default for LastCpfQlimResult {
 }
 
 /// Bevy plugin installed inside the private QLim `SubApp`.
-pub struct QlimControlPlugin<S: Solve + Send + Sync + 'static = DefaultSolver> {
+pub struct QlimControlPlugin<S: Solve + Default + Send + Sync + 'static = DefaultSolver> {
     _marker: std::marker::PhantomData<S>,
 }
 
-impl<S: Solve + Send + Sync + 'static> Default for QlimControlPlugin<S> {
+impl<S: Solve + Default + Send + Sync + 'static> Default for QlimControlPlugin<S> {
     fn default() -> Self {
         Self {
             _marker: std::marker::PhantomData,
@@ -59,7 +59,7 @@ impl<S: Solve + Send + Sync + 'static> Default for QlimControlPlugin<S> {
     }
 }
 
-impl<S: Solve + Send + Sync + 'static> Plugin for QlimControlPlugin<S> {
+impl<S: Solve + Default + Send + Sync + 'static> Plugin for QlimControlPlugin<S> {
     fn build(&self, app: &mut App) {
         app.add_message::<ExecuteQlimSolve>();
         app.add_message::<ExecuteQlimCpf>();
@@ -81,7 +81,7 @@ fn run_qlim_system<S: Solve + Send + Sync + 'static>(
     *report = workspace.solve(&baseline, &options.0);
 }
 
-fn run_qlim_cpf_system<S: Solve + Send + Sync + 'static>(
+fn run_qlim_cpf_system<S: Solve + Default + Send + Sync + 'static>(
     mut events: MessageReader<ExecuteQlimCpf>,
     baseline: Res<SharedQlimBaseline>,
     options: Res<ActiveCpfQlimOptions>,

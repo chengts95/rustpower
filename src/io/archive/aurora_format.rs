@@ -156,7 +156,14 @@ impl Plugin for ArchivePlugin {
         let mut case_file_reg = Arc::new(build_snapshot_registry());
         reg.case_file_reg = case_file_reg.clone();
         let d = unsafe { case_file_reg.get_mut_unchecked() };
-        register_res_all!(d, [PowerFlowConfig, PFCommonData,]);
+        register_res_all!(
+            d,
+            [
+                PowerFlowConfig,
+                PFCommonData,
+                crate::qlim::model::RemoteVoltageGroups,
+            ]
+        );
         let pf_reg = Arc::new({
             let mut pf_reg = SnapshotRegistry::default();
             pf_reg.register_with::<ChildOf, ChildOfWrapper>();

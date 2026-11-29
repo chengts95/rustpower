@@ -26,7 +26,7 @@ pub struct BusQLimits {
 ///
 /// The generator reactive output is parameterized as
 /// `Q_i(lambda) = clip(q0_pu + alpha * lambda, q_min_pu, q_max_pu)`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RemoteVoltageMember {
     /// Physical (original) bus matrix index of the generator bus.
     pub bus_index: usize,
@@ -41,7 +41,7 @@ pub struct RemoteVoltageMember {
 }
 
 /// Coordinated remote voltage regulation specification (supports 1 or more generators).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RemoteVoltageGroup {
     /// Physical (original) bus matrix index of the regulated remote bus.
     pub target_bus_index: usize,
@@ -50,6 +50,11 @@ pub struct RemoteVoltageGroup {
     /// Participating generators sharing reactive output for this target bus.
     pub members: Vec<RemoteVoltageMember>,
 }
+
+/// ECS resource storing configured or imported remote voltage regulation groups
+/// for seamless archival alongside the network topology.
+#[derive(Resource, Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct RemoteVoltageGroups(pub Vec<RemoteVoltageGroup>);
 
 /// Solver options for bordered Schur-complement Q-limit and remote voltage control.
 #[derive(Clone, Copy, Debug)]
@@ -292,6 +297,35 @@ pub struct SharedQlimBaseline {
 }
 
 impl SharedQlimBaseline {
+    /// Build an immutable QLim/RVC baseline directly from a frozen [`crate::cpf::CpfBaseline`]
+    /// without re-querying the source `World` (used by `AugmentedBorderPlugin` inside `CpfStudy`).
+    pub fn from_cpf_baseline(
+        cpf_base: &crate::cpf::CpfBaseline,
+        remote_groups: &[RemoteVoltageGroup],
+    ) -> Result<Self, String> {
+        let base_mat = &cpf_base.mat;
+        let sbase = cpf_base.sbase;
+        let merged_index = |i: usize| cpf_base.merged_index(i);
+        let bus_limits: Vec<Option<BusQLimits>> = cpf_base
+            .bus_q_limits
+            .iter()
+            .map(|opt| {
+                opt.map(|l| BusQLimits {
+                    min_pu: l.min_pu,
+                    max_pu: l.max_pu,
+                })
+            })
+            .collect();
+        Self::from_parts(
+            base_mat.clone(),
+            sbase,
+            &bus_limits,
+            &cpf_base.q_fixed_orig,
+            remote_groups,
+            &merged_index,
+        )
+    }
+
     /// Extract an immutable numerical baseline from an initialized source `World`.
     pub fn from_world(
         world: &mut World,
@@ -311,8 +345,27 @@ impl SharedQlimBaseline {
 
         let (bus_limits, q_fixed_orig) =
             collect_bus_q_limits_and_fixed(world, n_bus, sbase, &merged_index);
+        Self::from_parts(
+            base_mat,
+            sbase,
+            &bus_limits,
+            &q_fixed_orig,
+            remote_groups,
+            &merged_index,
+        )
+    }
+
+    fn from_parts(
+        base_mat: PowerFlowMat,
+        sbase: f64,
+        bus_limits: &[Option<BusQLimits>],
+        q_fixed_orig: &[f64],
+        remote_groups: &[RemoteVoltageGroup],
+        merged_index: &impl Fn(usize) -> usize,
+    ) -> Result<Self, String> {
+        let n_bus = base_mat.v_bus_init.len();
         let remote_gen_buses =
-            validate_remote_groups(remote_groups, n_bus, &base_mat, &merged_index)?;
+            validate_remote_groups(remote_groups, n_bus, &base_mat, merged_index)?;
 
         let need_repartition = remote_gen_buses
             .iter()
@@ -384,9 +437,9 @@ impl SharedQlimBaseline {
             remote_groups,
             &y_bus,
             &to_perm,
-            &q_fixed_orig,
+            q_fixed_orig,
             &mut s_bus,
-            &merged_index,
+            merged_index,
         );
 
         Ok(Self {
