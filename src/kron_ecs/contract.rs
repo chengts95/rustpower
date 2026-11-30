@@ -1,0 +1,567 @@
+//! Pure-matrix contract between ECS plugins / recursive [`VirtualPowerPlantMesh`]es
+//! and the invariant-symbolic host linear solver.
+//!
+//! Design invariants:
+//! - Zero Bevy `Changed<T>` change detection anywhere; all external actions flow through
+//!   explicit deterministic command pipes (`HostCommandPipe`, or per-plugin command queues).
+//! - Zero device/constraint enums in the core contract.
+//! - The linear solver (`SolverUpdate`) sees strictly `HostGrid`, `HostState`,
+//!   `PortStampTable` (Channel A: inward `b = 1` condensation), and `BorderTable`
+//!   (Channel B: outward `k`-port on-demand Schur borders).
+
+use std::time::Duration;
+
+use bevy_ecs::prelude::*;
+use bevy_ecs::schedule::ScheduleLabel;
+use nalgebra_sparse::CscMatrix;
+use num_complex::Complex64;
+
+use crate::basic::jacobian_cache::JacobianCache;
+
+/// Sentinel index for empty sparse lookup slots in [`PortStampTable`].
+pub const NO_PORT_ENTRY: u32 = u32::MAX;
+
+/// Schedule Phase 0 (explicit reset): plugins reset their runtime active sets & internal
+/// states before a fresh solve without coupling `KronHost` to plugin types.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverReset;
+
+/// Schedule Phase 1: archetypes, constraint plugins, and nested VPP meshes read
+/// `HostGrid` + `HostState` and emit pure numeric contributions into
+/// [`PortStampTable`] and [`BorderTable`].
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverPre;
+
+/// Ordered system sets within [`SolverPre`] so plugins communicate strictly through
+/// [`PortStampTable`] and [`BorderTable`] without querying each other's components.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PreSet {
+    /// Drain per-plugin explicit command pipes (zero `Changed<T>`).
+    FlushPluginCommands,
+    /// Channel A producers (`TerminalPlant`, `PoiRvcStar`, `RemoteRvc` member Q, `b=1` VPP).
+    Condense1Port,
+    /// Refresh `s_calc_total = s_calc_grid + PortStampTable.s_port` and Q-limit activation latch.
+    ActivateQlim,
+    /// Channel B VM-port allocation (`MeshedPv`, saturated `PoiRvcStar`) so `vm_border_of` is ready.
+    RegisterVmBorders,
+    /// Channel B sparse row/col emission (`MeshedPv`, saturated `PoiRvcStar`, `RemoteRvc`, `b>=2` VPP).
+    EmitBorders,
+    /// Outer-framework border emission (`CpfBorderPlugin`) that reads all active borders `0..k`.
+    EmitOuterBorders,
+}
+
+/// Schedule Phase 2: pure matrix solver — assembles `J_host` + `PortStampTable` stamps,
+/// refactorizes KLU (invariant symbolic structure), and solves `BorderTable` via
+/// Wavefront Schur to write `HostState::{dx_0, du}`.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverUpdate;
+
+/// Schedule Phase 3: host applies damped voltage updates, and archetypes / nested VPPs
+/// read `HostState::{dx_0, du}` to execute internal recovery and Box-MCP updates.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverPost;
+
+/// Ordered system sets within [`SolverPost`] for unified global positivity-guarded damping.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PostSet {
+    /// Outer frameworks (e.g. CPF) publish scalar increments such as `HostState.d_alpha`.
+    ExtractOuterStep,
+    /// Recover internal steps (e.g. `PoiRvcStar` `d_lambda`) and tighten `HostState.damping`.
+    ComputeDamping,
+    /// Apply `HostState.damping`-scaled updates to host voltages and all plugin internal states.
+    ApplyUpdates,
+}
+
+/// Operating mode of the explicit top-level [`super::host::KronHost`] loop.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SolveMode {
+    /// Standard Newton-Raphson step (`J * dx = -F`).
+    #[default]
+    Newton,
+    /// Continuation manifold tangent step (`J_aug * t = [0; 1]`).
+    Tangent,
+    /// Subdomain condensation pass (factors `J_AA` without overwriting voltage).
+    Condense,
+}
+
+/// Immutable host transmission backbone (`[PQ | PV | Slack]`) with a 100% invariant
+/// CSC symbolic Jacobian structure.
+#[derive(Resource, Clone)]
+pub struct HostGrid {
+    pub n_host: usize,
+    pub npq: usize,
+    pub npv: usize,
+    pub sbase: f64,
+    /// Pure host-to-host transmission admittance matrix (no condensed 1-port plant GSU branches).
+    pub y_host: CscMatrix<Complex64>,
+    /// Conjugate-transpose mirror index table into `y_host.values()`.
+    pub mirror: Vec<usize>,
+    /// Precomputed invariant CSC Jacobian pattern for `[PQ | PV | Slack]`.
+    pub j_pat: JacobianCache,
+    /// Base scheduled net power injection `P_spec + j Q_fixed` (p.u.) in permuted host order.
+    pub s_base_pu: Vec<Complex64>,
+    /// Loading-direction power vector (p.u.) in permuted host order (`S_eff(alpha) = s_base + (alpha - 1) * s_dir`).
+    pub s_dir_pu: Vec<Complex64>,
+    /// Initial complex voltages in permuted host order.
+    pub v_init: Vec<Complex64>,
+    /// Permuted host index -> original full-grid bus index.
+    pub perm_to_orig: Vec<usize>,
+    /// Original full-grid bus index -> permuted host index (`usize::MAX` if condensed off-host).
+    pub orig_to_host_perm: Vec<usize>,
+    /// Total number of buses in the full physical grid (including condensed internal buses).
+    pub n_orig_buses: usize,
+}
+
+impl HostGrid {
+    #[inline]
+    pub fn n_active(&self) -> usize {
+        self.npq + self.npv
+    }
+
+    #[inline]
+    pub fn n_state(&self) -> usize {
+        self.npv + 2 * self.npq
+    }
+
+    #[inline]
+    pub fn effective_s_inj(&self, perm_bus: usize, alpha: f64) -> Complex64 {
+        if (alpha - 1.0).abs() <= 1e-15 {
+            self.s_base_pu[perm_bus]
+        } else {
+            self.s_base_pu[perm_bus] + self.s_dir_pu[perm_bus] * (alpha - 1.0)
+        }
+    }
+}
+
+/// Immutable mapping from numerical bus indices back to source ECS entities
+/// (mirroring `crate::n1`'s entity catalog for zero-overhead post-processing).
+#[derive(Resource, Clone, Default)]
+pub struct HostEntityCatalog {
+    /// Original full-grid bus index -> source `Entity` (if extracted from a Bevy `World`).
+    pub orig_bus_entities: Vec<Option<Entity>>,
+    /// Permuted host bus index -> source `Entity`.
+    pub host_bus_entities: Vec<Option<Entity>>,
+}
+
+/// Per-iteration numerical state owned by the host solver `World`.
+#[derive(Resource, Clone)]
+pub struct HostState {
+    pub v: Vec<Complex64>,
+    pub v_m: Vec<f64>,
+    pub v_a: Vec<f64>,
+    pub inv_vmag: Vec<f64>,
+    /// Scratch current buffer `I = Y_host * V` for zero-alloc `csc_matvec_and_scalc`.
+    pub ibus: Vec<Complex64>,
+    /// Pure transmission calculated power `V * (Y_host * V)^*` (never includes `PortStampTable.s_port`).
+    pub s_calc_grid: Vec<Complex64>,
+    /// Total host bus calculated power `s_calc_grid + PortStampTable.s_port`.
+    pub s_calc_total: Vec<Complex64>,
+    /// Host residual vector `F_0` (length `n_state`).
+    pub f0: Vec<f64>,
+    /// Solved host state increment `dx_0` (length `n_state`).
+    pub dx_0: Vec<f64>,
+    /// Solved outward Schur border increment `du` (length `BorderTable::len()`).
+    pub du: Vec<f64>,
+    /// Continuation loading multiplier (`1.0` for standard power flow).
+    pub loading_alpha: f64,
+    /// Continuation loading increment `d_alpha` for the current corrector step (`0.0` in ordinary PF).
+    pub d_alpha: f64,
+    /// Current solve mode (`Newton`, `Tangent`, `Condense`).
+    pub mode: SolveMode,
+    /// Step damping factor applied in `SolverPost` (default `1.0`).
+    pub damping: f64,
+    /// Maximum host + border residual norm evaluated before `SolverUpdate`.
+    pub max_mismatch: f64,
+    /// Optional extra residual reported by plugins in `SolverPre` (e.g., internal plant mismatch).
+    pub extra_mismatch: f64,
+    /// If any plugin flipped an active set or requires another Newton pass, set `true`.
+    pub force_continue: bool,
+    /// Current iteration counter.
+    pub iter: usize,
+    /// True if the last linear solve used Schur fallback regularization.
+    pub schur_fallback_used: bool,
+    /// Last linear solver error (if any) from `SolverUpdate`.
+    pub last_error: Option<String>,
+}
+
+impl HostState {
+    pub fn from_grid(grid: &HostGrid) -> Self {
+        let n_host = grid.n_host;
+        let n_state = grid.n_state();
+        let mut v_m = vec![1.0; n_host];
+        let mut v_a = vec![0.0; n_host];
+        let mut inv_vmag = vec![1.0; n_host];
+        for (i, &vi) in grid.v_init.iter().enumerate() {
+            let vm = vi.norm().max(1e-12);
+            v_m[i] = vm;
+            v_a[i] = vi.arg();
+            inv_vmag[i] = 1.0 / vm;
+        }
+        Self {
+            v: grid.v_init.clone(),
+            v_m,
+            v_a,
+            inv_vmag,
+            ibus: vec![Complex64::new(0.0, 0.0); n_host],
+            s_calc_grid: vec![Complex64::new(0.0, 0.0); n_host],
+            s_calc_total: vec![Complex64::new(0.0, 0.0); n_host],
+            f0: vec![0.0; n_state],
+            dx_0: vec![0.0; n_state],
+            du: Vec::new(),
+            loading_alpha: 1.0,
+            d_alpha: 0.0,
+            mode: SolveMode::Newton,
+            damping: 1.0,
+            max_mismatch: f64::INFINITY,
+            extra_mismatch: 0.0,
+            force_continue: false,
+            iter: 0,
+            schur_fallback_used: false,
+            last_error: None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn set_bus_polar(&mut self, i: usize, vm: f64, va: f64) {
+        self.v_m[i] = vm;
+        self.v_a[i] = va;
+        self.inv_vmag[i] = 1.0 / vm;
+        let (sin, cos) = va.sin_cos();
+        self.v[i] = Complex64::new(vm * cos, vm * sin);
+    }
+
+    pub fn sync_polar_from_v(&mut self) {
+        for i in 0..self.v.len() {
+            let vi = self.v[i];
+            let vm = vi.norm().max(1e-12);
+            self.v_m[i] = vm;
+            self.v_a[i] = vi.arg();
+            self.inv_vmag[i] = 1.0 / vm;
+        }
+    }
+
+    pub fn reset_to_init(&mut self, grid: &HostGrid) {
+        self.v.copy_from_slice(&grid.v_init);
+        self.sync_polar_from_v();
+        self.f0.fill(0.0);
+        self.dx_0.fill(0.0);
+        self.du.clear();
+        self.d_alpha = 0.0;
+        self.damping = 1.0;
+        self.max_mismatch = f64::INFINITY;
+        self.extra_mismatch = 0.0;
+        self.force_continue = false;
+        self.iter = 0;
+        self.schur_fallback_used = false;
+        self.last_error = None;
+    }
+}
+
+/// One condensed 1-port (`b = 1`) contribution stamped directly onto host bus `s`
+/// with zero symbolic fill-in.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PortStampEntry {
+    pub host_perm_s: usize,
+    /// Complex power absorbed from host bus `s` into the condensed port (added to `s_calc_total[s]`).
+    pub s_port: Complex64,
+    /// Condensed `2 x 2` diagonal tangent stiffness `d(P_port, Q_port) / d(theta_s, |V_s|)`.
+    pub dj: [[f64; 2]; 2],
+    /// Condensed residual contribution `[dF_P, dF_Q]` added to host mismatch at bus `s`.
+    pub df: [f64; 2],
+    /// Condensed loading-direction sensitivity `[db_P, db_Q]` for CPF / tangent mode.
+    pub db: [f64; 2],
+    /// Optional zero-fill-in row-`P_s` elimination ratio `kappa_s = a_P / a_Q` (`0.0` if inactive).
+    pub kappa: f64,
+    /// Effective reactive residual `r_Q,eff` for zero-fill-in row-`P_s` elimination.
+    pub rq_eff: f64,
+}
+
+/// Channel A: Inward 1-port (`b = 1`) zero-fill-in condensation table.
+///
+/// Cleared in `O(|entries|)` at the start of every iteration (zero full-grid scans).
+/// Multiple 1-port plugins or VPPs attaching to the same host bus accumulate cleanly.
+#[derive(Resource, Clone)]
+pub struct PortStampTable {
+    pub entries: Vec<PortStampEntry>,
+    host_to_entry: Vec<u32>,
+}
+
+impl PortStampTable {
+    pub fn new(n_host: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            host_to_entry: vec![NO_PORT_ENTRY; n_host],
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        for e in &self.entries {
+            self.host_to_entry[e.host_perm_s] = NO_PORT_ENTRY;
+        }
+        self.entries.clear();
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[inline]
+    pub fn get_by_host(&self, host_perm_s: usize) -> Option<&PortStampEntry> {
+        let idx = self.host_to_entry[host_perm_s];
+        if idx == NO_PORT_ENTRY {
+            None
+        } else {
+            Some(&self.entries[idx as usize])
+        }
+    }
+
+    #[inline]
+    pub fn get_by_host_mut(&mut self, host_perm_s: usize) -> Option<&mut PortStampEntry> {
+        let idx = self.host_to_entry[host_perm_s];
+        if idx == NO_PORT_ENTRY {
+            None
+        } else {
+            Some(&mut self.entries[idx as usize])
+        }
+    }
+
+    /// Accumulate a 1-port condensation entry onto `entry.host_perm_s`.
+    #[inline]
+    pub fn accumulate(&mut self, entry: PortStampEntry) {
+        let s = entry.host_perm_s;
+        let idx = self.host_to_entry[s];
+        if idx == NO_PORT_ENTRY {
+            let new_idx = self.entries.len() as u32;
+            self.host_to_entry[s] = new_idx;
+            self.entries.push(entry);
+        } else {
+            let dst = &mut self.entries[idx as usize];
+            dst.s_port += entry.s_port;
+            dst.dj[0][0] += entry.dj[0][0];
+            dst.dj[0][1] += entry.dj[0][1];
+            dst.dj[1][0] += entry.dj[1][0];
+            dst.dj[1][1] += entry.dj[1][1];
+            dst.df[0] += entry.df[0];
+            dst.df[1] += entry.df[1];
+            dst.db[0] += entry.db[0];
+            dst.db[1] += entry.db[1];
+            if entry.kappa != 0.0 {
+                dst.kappa = entry.kappa;
+                dst.rq_eff = entry.rq_eff;
+            }
+        }
+    }
+}
+
+/// Handle referencing one allocated outward Schur border port (`0..k`) for the current iteration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BorderHandle(pub usize);
+
+/// One outward Schur border port `(U_col, W_row, C_row, phi, b_u)`.
+#[derive(Clone, Debug, Default)]
+pub struct BorderPort {
+    /// Sparse column `U[:, p]` into host Jacobian equations (`(row_in_J0, val)`).
+    pub u_col: Vec<(usize, f64)>,
+    /// Sparse row `W[p, :]` reading host state `dx_0` (`(col_in_J0, val)`).
+    pub w_row: Vec<(usize, f64)>,
+    /// Sparse cross-coupling row `C[p, :]` reading border states `du` (`(other_port_idx, val)`).
+    pub c_row: Vec<(usize, f64)>,
+    /// Scalar constraint residual `phi[p]` for this border port.
+    pub phi: f64,
+    /// Loading-direction sensitivity `b_u[p]` for CPF / tangent mode.
+    pub b_u: f64,
+    /// If this port controls `|V_g|` of a host PV bus `g_perm`, records `Some(g_perm)`.
+    pub host_pv_bus: Option<usize>,
+}
+
+/// Channel B: Outward `k`-port On-Demand Wavefront Schur table.
+///
+/// Handles meshed PV Q-limits, saturated POIs, cross-grid RVC, `b >= 2` VPP tie-line
+/// interfaces, remote cyber control commands, and the `(k + 1)`-th CPF hyperplane —
+/// all through the exact same pure-matrix `(U, W, C, phi)` representation.
+#[derive(Resource, Clone)]
+pub struct BorderTable {
+    ports: Vec<BorderPort>,
+    active_len: usize,
+    perm_to_vm_border: Vec<usize>,
+}
+
+impl BorderTable {
+    pub fn new(n_host: usize) -> Self {
+        Self {
+            ports: Vec::new(),
+            active_len: 0,
+            perm_to_vm_border: vec![usize::MAX; n_host],
+        }
+    }
+
+    /// Clear active ports in `O(k)` while retaining inner `Vec` capacities (zero hot-loop allocs).
+    #[inline]
+    pub fn clear(&mut self) {
+        for p in &mut self.ports[..self.active_len] {
+            if let Some(g) = p.host_pv_bus.take() {
+                self.perm_to_vm_border[g] = usize::MAX;
+            }
+            p.u_col.clear();
+            p.w_row.clear();
+            p.c_row.clear();
+            p.phi = 0.0;
+            p.b_u = 0.0;
+        }
+        self.active_len = 0;
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.active_len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.active_len == 0
+    }
+
+    #[inline]
+    pub fn ports(&self) -> &[BorderPort] {
+        &self.ports[..self.active_len]
+    }
+
+    #[inline]
+    pub fn port_mut(&mut self, handle: BorderHandle) -> &mut BorderPort {
+        debug_assert!(handle.0 < self.active_len);
+        &mut self.ports[handle.0]
+    }
+
+    /// Split-borrow one mutable [`BorderPort`] alongside the read-only `perm_to_vm_border` table
+    /// for zero-allocation in-place row/column emission.
+    #[inline]
+    pub fn port_mut_with_vm_map(&mut self, handle: BorderHandle) -> (&mut BorderPort, &[usize]) {
+        debug_assert!(handle.0 < self.active_len);
+        (&mut self.ports[handle.0], &self.perm_to_vm_border)
+    }
+
+    /// Allocate one empty border port and return its [`BorderHandle`].
+    /// If `host_pv_bus` is `Some(g_perm)`, registers `g_perm -> handle` for O(1) cross-plugin lookup.
+    #[inline]
+    pub fn alloc_port(&mut self, host_pv_bus: Option<usize>) -> BorderHandle {
+        let idx = self.active_len;
+        if idx == self.ports.len() {
+            self.ports.push(BorderPort::default());
+        }
+        let port = &mut self.ports[idx];
+        port.u_col.clear();
+        port.w_row.clear();
+        port.c_row.clear();
+        port.phi = 0.0;
+        port.b_u = 0.0;
+        port.host_pv_bus = host_pv_bus;
+        if let Some(g) = host_pv_bus {
+            self.perm_to_vm_border[g] = idx;
+        }
+        self.active_len += 1;
+        BorderHandle(idx)
+    }
+
+    /// O(1) lookup: returns the border port index controlling `|V_g|` for host PV bus `g_perm`, if active.
+    #[inline]
+    pub fn vm_border_of(&self, host_perm: usize) -> Option<usize> {
+        let idx = self.perm_to_vm_border[host_perm];
+        if idx == usize::MAX { None } else { Some(idx) }
+    }
+
+    #[inline]
+    pub fn perm_to_vm_border(&self) -> &[usize] {
+        &self.perm_to_vm_border
+    }
+}
+
+/// Explicit deterministic commands pushed into [`HostCommandPipe`] (zero `Changed<T>`).
+#[derive(Clone, Debug)]
+pub enum HostCommand {
+    /// Set continuation loading multiplier `alpha` (default `1.0`).
+    SetLoading(f64),
+    /// Switch solver mode (`Newton`, `Tangent`, `Condense`).
+    SetSolveMode(SolveMode),
+    /// Reset host voltages to `HostGrid::v_init`.
+    ResetVoltagesToInit,
+    /// Override host voltages directly (in permuted host order).
+    SetVoltages(Vec<Complex64>),
+}
+
+/// Deterministic FIFO command pipe drained explicitly by [`super::host::KronHost`].
+#[derive(Resource, Default, Clone, Debug)]
+pub struct HostCommandPipe {
+    pub queue: Vec<HostCommand>,
+}
+
+impl HostCommandPipe {
+    #[inline]
+    pub fn push(&mut self, cmd: HostCommand) {
+        self.queue.push(cmd);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+}
+
+/// Solver tuning options stored as a resource inside the host `World`.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct HostSolveOptions {
+    pub tol: f64,
+    pub max_iter: usize,
+    pub use_fused_schur: bool,
+    pub schur_damping: f64,
+    pub strip_width_override: Option<usize>,
+    pub reset_voltages_before_solve: bool,
+}
+
+impl Default for HostSolveOptions {
+    fn default() -> Self {
+        Self {
+            tol: 1e-8,
+            max_iter: 30,
+            use_fused_schur: true,
+            schur_damping: 1e-10,
+            strip_width_override: None,
+            reset_voltages_before_solve: true,
+        }
+    }
+}
+
+impl HostSolveOptions {
+    #[inline]
+    pub fn strip_width(&self, n_state: usize) -> usize {
+        if let Some(b) = self.strip_width_override {
+            return b.max(1);
+        }
+        let target_bytes = 256 * 1024usize;
+        let row_bytes = (n_state * std::mem::size_of::<f64>()).max(1);
+        (target_bytes / row_bytes).clamp(4, 32)
+    }
+}
+
+/// Fine-grained phase timings recorded by the pure-matrix kernel.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostTimings {
+    pub pre_update: Duration,
+    pub assemble: Duration,
+    pub factor: Duration,
+    pub resolve: Duration,
+    pub schur: Duration,
+    pub post_update: Duration,
+}
+
+impl HostTimings {
+    pub fn total(&self) -> Duration {
+        self.pre_update
+            + self.assemble
+            + self.factor
+            + self.resolve
+            + self.schur
+            + self.post_update
+    }
+}

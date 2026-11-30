@@ -13,7 +13,7 @@
 pub mod border;
 pub mod cpf;
 pub mod cpf_adapter;
-mod kernels;
+pub(crate) mod kernels;
 pub mod model;
 mod partition;
 mod schur;

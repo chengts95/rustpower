@@ -28,6 +28,8 @@ macro_rules! probe_count {
 pub mod bevy_cmdbuffer;
 pub mod cpf;
 pub mod io;
+pub mod kron;
+pub mod kron_ecs;
 pub mod lm;
 pub mod native;
 pub mod qlim;
