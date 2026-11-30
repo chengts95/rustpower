@@ -21,8 +21,8 @@ use crate::{
 
 use super::{
     contract::{
-        BorderTable, HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, PostSet,
-        PreSet, SolveMode, SolverPost, SolverPre, SolverUpdate,
+        BorderTable, HostGrid, HostSolveOptions, HostState, HostTimings, PortStamp, PortStampTable,
+        PostSet, PowerPort, PreSet, SolveMode, SolverPost, SolverPre, SolverUpdate,
     },
     math::{DenseCols, row_q_pair},
 };
@@ -716,12 +716,26 @@ impl<S: Solve + Default + Send + Sync + 'static> Default for HostMatrixPlugin<S>
     }
 }
 
+/// Unified host assembly collecting all 1-port element `(PowerPort, PortStamp)` contributions
+/// into `PortStampTable` (`PreSet::Condense1Port`).
+fn port_stamp_assembly_system(
+    query: Query<(&PowerPort, &PortStamp)>,
+    mut ports: ResMut<PortStampTable>,
+) {
+    for (port, stamp) in &query {
+        if !stamp.is_zero() {
+            ports.accumulate(stamp.into_entry(port.bus));
+        }
+    }
+}
+
 impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> {
     fn build(&self, app: &mut App) {
         app.configure_sets(
             SolverPre,
             (
                 PreSet::FlushPluginCommands,
+                PreSet::EvalDevices,
                 PreSet::Condense1Port,
                 PreSet::ActivateQlim,
                 PreSet::RegisterVmBorders,
@@ -738,6 +752,10 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> 
                 PostSet::ApplyUpdates,
             )
                 .chain(),
+        );
+        app.add_systems(
+            SolverPre,
+            port_stamp_assembly_system.in_set(PreSet::Condense1Port),
         );
         app.add_systems(SolverUpdate, host_matrix_update_system::<S>);
         app.add_systems(

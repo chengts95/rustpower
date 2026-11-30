@@ -1,8 +1,8 @@
-//! Python bindings for the bordered Schur-complement Q-limit and coordinated
-//! remote voltage control (`crate::qlim`) SubApp solver.
+//! Python bindings for Augmented Power Flow and Continuation Power Flow
+//! (`crate::kron_ecs`: `Global` sparse augmented matrix & `Schur` wavefront complement).
 //!
 //! Mirrors `src/python/lmpf.rs` and `src/python/n1.rs`: owns a private
-//! [`PreparedQlim`] snapshot tied to its source [`PowerGrid`] and never mutates
+//! [`AugmentedStudy`] tied to its source [`PowerGrid`] and never mutates
 //! the source grid unless [`Study::apply`] is called explicitly.
 
 use numpy::{IntoPyArray, PyArray1, PyArray2};
@@ -13,16 +13,37 @@ use pyo3::{
 };
 
 use crate::basic::ecs::elements::PFCommonData;
-use crate::basic::ecs::network::{DataOps, PowerFlow};
-use crate::basic::ecs::powerflow::systems::PowerFlowMat;
+use crate::basic::ecs::network::DataOps;
 use crate::cpf::CpfOptions;
+use crate::kron_ecs::{
+    AugmentedBackend, AugmentedInit, AugmentedStudy, prepare_augmented_with,
+};
 use crate::qlim::{
     BifurcationType, BusQStatus, CpfQlimOptions, CpfQlimReport as NativeCpfQlimReport,
-    PreparedQlim, QlimOptions, RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
-    prepare_qlim,
+    QlimOptions, RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
 };
 
 use super::grid::PowerGrid;
+
+pub(crate) fn parse_augmented_backend(value: &str) -> PyResult<AugmentedBackend> {
+    match value {
+        "global" => Ok(AugmentedBackend::Global),
+        "schur" => Ok(AugmentedBackend::Schur),
+        _ => Err(PyValueError::new_err(
+            "backend must be 'global' or 'schur'",
+        )),
+    }
+}
+
+pub(crate) fn parse_augmented_init(value: &str) -> PyResult<AugmentedInit> {
+    match value {
+        "source" => Ok(AugmentedInit::Source),
+        "base-ac" => Ok(AugmentedInit::BaseAc),
+        _ => Err(PyValueError::new_err(
+            "initialization must be 'source' or 'base-ac'",
+        )),
+    }
+}
 
 fn bus_status_str(s: BusQStatus) -> &'static str {
     match s {
@@ -318,11 +339,11 @@ impl Report {
     }
 }
 
-/// Reusable isolated SubApp study for Box-MCP Q-limits and coordinated RVC.
+/// Reusable isolated study for Augmented Power Flow and CPF (`Global` or `Schur`).
 #[pyclass(name = "QlimStudy", unsendable)]
 pub struct Study {
     owner: Py<PowerGrid>,
-    prepared: PreparedQlim,
+    study: AugmentedStudy,
     sbase: f64,
 }
 
@@ -338,8 +359,9 @@ impl Study {
         qlim_activation_tol=0.5,
         schur_damping=1e-10,
         use_multi_rhs=true,
+        use_fused_schur=true,
         multi_rhs_strip_bytes=4 * 1024 * 1024,
-        enable_adaptive_promotion=true,
+        enable_adaptive_promotion=false,
         promote_k_cap=48,
         promote_z_budget_bytes=6 * 1024 * 1024,
     ))]
@@ -354,6 +376,7 @@ impl Study {
         qlim_activation_tol: f64,
         schur_damping: f64,
         use_multi_rhs: bool,
+        use_fused_schur: bool,
         multi_rhs_strip_bytes: usize,
         enable_adaptive_promotion: bool,
         promote_k_cap: usize,
@@ -368,23 +391,25 @@ impl Study {
             qlim_activation_tol,
             schur_damping,
             use_multi_rhs,
+            use_fused_schur,
             multi_rhs_strip_bytes,
             enable_adaptive_promotion,
             promote_k_cap,
             promote_z_budget_bytes,
+            ..Default::default()
         };
         options.validate().map_err(PyValueError::new_err)?;
         let inner = self
-            .prepared
-            .run(options)
-            .map_err(PyRuntimeError::new_err)?;
+            .study
+            .run_pf(options)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Report {
             inner,
             sbase: self.sbase,
         })
     }
 
-    /// Trace a Q-limited / RVC-regulated continuation PV curve inside this isolated SubApp.
+    /// Trace a Q-limited / RVC-regulated continuation PV curve inside this isolated study.
     #[pyo3(signature = (
         *,
         tol = 1e-6,
@@ -446,22 +471,52 @@ impl Study {
         };
         options.validate().map_err(PyValueError::new_err)?;
         let inner = self
-            .prepared
+            .study
             .run_cpf(options)
-            .map_err(PyRuntimeError::new_err)?;
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(PyCpfQlimReport { inner })
     }
 
-    /// Clear cached symbolic and numeric linear solver factors inside the SubApp.
+    /// Update the voltage setpoint of remote control group `group_idx` without rebuilding matrices.
+    fn set_remote_setpoint(&mut self, group_idx: usize, v_set_pu: f64) -> PyResult<()> {
+        if group_idx >= self.num_remote_groups() {
+            return Err(PyValueError::new_err(format!(
+                "group_idx {} out of bounds for {} remote groups",
+                group_idx,
+                self.num_remote_groups()
+            )));
+        }
+        if !v_set_pu.is_finite() || v_set_pu <= 0.0 {
+            return Err(PyValueError::new_err("v_set_pu must be finite and positive"));
+        }
+        self.study.set_remote_setpoint(group_idx, v_set_pu);
+        Ok(())
+    }
+
+    /// Clear cached symbolic and numeric linear solver factors inside the study.
     fn reset(&mut self) {
-        self.prepared.reset();
+        self.study.reset_solver();
     }
 
     /// Write the most recent converged voltage back into the source [`PowerGrid`].
     fn apply(&self, py: Python<'_>) {
         let mut grid = self.owner.borrow_mut(py);
-        self.prepared.apply_to_world(grid.inner.world_mut());
-        grid.mark_post_process_dirty();
+        if self.study.apply_to_world(grid.inner.world_mut()) {
+            grid.mark_post_process_dirty();
+        }
+    }
+
+    #[getter]
+    fn backend(&self) -> &'static str {
+        self.study.backend().as_str()
+    }
+
+    #[getter]
+    fn initialization(&self) -> &'static str {
+        match self.study.prepared().initialization() {
+            AugmentedInit::Source => "source",
+            AugmentedInit::BaseAc => "base-ac",
+        }
     }
 
     #[getter]
@@ -471,17 +526,17 @@ impl Study {
 
     #[getter]
     fn num_buses(&self) -> usize {
-        self.prepared.baseline().num_buses()
+        self.study.prepared().num_buses()
     }
 
     #[getter]
     fn num_local_pv(&self) -> usize {
-        self.prepared.baseline().num_local_pv()
+        self.study.prepared().num_local_pv()
     }
 
     #[getter]
     fn num_remote_groups(&self) -> usize {
-        self.prepared.baseline().num_remote_groups()
+        self.study.prepared().num_remote_groups()
     }
 
     #[getter]
@@ -491,7 +546,8 @@ impl Study {
 
     fn __repr__(&self) -> String {
         format!(
-            "QlimStudy(num_buses={}, num_local_pv={}, num_remote_groups={}, sbase={})",
+            "QlimStudy(backend='{}', num_buses={}, num_local_pv={}, num_remote_groups={}, sbase={})",
+            self.backend(),
             self.num_buses(),
             self.num_local_pv(),
             self.num_remote_groups(),
@@ -700,18 +756,21 @@ pub fn prepare(
     grid: Py<PowerGrid>,
     py: Python<'_>,
     remote_groups: Option<Vec<PyRemoteVoltageGroup>>,
+    backend: &str,
+    initialization: &str,
 ) -> PyResult<Study> {
+    let backend = parse_augmented_backend(backend)?;
+    let init = parse_augmented_init(initialization)?;
     let mut g = grid.borrow_mut(py);
-    if !g.inner.world().contains_resource::<PowerFlowMat>() {
-        g.inner.run_pf();
-    }
     let sbase = grid_sbase(&g.inner);
     let native_groups = to_native_groups(remote_groups, sbase);
-    let prepared = prepare_qlim(g.inner.world_mut(), &native_groups).map_err(PyValueError::new_err)?;
+    let prepared = prepare_augmented_with(g.inner.world_mut(), &native_groups, init)
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let study = prepared.study(backend);
     drop(g);
     Ok(Study {
         owner: grid,
-        prepared,
+        study,
         sbase,
     })
 }
@@ -736,7 +795,9 @@ pub fn run_cpf_on_grid(
     base_lambda: f64,
     trace_lower_branch_points: usize,
     track_spectral: bool,
+    backend: &str,
 ) -> PyResult<PyCpfQlimReport> {
+    let backend = parse_augmented_backend(backend)?;
     let options = CpfQlimOptions {
         cpf: CpfOptions {
             tol,
@@ -761,7 +822,7 @@ pub fn run_cpf_on_grid(
     let sbase = grid_sbase(grid);
     let native_groups = to_native_groups(remote_groups, sbase);
     let inner = grid
-        .run_cpf_qlim(options, &native_groups)
-        .map_err(PyRuntimeError::new_err)?;
+        .run_augmented_cpf(options, &native_groups, backend)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     Ok(PyCpfQlimReport { inner })
 }

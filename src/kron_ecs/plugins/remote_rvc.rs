@@ -202,7 +202,8 @@ fn remote_rvc_post_system(
         if state.schur_fallback_used && st.mode == RemoteMode::Regulating {
             st.conflicting = true;
         }
-        st.lambda += damp * state.du[handle.0];
+        st.lambda = (st.lambda + damp * state.du[handle.0])
+            .clamp(spec.group.lambda_min, spec.group.lambda_max);
         match st.mode {
             RemoteMode::AtMin => st.lambda = spec.group.lambda_min,
             RemoteMode::AtMax => st.lambda = spec.group.lambda_max,

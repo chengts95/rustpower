@@ -131,7 +131,9 @@ pub fn run(
     base_lambda: f64,
     trace_lower_branch_points: usize,
     track_spectral: bool,
+    backend: &str,
 ) -> PyResult<Report> {
+    let backend = super::qlim::parse_augmented_backend(backend)?;
     let cpf_options = CpfOptions {
         tol,
         step0,
@@ -176,8 +178,8 @@ pub fn run(
     let sbase = super::qlim::grid_sbase(grid);
     let native_groups = super::qlim::to_native_groups(remote_groups, sbase);
     let inner = grid
-        .run_cpf_qlim(qlim_opts, &native_groups)
-        .map_err(pyo3::exceptions::PyRuntimeError::new_err)?
+        .run_augmented_cpf(qlim_opts, &native_groups, backend)
+        .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?
         .to_cpf_report();
     Ok(Report { inner })
 }

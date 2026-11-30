@@ -12,7 +12,7 @@
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 use num_complex::Complex64;
 
 use crate::{
@@ -30,7 +30,7 @@ use super::{
         PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre,
     },
     host::KronHost,
-    kernel::MatrixWorkspace,
+    kernel::{MatrixWorkspace, assemble_host_jacobian_pure},
     plugins::{
         MeshedPvSpec, MeshedPvState, PoiRvcStarSpec, PoiRvcStarState, QlimControlConfig,
         RemoteRvcSpec, RemoteRvcState, TerminalUnitSpec, TerminalUnitState,
@@ -426,6 +426,10 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         &mut self.host
     }
 
+    pub fn into_host(self) -> KronHost<S> {
+        self.host
+    }
+
     fn set_freeze_active_set(&mut self, freeze: bool) {
         if let Some(mut cfg) = self.host.world_mut().get_resource_mut::<QlimControlConfig>() {
             cfg.freeze_active_set = freeze;
@@ -488,7 +492,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         allow_release: bool,
     ) -> Vec<LibTrigger> {
         let _ = self.apply_prediction(pre_tangent, probe_step);
-        self.eval_fixed_loading_residuals(false);
+        self.eval_fixed_loading_residuals(true);
 
         let mut triggers = Vec::new();
         let w = self.host.world();
@@ -807,7 +811,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
     fn compute_tangent(
         &mut self,
         prev_tangent: Option<&ContinuationCoords>,
-        _track_spectral: bool,
+        track_spectral: bool,
         factorizations: &mut usize,
         resolves: &mut usize,
     ) -> Result<TangentOutput, String> {
@@ -863,10 +867,16 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             tangent.scale(1.0 / renorm);
         }
 
+        let (sigma_min_j0, sigma_min_s) = if track_spectral {
+            self.compute_spectral_diagnostics(cpf_handle.0)
+        } else {
+            (None, None)
+        };
+
         Ok(TangentOutput {
             tangent,
-            sigma_min_j0: None,
-            sigma_min_s: None,
+            sigma_min_j0,
+            sigma_min_s,
         })
     }
 
@@ -1033,13 +1043,14 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             }
         });
 
+        let k_cpf = usize::from(w.resource::<CpfBorderState>().handle.is_some());
         CpfPointRecord {
             lambda: state.loading_alpha,
             voltage,
             corrector_iterations: corr_iters,
             clamped_qmax,
             clamped_qmin,
-            active_border_k: w.resource::<BorderTable>().len(),
+            active_border_k: w.resource::<BorderTable>().len().saturating_sub(k_cpf),
             t_lambda,
             sigma_min_j0,
             sigma_min_s,
@@ -1050,6 +1061,117 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
 }
 
 impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
+    /// Compute `(sigma_min(J_0), sigma_min(S))` for spectral SNB vs. LIB singularity isolation
+    /// across both `Schur` and `Global` backends.
+    fn compute_spectral_diagnostics(&mut self, k_phys: usize) -> (Option<f64>, Option<f64>) {
+        let mut s_j0 = None;
+        let mut s_schur = None;
+        let w = self.host.world_mut();
+        w.resource_scope(|w, grid: Mut<HostGrid>| {
+            w.resource_scope(|w, ports: Mut<PortStampTable>| {
+                w.resource_scope(|w, border: Mut<BorderTable>| {
+                    w.resource_scope(|w, state: Mut<HostState>| {
+                        let mut ws = w.resource_mut::<MatrixWorkspace<S>>();
+                        let n_state = grid.n_state();
+                        assemble_host_jacobian_pure(&grid, &ports, &state, &mut ws.j_values);
+                        let cp = &grid.j_pat.j_col_ptrs;
+                        let ri = &grid.j_pat.j_row_indices;
+
+                        if n_state <= 800 {
+                            let mut j0 = DMatrix::<f64>::zeros(n_state, n_state);
+                            for col in 0..n_state {
+                                for p in cp[col]..cp[col + 1] {
+                                    j0[(ri[p], col)] = ws.j_values[p];
+                                }
+                            }
+                            s_j0 = Some(j0.clone().svd(false, false).singular_values.min());
+                            if k_phys > 0 {
+                                let b_ports = &border.ports()[..k_phys];
+                                let mut u_mat = DMatrix::<f64>::zeros(n_state, k_phys);
+                                let mut s_mat = DMatrix::<f64>::zeros(k_phys, k_phys);
+                                for (j, p) in b_ports.iter().enumerate() {
+                                    for &(r, v) in &p.u_col {
+                                        u_mat[(r, j)] += v;
+                                    }
+                                    for &(c, v) in &p.c_row {
+                                        if c < k_phys {
+                                            s_mat[(j, c)] += v;
+                                        }
+                                    }
+                                }
+                                if let Some(z_mat) = j0.lu().solve(&u_mat) {
+                                    for (i, p) in b_ports.iter().enumerate() {
+                                        for col in 0..k_phys {
+                                            let w_dot_z: f64 = p
+                                                .w_row
+                                                .iter()
+                                                .map(|&(r, v)| v * z_mat[(r, col)])
+                                                .sum();
+                                            s_mat[(i, col)] -= w_dot_z;
+                                        }
+                                    }
+                                    s_schur = Some(s_mat.svd(false, false).singular_values.min());
+                                }
+                            }
+                        } else {
+                            let mut dummy_rhs = vec![0.0; n_state];
+                            if ws.factor_and_solve(n_state, &mut dummy_rhs).is_ok() {
+                                let mut vec = vec![1.0 / (n_state as f64).sqrt(); n_state];
+                                let mut est = 0.0;
+                                for _ in 0..10 {
+                                    if ws.solver.resolve(&mut vec).is_err() {
+                                        est = 0.0;
+                                        break;
+                                    }
+                                    let norm = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
+                                    if !norm.is_finite() || norm <= 0.0 {
+                                        est = 0.0;
+                                        break;
+                                    }
+                                    est = 1.0 / norm;
+                                    for x in &mut vec {
+                                        *x /= norm;
+                                    }
+                                }
+                                s_j0 = Some(est);
+                                if k_phys > 0 {
+                                    let b_ports = &border.ports()[..k_phys];
+                                    let mut z_buf = vec![0.0; n_state * k_phys];
+                                    let mut s_mat = DMatrix::<f64>::zeros(k_phys, k_phys);
+                                    for (j, p) in b_ports.iter().enumerate() {
+                                        for &(r, v) in &p.u_col {
+                                            z_buf[j * n_state + r] += v;
+                                        }
+                                        for &(c, v) in &p.c_row {
+                                            if c < k_phys {
+                                                s_mat[(j, c)] += v;
+                                            }
+                                        }
+                                    }
+                                    if ws.solver.resolve_multi(&mut z_buf, k_phys).is_ok() {
+                                        for (i, p) in b_ports.iter().enumerate() {
+                                            for col in 0..k_phys {
+                                                let z_col = &z_buf[col * n_state..(col + 1) * n_state];
+                                                let w_dot_z: f64 = p
+                                                    .w_row
+                                                    .iter()
+                                                    .map(|&(r, v)| v * z_col[r])
+                                                    .sum();
+                                                s_mat[(i, col)] -= w_dot_z;
+                                            }
+                                        }
+                                        s_schur =
+                                            Some(s_mat.svd(false, false).singular_values.min());
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+        });
+        (s_j0, s_schur)
+    }
     fn read_tangent_coords(&self, cpf_handle: BorderHandle) -> ContinuationCoords {
         let grid = self.host.grid();
         let state = self.host.state();

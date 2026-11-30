@@ -28,7 +28,6 @@ macro_rules! probe_count {
 pub mod bevy_cmdbuffer;
 pub mod cpf;
 pub mod io;
-pub mod kron;
 pub mod kron_ecs;
 pub mod lm;
 pub mod native;
@@ -47,8 +46,17 @@ pub mod prelude {
     pub use crate::basic::*;
     pub use crate::cpf::{CpfNose, CpfOptions, CpfPoint, CpfReport, CpfStats, CpfTermination};
     pub use crate::io::pandapower;
+    pub use crate::kron_ecs::{
+        AugmentedBackend, AugmentedInit, AugmentedStudy, AugmentedStudyError, EntityRemoteGroup,
+        EntityRemoteMember, PreparedAugmented, apply_report_to_world, prepare_augmented,
+        prepare_augmented_for_entities, prepare_augmented_with,
+    };
     pub use crate::lm::{LmpfBackend, LmpfReport, LmpfRunOptions, LmpfStatus, PreparedLmpf};
     pub use crate::native::solver::NewtonSolver;
+    pub use crate::qlim::{
+        BifurcationType, BusQStatus, CpfQlimOptions, CpfQlimPoint, CpfQlimReport, QlimOptions,
+        QlimReport, RemoteGroupResult, RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
+    };
 }
 
 #[cfg(feature = "experimental_n1")]

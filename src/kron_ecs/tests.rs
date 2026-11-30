@@ -179,15 +179,11 @@ fn stage1_unconstrained_passthrough_activsg70k() {
 
 #[test]
 fn stage2_archetypes_ieee118_and_pegase9241_parity() {
-    use crate::{
-        basic::solver::DefaultSolver,
-        kron::{KronOptions, PreparedKron},
-        qlim::{RemoteVoltageGroup, RemoteVoltageMember},
-    };
+    use crate::qlim::{QlimOptions, RemoteVoltageGroup, RemoteVoltageMember, prepare_qlim};
 
     // 1. IEEE 118 local Q_lim + multi-gen cross-grid RVC + dynamic RemoteRvcCommandPipe.
     let mut app118 = load_case_app("cases/IEEE118/data.zip");
-    let k_opts = KronOptions {
+    let q_opts = QlimOptions {
         tol: 1e-10,
         max_iter: 25,
         gamma_scale: 0.05,
@@ -195,11 +191,10 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
         enable_local_qlim: true,
         allow_pv_release: true,
         use_fused_schur: true,
-        enable_plant_condensation: true,
         ..Default::default()
     };
-    let mut ref_k118 = PreparedKron::<DefaultSolver>::from_world(app118.world_mut(), Some(&[]), None, true).unwrap();
-    let ref_r118 = ref_k118.run(k_opts).unwrap();
+    let mut ref_k118 = prepare_qlim(app118.world_mut(), &[]).unwrap();
+    let ref_r118 = ref_k118.run(q_opts).unwrap();
 
     let (mut host118, _) = build_constrained_host(
         app118.world_mut(),
@@ -251,14 +246,8 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
             },
         ],
     }];
-    let mut ref_rvc = PreparedKron::<DefaultSolver>::from_world(
-        app118.world_mut(),
-        Some(&rvc_groups),
-        None,
-        true,
-    )
-    .unwrap();
-    let ref_rvc_rep = ref_rvc.run(k_opts).unwrap();
+    let mut ref_rvc = prepare_qlim(app118.world_mut(), &rvc_groups).unwrap();
+    let ref_rvc_rep = ref_rvc.run(q_opts).unwrap();
 
     let (mut host_rvc, n_rvc) = build_constrained_host(
         app118.world_mut(),
@@ -300,9 +289,9 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
 
     // 2. PEGASE 9241 full parity & speed.
     let mut app9 = load_case_app("cases/pegase9241/data.zip");
-    let mut ref_k9 = PreparedKron::<DefaultSolver>::from_world(app9.world_mut(), Some(&[]), None, true).unwrap();
-    let _ = ref_k9.run(k_opts).unwrap();
-    let ref_r9 = ref_k9.run(k_opts).unwrap();
+    let mut ref_k9 = prepare_qlim(app9.world_mut(), &[]).unwrap();
+    let _ = ref_k9.run(q_opts).unwrap();
+    let ref_r9 = ref_k9.run(q_opts).unwrap();
 
     let (mut host9, _) = build_constrained_host(
         app9.world_mut(),
@@ -347,7 +336,6 @@ fn stage2_archetypes_activsg70k_0rvc_and_565rvc_parity() {
     use crate::basic::ecs::elements::{VBusPu, bus::BusID};
     use crate::basic::solver::DefaultSolver;
     use crate::io::archive::aurora_format::ArchiveSnapshotRes;
-    use crate::kron::{KronOptions, PreparedKron};
     use crate::qlim::model::RemoteVoltageGroups;
     use bevy_archive::binary_archive::WorldArrowSnapshot;
     use num_complex::Complex64;
@@ -383,17 +371,6 @@ fn stage2_archetypes_activsg70k_0rvc_and_565rvc_parity() {
         .clone();
     app.update();
 
-    let k_opts = KronOptions {
-        tol: 1e-8,
-        max_iter: 25,
-        gamma_scale: 0.05,
-        qlim_activation_tol: 1e-4,
-        enable_local_qlim: true,
-        allow_pv_release: true,
-        use_fused_schur: true,
-        enable_plant_condensation: true,
-        ..Default::default()
-    };
     let h_opts = HostSolveOptions {
         tol: 1e-8,
         max_iter: 25,
@@ -401,15 +378,21 @@ fn stage2_archetypes_activsg70k_0rvc_and_565rvc_parity() {
     };
 
     for (label, rvc_slice) in [("0-RVC", &[][..]), ("565-RVC", &all_rvc[..])] {
-        let mut ref_k = PreparedKron::<DefaultSolver>::from_world(
+        // Full 70k uncondensed reference (`enable_plant_condensation = false`).
+        let uncondensed_bundle = ExtractedGridBundle::from_world(
             app.world_mut(),
             Some(rvc_slice),
             Some(&v_init_orig),
-            true,
+            false,
         )
         .unwrap();
-        let _ = ref_k.run(k_opts).unwrap();
-        let ref_r = ref_k.run(k_opts).unwrap();
+        let mut ref_host = uncondensed_bundle.into_host::<DefaultSolver>(QlimControlConfig::default());
+        let _ = ref_host.solve(&h_opts);
+        let ref_rep = ref_host.solve(&h_opts);
+        assert!(ref_rep.converged, "70k {label} uncondensed ref failed: {:?}", ref_rep.error);
+        let ref_v = collect_full_voltages(ref_host.world_mut());
+        let ref_st = collect_bus_status(ref_host.world_mut());
+        let ref_rvc = collect_remote_results(ref_host.world_mut(), rvc_slice.len());
 
         let (mut host, n_rvc) = build_constrained_host(
             app.world_mut(),
@@ -425,15 +408,14 @@ fn stage2_archetypes_activsg70k_0rvc_and_565rvc_parity() {
 
         let v_full = collect_full_voltages(host.world_mut());
         let bus_st = collect_bus_status(host.world_mut());
-        let max_dv = ref_r
-            .voltage
+        let max_dv = ref_v
             .iter()
             .zip(v_full.iter())
             .map(|(a, b)| (a - b).norm())
             .fold(0.0_f64, f64::max);
         println!(
-            "[Stage 2 ACTIVSg 70k {label}] kron={:.1}ms kron_ecs={:.1}ms (pre={:.1} asm={:.1} fac={:.1} res={:.1} sch={:.1} post={:.1}) it={} k_max={} resolves={} max|dV|={max_dv:.3e}",
-            ref_r.elapsed.as_secs_f64() * 1e3,
+            "[Stage 2 ACTIVSg 70k {label}] uncond={:.1}ms cond={:.1}ms (pre={:.1} asm={:.1} fac={:.1} res={:.1} sch={:.1} post={:.1}) it={} k_max={} resolves={} max|dV|={max_dv:.3e}",
+            ref_rep.elapsed.as_secs_f64() * 1e3,
             rep.elapsed.as_secs_f64() * 1e3,
             rep.timings.pre_update.as_secs_f64() * 1e3,
             rep.timings.assemble.as_secs_f64() * 1e3,
@@ -446,11 +428,11 @@ fn stage2_archetypes_activsg70k_0rvc_and_565rvc_parity() {
             rep.resolves,
         );
         assert!(max_dv < 1e-10, "70k {label} voltage mismatch {max_dv:.3e}");
-        assert_eq!(ref_r.bus_status, bus_st, "70k {label} bus_status mismatch");
+        assert_eq!(ref_st, bus_st, "70k {label} bus_status mismatch");
         if n_rvc > 0 {
             let rvc_res = collect_remote_results(host.world_mut(), n_rvc);
-            assert_eq!(rvc_res.len(), ref_r.remote_groups.len());
-            for (a, b) in ref_r.remote_groups.iter().zip(rvc_res.iter()) {
+            assert_eq!(rvc_res.len(), ref_rvc.len());
+            for (a, b) in ref_rvc.iter().zip(rvc_res.iter()) {
                 assert_eq!(a.status, b.status);
                 assert!((a.v_actual_pu - b.v_actual_pu).abs() < 1e-10);
             }
@@ -1533,5 +1515,345 @@ fn stage3_real_pegase9241_plus_ieee118_vpp_live_dispatch_demo() {
         r2.iterations, r2.elapsed.as_secs_f64() * 1e3, v_2, bess_q_2 * 100.0, q9241_lim_1, q118_lim_2, r2.symbolic_builds,
         r3.iterations, r3.elapsed.as_secs_f64() * 1e3, v_3, bess_q_3 * 100.0, q9241_lim_1, q118_lim_3, r3.symbolic_builds,
         r4.iterations, r4.elapsed.as_secs_f64() * 1e3, r4.v_host[p_target].norm(), dv_return, r4.symbolic_builds,
+    );
+}
+
+#[test]
+fn study_api_global_schur_pf_cpf_base_ac_and_entity_rvc() {
+    use bevy_ecs::prelude::*;
+    use crate::{
+        basic::ecs::{
+            elements::{BusMatrixIndex, OutOfService, PPNetwork, TargetBusMatrixIndex, TargetPMW, TargetVmPu},
+            network::{DataOps, PowerFlow, PowerGrid},
+            post_processing::{PostProcessing, SBusResult, VBusResult},
+        },
+        cpf::CpfOptions,
+        io::pandapower::load_csv_zip,
+        qlim::{CpfQlimOptions, QlimOptions},
+    };
+
+    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let net = load_csv_zip(&format!("{dir}/cases/IEEE118/data.zip")).unwrap();
+    let mut grid = PowerGrid::default();
+    grid.world_mut().insert_resource(PPNetwork(net));
+    grid.init_pf_net();
+    // Deliberately do NOT call `grid.run_pf()` yet: verify `AugmentedInit::BaseAc` + `EntityRemoteGroup`!
+
+    let target_bus_entity = {
+        let w = grid.world_mut();
+        w.query::<(Entity, &BusMatrixIndex)>()
+            .iter(w)
+            .find(|(_, idx)| idx.0 == 4)
+            .unwrap()
+            .0
+    };
+    let (gen3_entity, gen5_entity) = {
+        let w = grid.world_mut();
+        let mut e3 = None;
+        let mut e5 = None;
+        for (e, tb) in w
+            .query_filtered::<(Entity, &TargetBusMatrixIndex), (With<TargetPMW>, With<TargetVmPu>)>()
+            .iter(w)
+        {
+            if tb.0 == 3 {
+                e3 = Some(e);
+            } else if tb.0 == 5 {
+                e5 = Some(e);
+            }
+        }
+        (e3.unwrap(), e5.unwrap())
+    };
+
+    // Error handling: non-existent entity & OutOfService entity.
+    let bogus = Entity::from_bits(u64::MAX - 7);
+    let err_unknown = prepare_augmented_for_entities(
+        grid.world_mut(),
+        &[EntityRemoteGroup {
+            target_bus: bogus,
+            v_set_pu: 1.01,
+            members: vec![EntityRemoteMember {
+                entity: gen3_entity,
+                alpha: 1.0,
+                q_min_pu: -3.0,
+                q_max_pu: 3.0,
+                q0_pu: Some(0.0),
+            }],
+        }],
+        AugmentedInit::Source,
+    );
+    assert!(matches!(err_unknown, Err(AugmentedStudyError::UnknownEntity(_))));
+
+    grid.world_mut().entity_mut(gen5_entity).insert(OutOfService);
+    let err_oos = prepare_augmented_for_entities(
+        grid.world_mut(),
+        &[EntityRemoteGroup {
+            target_bus: target_bus_entity,
+            v_set_pu: 1.01,
+            members: vec![EntityRemoteMember {
+                entity: gen5_entity,
+                alpha: 1.0,
+                q_min_pu: -0.5,
+                q_max_pu: 0.5,
+                q0_pu: Some(0.0),
+            }],
+        }],
+        AugmentedInit::Source,
+    );
+    assert!(matches!(err_oos, Err(AugmentedStudyError::OutOfService(_))));
+    grid.world_mut().entity_mut(gen5_entity).remove::<OutOfService>();
+
+    let entity_groups = vec![EntityRemoteGroup {
+        target_bus: target_bus_entity,
+        v_set_pu: 1.015,
+        members: vec![
+            EntityRemoteMember {
+                entity: gen3_entity,
+                alpha: 0.6,
+                q_min_pu: -3.0,
+                q_max_pu: 3.0,
+                q0_pu: Some(0.0),
+            },
+            EntityRemoteMember {
+                entity: gen5_entity,
+                alpha: 0.4,
+                q_min_pu: -0.5,
+                q_max_pu: 0.5,
+                q0_pu: Some(0.0),
+            },
+        ],
+    }];
+
+    // Single immutable `PreparedAugmented` shared across both `Global` and `Schur` studies!
+    let prepared = prepare_augmented_for_entities(
+        grid.world_mut(),
+        &entity_groups,
+        AugmentedInit::BaseAc,
+    )
+    .unwrap();
+    assert_eq!(prepared.num_buses(), 118);
+    assert_eq!(prepared.num_remote_groups(), 1);
+    assert_eq!(prepared.initialization(), AugmentedInit::BaseAc);
+
+    let mut study_global = prepared.study(AugmentedBackend::Global);
+    let mut study_schur = prepared.study(AugmentedBackend::Schur);
+
+    let pf_opts = QlimOptions {
+        tol: 1e-10,
+        max_iter: 25,
+        ..Default::default()
+    };
+    let rep_g = study_global.run_pf(pf_opts).unwrap();
+    let rep_s = study_schur.run_pf(pf_opts).unwrap();
+    assert!(rep_g.converged && rep_s.converged);
+    let dv = rep_g
+        .voltage
+        .iter()
+        .zip(rep_s.voltage.iter())
+        .map(|(a, b)| (a - b).norm())
+        .fold(0.0_f64, f64::max);
+    assert!(dv < 1e-12, "Global vs Schur Study PF mismatch {dv:.3e}");
+    assert_eq!(rep_g.bus_status, rep_s.bus_status);
+    assert!((rep_g.remote_groups[0].v_actual_pu - 1.015).abs() < 1e-9);
+
+    // Dynamic remote setpoint update on both backends without re-extracting!
+    study_global.set_remote_setpoint(0, 1.021);
+    study_schur.set_remote_setpoint(0, 1.021);
+    let rep_g2 = study_global.run_pf(pf_opts).unwrap();
+    let rep_s2 = study_schur.run_pf(pf_opts).unwrap();
+    assert!(rep_g2.converged && rep_s2.converged);
+    assert!((rep_g2.remote_groups[0].v_actual_pu - 1.021).abs() < 1e-9);
+    assert!((rep_s2.remote_groups[0].v_actual_pu - 1.021).abs() < 1e-9);
+
+    // Verify `apply_to_world` invalidates stale `CachedNewtonResult` before `post_process`.
+    grid.run_pf(); // populates unconstrained `CachedNewtonResult`
+    assert!(study_global.apply_to_world(grid.world_mut()));
+    grid.post_process();
+    let v_bus4 = {
+        let w = grid.world_mut();
+        w.get::<VBusResult>(target_bus_entity).unwrap().0.norm()
+    };
+    let _s_bus4 = grid.world().get::<SBusResult>(target_bus_entity).unwrap().0;
+    assert!(
+        (v_bus4 - 1.021).abs() < 1e-9,
+        "post_process VBusResult did not reflect applied QlimReport: {v_bus4}"
+    );
+
+    // Verify `run_cpf` parity between `Global` and `Schur` on the same reusable studies.
+    let cpf_opts = CpfQlimOptions {
+        cpf: CpfOptions {
+            tol: 1e-6,
+            step0: 0.25,
+            step_max: 0.6,
+            step_min: 1e-3,
+            max_points: 60,
+            ..Default::default()
+        },
+        enable_local_qlim: true,
+        allow_pv_release: true,
+        ..Default::default()
+    };
+    let cpf_g = study_global.run_cpf(cpf_opts).unwrap();
+    let cpf_s = study_schur.run_cpf(cpf_opts).unwrap();
+    assert!(cpf_g.passed_nose() && cpf_s.passed_nose());
+    assert!(
+        (cpf_g.lambda_max() - cpf_s.lambda_max()).abs() < 1e-6,
+        "Global vs Schur Study CPF nose mismatch: {} vs {}",
+        cpf_g.lambda_max(),
+        cpf_s.lambda_max()
+    );
+}
+
+#[test]
+fn extract_honors_switch_type_a_merge_and_pending_param_diff_without_run_pf() {
+    use bevy_ecs::prelude::*;
+    use crate::{
+        basic::ecs::{
+            elements::*,
+            plugin::{BasePFPlugin, SwitchPluginTypeA, SwitchPluginTypeB},
+            powerflow::{
+                mutation::set_load_p,
+                pf_init::PFInit,
+                result_extract::VBusUpdatePlugin,
+                structure_update::StructureUpdatePlugin,
+            },
+        },
+        io::pandapower::SwitchType,
+        qlim::{BusQStatus, QlimOptions},
+    };
+    use bevy_app::App;
+
+    // Build 3 equivalent networks:
+    //  (a) Reference 3-bus network (no switch): Slack(10) -- PQ+PV(20) -- PQ(90)
+    //  (b) 4-bus `SwitchPluginTypeA` (node merge): bus 20 (load) merged with bus 50 (Q-limited gen) via closed z=0 switch
+    //  (c) 4-bus `SwitchPluginTypeB` (admittance): closed switch modeled via finite admittance
+    let build = |mode: u8, load_20_mw: f64| -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins((BasePFPlugin, StructureUpdatePlugin, VBusUpdatePlugin));
+        if mode == 1 {
+            app.add_plugins(SwitchPluginTypeA);
+        } else if mode == 2 {
+            app.add_plugins(SwitchPluginTypeB);
+        }
+        let w = app.world_mut();
+        w.insert_resource(PFCommonData {
+            sbase: 100.0,
+            f_hz: 50.0,
+            wbase: 100.0 * std::f64::consts::PI,
+        });
+        let buses = if mode == 0 {
+            vec![10, 20, 90]
+        } else {
+            vec![10, 20, 50, 90]
+        };
+        for label in buses {
+            let e = w.spawn(BusID(label)).id();
+            w.get_mut::<VNominal>(e).unwrap().0.0 = 10.0;
+        }
+        w.spawn((TargetBus(10), TargetVmPu(1.0), TargetVaDeg(0.0)));
+        let load = w
+            .spawn((TargetBus(20), TargetPMW(load_20_mw), TargetQMVar(-6.0)))
+            .id();
+        w.spawn((TargetBus(90), TargetPMW(-18.0), TargetQMVar(-12.0)));
+        // Tight Q_max (+5 MVar) forces the generator into Q_max saturation!
+        let gen_bus = if mode == 0 { 20 } else { 50 };
+        w.spawn((
+            TargetBus(gen_bus),
+            TargetPMW(8.0),
+            TargetVmPu(1.03),
+            PQLim::new(0.0, 20.0, -5.0, 5.0),
+        ));
+        for (f, t, x) in [(10, 20, 0.1), (gen_bus, 90, 0.125)] {
+            w.spawn((
+                FromBus(f),
+                ToBus(t),
+                LineParams {
+                    r_ohm_per_km: 0.02,
+                    x_ohm_per_km: x,
+                    g_us_per_km: 0.0,
+                    c_nf_per_km: 0.0,
+                    length_km: 1.0,
+                    df: 1.0,
+                    parallel: 1,
+                    max_i_ka: 1.0,
+                },
+            ));
+        }
+        if mode != 0 {
+            w.spawn((
+                Switch {
+                    bus: 20,
+                    element: 50,
+                    et: SwitchType::SwitchTwoBuses,
+                    z_ohm: if mode == 1 { 0.0 } else { 0.01 },
+                },
+                SwitchState(true),
+            ));
+        }
+        w.run_schedule(PFInit);
+        (app, load)
+    };
+
+    let opts = QlimOptions {
+        tol: 1e-10,
+        max_iter: 30,
+        ..Default::default()
+    };
+
+    // Part 1: Prepare & solve WITHOUT ever calling `app.update()` (`run_pf()`) on source World!
+    let (mut app_ref, _) = build(0, -10.0);
+    let (mut app_merge, load_merge) = build(1, -10.0);
+    let (mut app_adm, _) = build(2, -10.0);
+
+    let prep_ref = prepare_augmented(app_ref.world_mut()).unwrap();
+    let prep_merge = prepare_augmented(app_merge.world_mut()).unwrap();
+    let prep_adm = prepare_augmented(app_adm.world_mut()).unwrap();
+
+    let r_ref = prep_ref.study(AugmentedBackend::Global).run_pf(opts).unwrap();
+    let r_merge_g = prep_merge.study(AugmentedBackend::Global).run_pf(opts).unwrap();
+    let r_merge_s = prep_merge.study(AugmentedBackend::Schur).run_pf(opts).unwrap();
+    let r_adm_g = prep_adm.study(AugmentedBackend::Global).run_pf(opts).unwrap();
+
+    assert!(
+        r_ref.converged && r_merge_g.converged && r_merge_s.converged && r_adm_g.converged,
+        "converged: ref={} merge_g={} merge_s={} adm_g={}",
+        r_ref.converged,
+        r_merge_g.converged,
+        r_merge_s.converged,
+        r_adm_g.converged,
+    );
+    assert_eq!(r_merge_g.bus_status, vec![BusQStatus::Slack, BusQStatus::QMax, BusQStatus::Pq]);
+    let dv_merge_ref = (&r_ref.voltage - &r_merge_g.voltage).norm();
+    let dv_merge_gs = (&r_merge_g.voltage - &r_merge_s.voltage).norm();
+    assert!(
+        dv_merge_ref < 1e-12,
+        "SwitchPluginTypeA merged augmented solve disagreed with 3-bus reference: {dv_merge_ref:.3e}"
+    );
+    assert!(dv_merge_gs < 1e-13);
+    assert!((r_adm_g.voltage[0] - r_ref.voltage[0]).norm() < 1e-12);
+    assert!((r_adm_g.voltage[3] - r_ref.voltage[2]).norm() < 5e-3);
+
+    // Part 2: Run unconstrained `app_merge.update()` once, then mutate `load_merge` via `set_load_p`
+    // (positive consumption = 28.0 MW -> TargetPMW = -28.0, posting an incremental `ParamDiff`
+    // WITHOUT updating `PowerFlowMat.s_bus` yet!), and call `prepare_augmented` WITHOUT `app.update()`!
+    app_merge.update();
+    assert!(set_load_p(app_merge.world_mut(), load_merge, 28.0));
+
+    let prep_after_diff = prepare_augmented(app_merge.world_mut()).unwrap();
+    let r_diff = prep_after_diff
+        .study(AugmentedBackend::Global)
+        .run_pf(opts)
+        .unwrap();
+
+    let (mut app_fresh, _) = build(0, -28.0);
+    let r_fresh = prepare_augmented(app_fresh.world_mut())
+        .unwrap()
+        .study(AugmentedBackend::Global)
+        .run_pf(opts)
+        .unwrap();
+
+    let dv_diff = (&r_diff.voltage - &r_fresh.voltage).norm();
+    assert!(
+        dv_diff < 1e-12,
+        "prepare_augmented missed pending SBusChangeEvent / ParamDiff: {dv_diff:.3e}"
     );
 }

@@ -4,14 +4,12 @@
 //! Installing [`GlobalAugmentedMatrixPlugin`] replaces only the `SolverUpdate` schedule and
 //! solves `[J_host U; W C]` as one sparse matrix through the existing generic `Solve` backend.
 
-use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::time::Instant;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::{Schedule, Schedules};
-use nalgebra_sparse::{CooMatrix, CscMatrix};
 
 use crate::basic::jacobian_operator::JacobianBlock;
 use crate::basic::solver::{DefaultSolver, Solve};
@@ -66,6 +64,45 @@ impl FixedPortLayout {
     }
 }
 
+/// Contiguous cache-friendly CSC position table (`(key, csc_pos)` sorted per slot).
+#[derive(Default)]
+struct FlatSlotMap {
+    offsets: Vec<usize>,
+    entries: Vec<(u32, u32)>,
+}
+
+impl FlatSlotMap {
+    fn from_buckets(buckets: &mut [Vec<(u32, u32)>]) -> Self {
+        let mut offsets = Vec::with_capacity(buckets.len() + 1);
+        let total: usize = buckets.iter().map(Vec::len).sum();
+        let mut entries = Vec::with_capacity(total);
+        offsets.push(0);
+        for b in buckets {
+            b.sort_unstable_by_key(|&(k, _)| k);
+            entries.extend_from_slice(b);
+            offsets.push(entries.len());
+        }
+        Self { offsets, entries }
+    }
+
+    #[inline(always)]
+    fn get(&self, slot: usize, key: usize) -> Option<usize> {
+        let slice = &self.entries[self.offsets[slot]..self.offsets[slot + 1]];
+        let k = key as u32;
+        if slice.len() <= 16 {
+            slice
+                .iter()
+                .find(|&&(ek, _)| ek == k)
+                .map(|&(_, pos)| pos as usize)
+        } else {
+            slice
+                .binary_search_by_key(&k, |&(ek, _)| ek)
+                .ok()
+                .map(|i| slice[i].1 as usize)
+        }
+    }
+}
+
 /// Sparse assembly cache owned by [`GlobalAugmentedMatrixPlugin`].
 ///
 /// Every potential PV/RVC/CPF port is reserved in one fixed sparse pattern. Inactive ports
@@ -73,10 +110,11 @@ impl FixedPortLayout {
 #[derive(Resource, Default)]
 pub struct GlobalAssemblyWorkspace {
     layout: Option<FixedPortLayout>,
-    u_maps: Vec<HashMap<usize, usize>>,
-    w_maps: Vec<HashMap<usize, usize>>,
-    c_maps: Vec<HashMap<usize, usize>>,
+    u_maps: FlatSlotMap,
+    w_maps: FlatSlotMap,
+    c_maps: FlatSlotMap,
     diag_maps: Vec<usize>,
+    border_positions: Vec<usize>,
     active_to_fixed: Vec<usize>,
     fixed_active: Vec<bool>,
     rhs: Vec<f64>,
@@ -87,7 +125,7 @@ impl GlobalAssemblyWorkspace {
         &mut self,
         grid: &HostGrid,
         host_buses: Vec<usize>,
-        remote_groups: &[(usize, PreparedRemoteGroup)],
+        remote_groups: &[(usize, &PreparedRemoteGroup)],
         has_cpf: bool,
         ws: &mut MatrixWorkspace<S>,
     ) {
@@ -97,97 +135,118 @@ impl GlobalAssemblyWorkspace {
         let k = layout.len;
         let n = n0 + k;
         let n_active = grid.n_active();
-        let mut coo = CooMatrix::<f64>::new(n, n);
 
-        for col in 0..n0 {
-            for p in grid.j_pat.j_col_ptrs[col]..grid.j_pat.j_col_ptrs[col + 1] {
-                coo.push(grid.j_pat.j_row_indices[p], col, 0.0);
-            }
-        }
+        // Collect border row indices per column (`w_by_col` for cols 0..n0, `border_cols` for cols n0..n).
+        let mut w_by_col: Vec<Vec<usize>> = vec![Vec::new(); n0];
+        let mut border_cols: Vec<Vec<usize>> = vec![Vec::new(); k];
 
         for &g in &layout.host_buses {
             let slot = layout.host_slots[g];
             for p in grid.y_host.col_offsets()[g]..grid.y_host.col_offsets()[g + 1] {
                 let i = grid.y_host.row_indices()[p];
                 if i < grid.npq {
-                    coo.push(i, n0 + slot, 0.0);
-                    coo.push(n_active + i, n0 + slot, 0.0);
-                    coo.push(n0 + slot, i, 0.0);
-                    coo.push(n0 + slot, n_active + i, 0.0);
+                    border_cols[slot].push(i);
+                    border_cols[slot].push(n_active + i);
+                    w_by_col[i].push(n0 + slot);
+                    w_by_col[n_active + i].push(n0 + slot);
                 } else if i < n_active {
-                    coo.push(i, n0 + slot, 0.0);
-                    coo.push(n0 + slot, i, 0.0);
+                    border_cols[slot].push(i);
+                    w_by_col[i].push(n0 + slot);
                     let other = layout.host_slots[i];
                     if other != usize::MAX {
-                        coo.push(n0 + slot, n0 + other, 0.0);
+                        border_cols[other].push(n0 + slot);
                     }
                 }
             }
             if let Some(cpf) = layout.cpf_slot {
-                coo.push(n0 + slot, n0 + cpf, 0.0);
+                border_cols[cpf].push(n0 + slot);
             }
         }
 
-        for (id, group) in remote_groups {
-            let slot = layout.remote_slots[*id];
+        for &(id, group) in remote_groups {
+            let slot = layout.remote_slots[id];
             for member in &group.members {
                 if member.perm_bus < grid.npq {
-                    coo.push(n_active + member.perm_bus, n0 + slot, 0.0);
+                    border_cols[slot].push(n_active + member.perm_bus);
                 }
             }
             let target = group.target_perm_bus;
             if target < grid.npq {
-                coo.push(n0 + slot, n_active + target, 0.0);
+                w_by_col[n_active + target].push(n0 + slot);
             } else if target < n_active && layout.host_slots[target] != usize::MAX {
-                coo.push(n0 + slot, n0 + layout.host_slots[target], 0.0);
+                border_cols[layout.host_slots[target]].push(n0 + slot);
             }
         }
 
         if let Some(cpf) = layout.cpf_slot {
-            for i in 0..n_active {
-                coo.push(i, n0 + cpf, 0.0);
-                coo.push(n0 + cpf, i, 0.0);
-                if i < grid.npq {
-                    coo.push(n_active + i, n0 + cpf, 0.0);
-                    coo.push(n0 + cpf, n_active + i, 0.0);
-                }
+            for col in 0..n0 {
+                border_cols[cpf].push(col);
+                w_by_col[col].push(n0 + cpf);
             }
             for other in 0..k {
-                coo.push(n0 + cpf, n0 + other, 0.0);
+                border_cols[other].push(n0 + cpf);
             }
         }
-        for slot in 0..k {
-            coo.push(n0 + slot, n0 + slot, 0.0);
+        for (slot, col_rows) in border_cols.iter_mut().enumerate() {
+            col_rows.push(n0 + slot);
         }
 
-        let csc = CscMatrix::from(&coo);
-        self.u_maps.clear();
-        self.w_maps.clear();
-        self.c_maps.clear();
-        self.u_maps.resize_with(k, HashMap::new);
-        self.w_maps.resize_with(k, HashMap::new);
-        self.c_maps.resize_with(k, HashMap::new);
-        for col in 0..n {
-            for p in csc.col_offsets()[col]..csc.col_offsets()[col + 1] {
-                let row = csc.row_indices()[p];
-                match (row < n0, col < n0) {
-                    (true, true) => {
-                        // Filled directly in-place by `JacobianOperator` via `JacobianBlock`.
-                    }
-                    (true, false) => {
-                        self.u_maps[col - n0].insert(row, p);
-                    }
-                    (false, true) => {
-                        self.w_maps[row - n0].insert(col, p);
-                    }
-                    (false, false) => {
-                        self.c_maps[row - n0].insert(col - n0, p);
-                    }
+        // Assemble augmented CSC directly in one linear pass (zero CooMatrix / HashMap).
+        let base_nnz = grid.j_pat.j_row_indices.len();
+        let extra_est: usize = w_by_col.iter().map(Vec::len).sum::<usize>()
+            + border_cols.iter().map(Vec::len).sum::<usize>();
+        ws.col_ptrs.clear();
+        ws.col_ptrs.reserve(n + 1);
+        ws.row_indices.clear();
+        ws.row_indices.reserve(base_nnz + extra_est);
+
+        let mut u_buckets = vec![Vec::new(); k];
+        let mut w_buckets = vec![Vec::new(); k];
+        let mut c_buckets = vec![Vec::new(); k];
+        self.border_positions.clear();
+        self.border_positions.reserve(extra_est);
+
+        ws.col_ptrs.push(0);
+        for (col, w_rows) in w_by_col.iter_mut().enumerate() {
+            let start = grid.j_pat.j_col_ptrs[col];
+            let end = grid.j_pat.j_col_ptrs[col + 1];
+            ws.row_indices
+                .extend_from_slice(&grid.j_pat.j_row_indices[start..end]);
+
+            w_rows.sort_unstable();
+            w_rows.dedup();
+            for &row in w_rows.iter() {
+                let p = ws.row_indices.len();
+                ws.row_indices.push(row);
+                self.border_positions.push(p);
+                w_buckets[row - n0].push((col as u32, p as u32));
+            }
+            ws.col_ptrs.push(ws.row_indices.len());
+        }
+
+        for (slot, col_rows) in border_cols.iter_mut().enumerate() {
+            col_rows.sort_unstable();
+            col_rows.dedup();
+            for &row in col_rows.iter() {
+                let p = ws.row_indices.len();
+                ws.row_indices.push(row);
+                self.border_positions.push(p);
+                if row < n0 {
+                    u_buckets[slot].push((row as u32, p as u32));
+                } else {
+                    c_buckets[row - n0].push((slot as u32, p as u32));
                 }
             }
+            ws.col_ptrs.push(ws.row_indices.len());
         }
 
-        self.diag_maps = (0..k).map(|slot| self.c_maps[slot][&slot]).collect();
+        self.u_maps = FlatSlotMap::from_buckets(&mut u_buckets);
+        self.w_maps = FlatSlotMap::from_buckets(&mut w_buckets);
+        self.c_maps = FlatSlotMap::from_buckets(&mut c_buckets);
+        self.diag_maps = (0..k)
+            .map(|slot| self.c_maps.get(slot, slot).expect("diagonal slot reserved"))
+            .collect();
+
         self.active_to_fixed.clear();
         self.fixed_active.clear();
         self.fixed_active.resize(k, false);
@@ -195,12 +254,8 @@ impl GlobalAssemblyWorkspace {
         self.rhs.resize(n, 0.0);
         self.layout = Some(layout);
 
-        ws.col_ptrs.clear();
-        ws.col_ptrs.extend_from_slice(csc.col_offsets());
-        ws.row_indices.clear();
-        ws.row_indices.extend_from_slice(csc.row_indices());
         ws.j_values.clear();
-        ws.j_values.resize(csc.nnz(), 0.0);
+        ws.j_values.resize(ws.row_indices.len(), 0.0);
         ws.solver.reset();
         ws.symbolic_ready = false;
     }
@@ -259,6 +314,9 @@ impl GlobalAssemblyWorkspace {
     }
 
     fn scatter_borders(&self, border: &BorderTable, values: &mut [f64]) -> Result<(), String> {
+        for &p in &self.border_positions {
+            values[p] = 0.0;
+        }
         for (slot, &active) in self.fixed_active.iter().enumerate() {
             if !active {
                 values[self.diag_maps[slot]] = 1.0;
@@ -267,16 +325,18 @@ impl GlobalAssemblyWorkspace {
         for (active, port) in border.ports().iter().enumerate() {
             let fixed = self.active_to_fixed[active];
             for &(row, value) in &port.u_col {
-                let dst = self.u_maps[fixed]
-                    .get(&row)
+                let dst = self
+                    .u_maps
+                    .get(fixed, row)
                     .ok_or_else(|| format!("unreserved U entry ({row}, {fixed})"))?;
-                values[*dst] += value;
+                values[dst] += value;
             }
             for &(col, value) in &port.w_row {
-                let dst = self.w_maps[fixed]
-                    .get(&col)
+                let dst = self
+                    .w_maps
+                    .get(fixed, col)
                     .ok_or_else(|| format!("unreserved W entry ({fixed}, {col})"))?;
-                values[*dst] += value;
+                values[dst] += value;
             }
             for &(other, value) in &port.c_row {
                 let other = *self
@@ -284,10 +344,11 @@ impl GlobalAssemblyWorkspace {
                     .get(other)
                     .filter(|&&slot| slot != usize::MAX)
                     .ok_or_else(|| format!("unmapped C port {other}"))?;
-                let dst = self.c_maps[fixed]
-                    .get(&other)
+                let dst = self
+                    .c_maps
+                    .get(fixed, other)
                     .ok_or_else(|| format!("unreserved C entry ({fixed}, {other})"))?;
-                values[*dst] += value;
+                values[dst] += value;
             }
         }
         Ok(())
@@ -377,9 +438,9 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
             .map(|spec| spec.host_perm_s)
             .chain(meshed.iter().map(|spec| spec.local.perm_bus))
             .collect();
-        let remote_groups: Vec<(usize, PreparedRemoteGroup)> = remote
+        let remote_groups: Vec<(usize, &PreparedRemoteGroup)> = remote
             .iter()
-            .map(|(spec, _)| (spec.rvc_group_idx, spec.group.clone()))
+            .map(|(spec, _)| (spec.rvc_group_idx, &spec.group))
             .collect();
         global.rebuild(&grid, host_buses, &remote_groups, cpf.is_some(), &mut ws);
     }
@@ -393,7 +454,6 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
             j_values,
             ..
         } = ws.as_mut();
-        j_values.fill(0.0);
         let block = JacobianBlock {
             column_starts: col_ptrs,
             base: 0,
@@ -983,3 +1043,4 @@ mod tests_70k {
         );
     }
 }
+

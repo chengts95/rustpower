@@ -1,20 +1,31 @@
-//! Read-only ECS extractor compiling a source `World` into a composable [`KronHost`]
-//! populated with zero-enum archetype entities (`TerminalUnitSpec`, `PoiRvcStarSpec`,
-//! `MeshedPvSpec`, `RemoteRvcSpec`).
+//! Canonical baseline extractor compiling an initialized `World` (`PowerFlowMat` + `NodeAggRes`)
+//! into an immutable [`ExtractedGridBundle`].
 //!
-//! Guarantees:
-//! - Never mutates any entity, component, or resource in the source `World`.
-//! - Preserves source `Entity` handles in [`HostEntityCatalog`] and on each archetype spec.
-
-use std::collections::{HashMap, HashSet};
+//! Design invariants:
+//! - Single source of truth: runs `PFPrepare` (`prepare_solver_inputs`) if registered so pending
+//!   topology/switch/`ParamDiff` updates are flushed into `PowerFlowMat` + `NodeAggRes` **without**
+//!   running an unconstrained AC solve on the source `World`.
+//! - Extracts 1-port GSU / POI-RVC stars directly from `PowerFlowMat.y_bus` (`y_ss = 0` with
+//!   `Y_host` as the exact principal submatrix on host buses), inheriting all switch models
+//!   (`SwitchPluginTypeA`, `SwitchPluginTypeB`, `LineSwitchPlugin`, `TransformerSwitchPlugin`),
+//!   phase-shifting transformers, off-nominal taps, and shunts with zero redundant re-assembly.
+//! - Zero `HashMap`, zero `HashSet`, zero `CooMatrix`.
 
 use bevy_ecs::prelude::*;
-use nalgebra_sparse::{CooMatrix, CscMatrix};
+use bevy_ecs::schedule::Schedules;
+use nalgebra_sparse::CscMatrix;
 use num_complex::Complex64;
 
 use crate::{
     basic::{
-        ecs::elements::*,
+        ecs::{
+            elements::*,
+            powerflow::{
+                prepare::{PFPrepare, prepare_solver_inputs},
+                structure_update::FullRebuildEvent,
+                systems::PowerFlowMat,
+            },
+        },
         jacobian_cache::{JacobianCache, mirror_positions},
         solver::{DefaultSolver, Solve},
     },
@@ -34,17 +45,21 @@ use super::{
     },
 };
 
-const MIN_COUPLING_ADMITTANCE: f64 = 1e-12;
+const MIN_COUPLING_NORM_SQR: f64 = 1e-24;
 
-#[derive(Clone, Copy, Default)]
-struct EdgeAdmittance {
-    y_uu: Complex64,
-    y_uv: Complex64,
-    y_vu: Complex64,
-    y_vv: Complex64,
+#[derive(Clone, Copy)]
+struct LeafCoupling {
+    nbr: usize,
+    y_gg: Complex64,
+    y_gs: Complex64,
+    y_sg: Complex64,
 }
 
-/// Extracted immutable host + archetype specs ready to assemble into any [`KronHostBuilder`].
+/// Immutable host + archetype bundle extracted from `PowerFlowMat`.
+///
+/// Cloneable and `Send + Sync` so [`super::study::PreparedAugmented`] can share one snapshot across
+/// multiple `Global` / `Schur` / CPF studies without re-extracting `Y_bus`.
+#[derive(Clone)]
 pub struct ExtractedGridBundle {
     pub grid: HostGrid,
     pub catalog: HostEntityCatalog,
@@ -53,28 +68,60 @@ pub struct ExtractedGridBundle {
     pub meshed_pvs: Vec<MeshedPvSpec>,
     pub remote_rvcs: Vec<RemoteRvcSpec>,
     pub total_rvc_groups: usize,
+    /// Present when `SwitchPluginTypeA` merged ideal closed bus-bus switches (`orig -> merged`).
+    pub original_to_merged: Option<Vec<usize>>,
+    /// Source generator `Entity -> merged_bus` lookup for `Entity`-oriented RVC specifications.
+    pub gen_entities: Vec<(Entity, usize)>,
+}
+
+/// Ensure `PowerFlowMat` reflects all pending topology and parameter messages without running
+/// an unconstrained power flow on `world`.
+pub fn ensure_prepared_powerflow_mat(world: &mut World) -> Result<(), String> {
+    let has_pf_prepare = world
+        .get_resource::<Schedules>()
+        .is_some_and(|s| s.contains(PFPrepare));
+    if has_pf_prepare {
+        if !world.contains_resource::<PowerFlowMat>()
+            && world.contains_resource::<Messages<FullRebuildEvent>>()
+        {
+            world.write_message(FullRebuildEvent);
+        }
+        prepare_solver_inputs(world);
+    }
+    if !world.contains_resource::<PowerFlowMat>() {
+        return Err("initialize the power-flow model before preparing augmented study".into());
+    }
+    Ok(())
 }
 
 impl ExtractedGridBundle {
-    /// Read-only extraction from a source Bevy `World`.
+    /// Extract an immutable bundle from `world` (flushing pending `PFPrepare` diffs first).
     pub fn from_world(
         world: &mut World,
         remote_groups_override: Option<&[RemoteVoltageGroup]>,
         v_init_override: Option<&[Complex64]>,
         enable_plant_condensation: bool,
     ) -> Result<Self, String> {
+        ensure_prepared_powerflow_mat(world)?;
+
         let sbase = world
             .get_resource::<PFCommonData>()
-            .ok_or("kron_ecs requires PFCommonData resource in source World")?
+            .ok_or("augmented solver requires PFCommonData in source World")?
             .sbase;
         let inv_s_base = 1.0 / sbase;
 
-        let n_bus = world
-            .get_resource::<NodeLookup>()
-            .ok_or("kron_ecs requires NodeLookup in source World")?
-            .len();
+        let original_to_merged = world
+            .get_resource::<NodeAggRes>()
+            .map(|a| a.original_to_merged.clone());
+        let merged_index = |i: usize| {
+            original_to_merged
+                .as_ref()
+                .map_or(i, |map| map[i])
+        };
+
+        let n_bus = world.resource::<PowerFlowMat>().v_bus_init.len();
         if n_bus == 0 {
-            return Err("kron_ecs: empty network (0 buses)".into());
+            return Err("empty network (0 buses)".into());
         }
 
         let rvc_owned: Vec<RemoteVoltageGroup> = match remote_groups_override {
@@ -85,90 +132,41 @@ impl ExtractedGridBundle {
                 .unwrap_or_default(),
         };
 
-        // 1. Collect per-bus metadata and source Entity handles.
+        // 1. Collect source Bus & Generator entities and aggregate generator Q-limits per merged node.
         let mut bus_entities = vec![None; n_bus];
-        let mut bus_z_base = vec![inv_s_base; n_bus];
-        let mut v_init_full = vec![Complex64::new(1.0, 0.0); n_bus];
-        let mut is_oos_bus = vec![false; n_bus];
         {
-            let mut q = world.query::<(
-                Entity,
-                &BusMatrixIndex,
-                &VNominal,
-                Option<&VBusPu>,
-                Option<&OutOfService>,
-            )>();
-            for (entity, idx, vnom, vbus, oos) in q.iter(world) {
-                let b = idx.0;
-                if b >= n_bus {
+            let mut q = world.query::<(Entity, &BusMatrixIndex, Option<&OutOfService>)>();
+            for (entity, idx, oos) in q.iter(world) {
+                if oos.is_some() {
                     continue;
                 }
-                bus_entities[b] = Some(entity);
-                let vn = vnom.0.0;
-                bus_z_base[b] = (vn * vn) * inv_s_base;
-                if let Some(v) = vbus {
-                    if v.0.re.is_finite() && v.0.im.is_finite() && v.0.norm() > 1e-6 {
-                        v_init_full[b] = v.0;
-                    }
-                }
-                if oos.is_some() {
-                    is_oos_bus[b] = true;
+                let m = merged_index(idx.0);
+                if m < n_bus && bus_entities[m].is_none() {
+                    bus_entities[m] = Some(entity);
                 }
             }
-        }
-        if let Some(v_ov) = v_init_override {
-            if v_ov.len() != n_bus {
-                return Err(format!(
-                    "v_init_override length {} != network buses {}",
-                    v_ov.len(),
-                    n_bus
-                ));
-            }
-            v_init_full.copy_from_slice(v_ov);
         }
 
-        // 2. Collect physical injections, generator Q-limits, setpoints, and Slack buses.
-        let mut p_spec_full = vec![0.0_f64; n_bus];
-        let mut q_fixed_full = vec![0.0_f64; n_bus];
         let mut bus_q_limits: Vec<Option<BusQLimits>> = vec![None; n_bus];
         let mut gen_v_set: Vec<Option<f64>> = vec![None; n_bus];
-        let mut is_slack = vec![false; n_bus];
-        let mut slack_va_rad: Vec<Option<f64>> = vec![None; n_bus];
-        let mut slack_vm_pu: Vec<Option<f64>> = vec![None; n_bus];
-
-        {
-            let mut q_p =
-                world.query_filtered::<(&TargetBusMatrixIndex, &TargetPMW), Without<OutOfService>>();
-            for (bus, p) in q_p.iter(world) {
-                if bus.0 < n_bus {
-                    p_spec_full[bus.0] += p.0 * inv_s_base;
-                }
-            }
-        }
-        {
-            let mut q_q = world
-                .query_filtered::<(&TargetBusMatrixIndex, &TargetQMVar), Without<OutOfService>>();
-            for (bus, q) in q_q.iter(world) {
-                if bus.0 < n_bus {
-                    q_fixed_full[bus.0] += q.0 * inv_s_base;
-                }
-            }
-        }
+        let mut gen_entities: Vec<(Entity, usize)> = Vec::new();
         {
             let mut q_gen = world.query_filtered::<(
+                Entity,
                 &TargetBusMatrixIndex,
                 &TargetVmPu,
                 Option<&PQLim>,
             ), (With<TargetPMW>, Without<OutOfService>)>();
-            for (bus, vm, lim) in q_gen.iter(world) {
-                let b = bus.0;
-                if b >= n_bus {
+            for (entity, bus, vm, lim) in q_gen.iter(world) {
+                let m = merged_index(bus.0);
+                if m >= n_bus {
                     continue;
                 }
-                gen_v_set[b] = Some(vm.0);
+                gen_entities.push((entity, m));
+                gen_v_set[m] = Some(vm.0);
                 let (min_mvar, max_mvar) =
                     lim.map_or((f64::NEG_INFINITY, f64::INFINITY), |l| (l.q.min, l.q.max));
-                let entry = bus_q_limits[b].get_or_insert(BusQLimits {
+                let entry = bus_q_limits[m].get_or_insert(BusQLimits {
                     min_pu: 0.0,
                     max_pu: 0.0,
                 });
@@ -176,233 +174,134 @@ impl ExtractedGridBundle {
                 entry.max_pu += max_mvar * inv_s_base;
             }
         }
-        {
-            let mut q_slack = world.query_filtered::<(
-                &TargetBusMatrixIndex,
-                &TargetVaDeg,
-                &TargetVmPu,
-            ), Without<OutOfService>>();
-            for (bus, va, vm) in q_slack.iter(world) {
-                let b = bus.0;
-                if b < n_bus {
-                    is_slack[b] = true;
-                    slack_va_rad[b] = Some(va.0.to_radians());
-                    slack_vm_pu[b] = Some(vm.0);
-                }
-            }
+
+        // 2. Read canonical injections, partition roles, initial voltages, and degree-1 leaves
+        //    directly from `PowerFlowMat` (single source of truth for all switch & tap models).
+        let mat = world.resource::<PowerFlowMat>();
+        let n_active_full = mat.npq + mat.npv;
+        if n_active_full >= n_bus || (mat.npv + 2 * mat.npq) == 0 {
+            return Err("invalid bus partition: missing slack bus or empty active set".into());
         }
-        if v_init_override.is_none() {
-            for b in 0..n_bus {
-                if is_slack[b] {
-                    let vm = slack_vm_pu[b].unwrap_or_else(|| v_init_full[b].norm());
-                    let va = slack_va_rad[b].unwrap_or_else(|| v_init_full[b].arg());
-                    v_init_full[b] = Complex64::from_polar(vm, va);
-                }
+
+        let mut p_spec_full = vec![0.0; n_bus];
+        let mut q_fixed_full = vec![0.0; n_bus];
+        let mut v_init_full = vec![Complex64::new(1.0, 0.0); n_bus];
+        let mut pv_v_set = vec![1.0; n_bus];
+        let mut is_pv_base = vec![false; n_bus];
+        let mut is_slack = vec![false; n_bus];
+
+        for m_perm in 0..n_bus {
+            let b = mat.from_perm[m_perm];
+            p_spec_full[b] = mat.s_bus[m_perm].re;
+            q_fixed_full[b] = mat.s_bus[m_perm].im;
+            let v0 = mat.v_bus_init[m_perm];
+            v_init_full[b] = v0;
+            if m_perm >= mat.npq && m_perm < n_active_full {
+                is_pv_base[b] = true;
+                pv_v_set[b] = gen_v_set[b].unwrap_or_else(|| v0.norm());
+            } else if m_perm >= n_active_full {
+                is_slack[b] = true;
             }
         }
 
-        // 3. Aggregate active 2-port branches and ground shunts.
-        let mut edges: HashMap<(usize, usize), EdgeAdmittance> = HashMap::new();
-        let mut bus_shunt = vec![Complex64::new(0.0, 0.0); n_bus];
-
-        #[allow(clippy::too_many_arguments)]
-        fn push_2port(
-            edges: &mut HashMap<(usize, usize), EdgeAdmittance>,
-            bus_shunt: &mut [Complex64],
-            n_bus: usize,
-            f: usize,
-            t: usize,
-            p00: Complex64,
-            p01: Complex64,
-            p10: Complex64,
-            p11: Complex64,
-        ) {
-            if f >= n_bus || t >= n_bus {
-                return;
-            }
-            if f == t {
-                bus_shunt[f] += p00 + p01 + p10 + p11;
-                return;
-            }
-            if f < t {
-                let e = edges.entry((f, t)).or_default();
-                e.y_uu += p00;
-                e.y_uv += p01;
-                e.y_vu += p10;
-                e.y_vv += p11;
-            } else {
-                let e = edges.entry((t, f)).or_default();
-                e.y_uu += p11;
-                e.y_uv += p10;
-                e.y_vu += p01;
-                e.y_vv += p00;
-            }
+        if let Some(v_ov) = v_init_override {
+            apply_warm_start_override(
+                v_ov,
+                original_to_merged.as_deref(),
+                &mut pv_v_set,
+                &mut v_init_full,
+            )?;
         }
 
-        {
-            let mut q_lines = world.query_filtered::<(
-                &Port4MatPatch,
-                &FromBusMatrixIndex,
-                &ToBusMatrixIndex,
-            ), (Without<OutOfService>, Without<TransformerDevice>)>();
-            for (patch, from, to) in q_lines.iter(world) {
-                let f = from.0;
-                let t = to.0;
-                if f < n_bus {
-                    let p = patch.0.scale(bus_z_base[f]);
-                    push_2port(
-                        &mut edges,
-                        &mut bus_shunt,
-                        n_bus,
-                        f,
-                        t,
-                        p[(0, 0)],
-                        p[(0, 1)],
-                        p[(1, 0)],
-                        p[(1, 1)],
-                    );
-                }
-            }
-        }
-        {
-            let mut q_trafos = world.query_filtered::<(
-                &Port4MatPatch,
-                &TransformerDevice,
-                &FromBusMatrixIndex,
-                &ToBusMatrixIndex,
-            ), Without<OutOfService>>();
-            for (patch, dev, from, to) in q_trafos.iter(world) {
-                let vn = dev.vn_lv_kv;
-                let z_base = (vn * vn) * inv_s_base;
-                let p = patch.0.scale(z_base);
-                push_2port(
-                    &mut edges,
-                    &mut bus_shunt,
-                    n_bus,
-                    from.0,
-                    to.0,
-                    p[(0, 0)],
-                    p[(0, 1)],
-                    p[(1, 0)],
-                    p[(1, 1)],
-                );
-            }
-        }
-        {
-            let mut q_ybr = world.query::<(&Admittance, &Port2MatrixIndex, &VBase)>();
-            for (ad, port, base) in q_ybr.iter(world) {
-                let y = ad.0 * ((base.0 * base.0) * inv_s_base);
-                match port.0 {
-                    [Some(f), Some(t)] => {
-                        push_2port(&mut edges, &mut bus_shunt, n_bus, f, t, y, -y, -y, y);
-                    }
-                    [Some(f), None] if f < n_bus => bus_shunt[f] += y,
-                    [None, Some(t)] if t < n_bus => bus_shunt[t] += y,
-                    _ => {}
-                }
-            }
-        }
+        let full_mirror = mirror_positions(&mat.y_bus);
+        let (y_diag_full, leaf_coupling) = detect_degree1_leaves(mat, &full_mirror);
 
-        let mut deg = vec![0usize; n_bus];
-        let mut only_nbr = vec![usize::MAX; n_bus];
-        for (&(u, v), e) in &edges {
-            if e.y_uv.norm_sqr() > 0.0 || e.y_vu.norm_sqr() > 0.0 {
-                deg[u] += 1;
-                only_nbr[u] = v;
-                deg[v] += 1;
-                only_nbr[v] = u;
-            }
-        }
-
-        // 4. Validate RVC groups.
-        let mut rvc_member_set = HashSet::new();
-        let mut rvc_target_set = HashSet::new();
-        for (g_idx, grp) in rvc_owned.iter().enumerate() {
+        // 3. Validate RVC groups (using flat boolean flags, zero HashSet).
+        let mut rvc_groups = rvc_owned;
+        let mut rvc_target_flag = vec![false; n_bus];
+        let mut rvc_member_flag = vec![false; n_bus];
+        for (g_idx, grp) in rvc_groups.iter_mut().enumerate() {
             if grp.members.is_empty() {
                 return Err(format!("remote voltage group {g_idx} has no members"));
             }
             if !grp.v_set_pu.is_finite() || grp.v_set_pu <= 0.0 {
                 return Err(format!("remote voltage group {g_idx} has invalid v_set_pu"));
             }
-            let target = grp.target_bus_index;
+            if grp.target_bus_index >= original_to_merged.as_ref().map_or(n_bus, Vec::len) {
+                return Err(format!(
+                    "remote voltage group {g_idx} has out-of-bounds target bus {}",
+                    grp.target_bus_index
+                ));
+            }
+            let target = merged_index(grp.target_bus_index);
+            grp.target_bus_index = target;
             if target >= n_bus || is_slack[target] {
                 return Err(format!(
                     "remote voltage group {g_idx} has invalid or slack target bus {target}"
                 ));
             }
-            if !rvc_target_set.insert(target) {
+            if rvc_target_flag[target] {
                 return Err(format!(
                     "conflicting remote voltage groups targeting bus {target}"
                 ));
             }
+            rvc_target_flag[target] = true;
+
             let alpha_sum: f64 = grp.members.iter().map(|m| m.alpha).sum();
             if !alpha_sum.is_finite() || alpha_sum <= 0.0 {
                 return Err(format!("remote voltage group {g_idx} invalid alpha sum"));
             }
-            for m in &grp.members {
+            let raw_limit = original_to_merged.as_ref().map_or(n_bus, Vec::len);
+            for m in &mut grp.members {
                 if !m.alpha.is_finite() || m.alpha <= 0.0 || m.q_min_pu > m.q_max_pu {
                     return Err(format!("remote voltage group {g_idx} invalid member spec"));
                 }
-                if m.bus_index >= n_bus || is_slack[m.bus_index] {
+                if m.bus_index >= raw_limit {
                     return Err(format!(
-                        "remote voltage group {g_idx} invalid or slack member bus {}",
+                        "remote voltage group {g_idx} has out-of-bounds member bus {}",
                         m.bus_index
                     ));
                 }
-                if !rvc_member_set.insert(m.bus_index) {
+                let mb = merged_index(m.bus_index);
+                m.bus_index = mb;
+                if mb >= n_bus || is_slack[mb] {
                     return Err(format!(
-                        "generator bus {} in multiple remote voltage groups",
-                        m.bus_index
+                        "remote voltage group {g_idx} invalid or slack member bus {mb}"
                     ));
                 }
+                if rvc_member_flag[mb] {
+                    return Err(format!(
+                        "generator bus {mb} in multiple remote voltage groups"
+                    ));
+                }
+                rvc_member_flag[mb] = true;
             }
         }
-        for grp in &rvc_owned {
+        for grp in &rvc_groups {
             let t = grp.target_bus_index;
-            if gen_v_set[t].is_some() && !rvc_member_set.contains(&t) {
+            if is_pv_base[t] && !rvc_member_flag[t] {
                 return Err(format!(
                     "remote voltage target bus {t} conflicts with local PV bus"
                 ));
             }
         }
 
-        let coupling_ok =
-            |g: usize, s: usize| -> Option<(Complex64, Complex64, Complex64, Complex64)> {
-                let (u, v) = if g < s { (g, s) } else { (s, g) };
-                let e = edges.get(&(u, v))?;
-                let (y_gg, y_gs, y_sg, y_ss) = if g < s {
-                    (e.y_uu + bus_shunt[g], e.y_uv, e.y_vu, e.y_vv)
-                } else {
-                    (e.y_vv + bus_shunt[g], e.y_vu, e.y_uv, e.y_uu)
-                };
-                if y_gs.norm_sqr() <= MIN_COUPLING_ADMITTANCE * MIN_COUPLING_ADMITTANCE
-                    || y_sg.norm_sqr() <= MIN_COUPLING_ADMITTANCE * MIN_COUPLING_ADMITTANCE
-                {
-                    return None;
-                }
-                Some((y_gg, y_gs, y_sg, y_ss))
-            };
-
-        // 5. Partition 1-port archetypes directly (zero tagged-union enums!):
-        //    (a) PoiRvcStarSpec (1..m d=1 units regulating unique POI s)
-        //    (b) TerminalUnitSpec (d=1 terminal-controlled GSU bars)
+        // 4. Partition 1-port archetypes (`PoiRvcStarSpec`, `TerminalUnitSpec`) with `y_ss = 0`.
         let mut is_plant_internal = vec![false; n_bus];
-        let mut poi_rvc_orig_s_set = HashSet::new();
+        let mut poi_rvc_v_set: Vec<Option<f64>> = vec![None; n_bus];
         let mut poi_rvc_stars: Vec<PoiRvcStarSpec> = Vec::new();
         let mut terminal_units: Vec<TerminalUnitSpec> = Vec::new();
         let mut global_rvc_indices: Vec<usize> = Vec::new();
 
-        for (g_idx, grp) in rvc_owned.iter().enumerate() {
+        for (g_idx, grp) in rvc_groups.iter().enumerate() {
             let s = grp.target_bus_index;
             let mut condensed = false;
-            if enable_plant_condensation && !is_oos_bus[s] && !is_plant_internal[s] {
+            if enable_plant_condensation && !is_plant_internal[s] {
                 let all_star = grp.members.iter().all(|m| {
                     let g = m.bus_index;
                     g != s
-                        && !is_oos_bus[g]
-                        && deg[g] == 1
-                        && only_nbr[g] == s
-                        && coupling_ok(g, s).is_some()
+                        && !is_plant_internal[g]
+                        && leaf_coupling[g].is_some_and(|c| c.nbr == s)
                 });
                 if all_star {
                     let alpha_sum: f64 = grp.members.iter().map(|m| m.alpha).sum();
@@ -411,7 +310,7 @@ impl ExtractedGridBundle {
                     let mut star_units = Vec::with_capacity(grp.members.len());
                     for m in &grp.members {
                         let g = m.bus_index;
-                        let (y_gg, y_gs, y_sg, y_ss) = coupling_ok(g, s).unwrap();
+                        let c = leaf_coupling[g].unwrap();
                         let alpha = m.alpha / alpha_sum;
                         let default_q0 = if m.q_min_pu.is_finite() && m.q_max_pu.is_finite() {
                             0.5 * (m.q_min_pu + m.q_max_pu)
@@ -435,10 +334,10 @@ impl ExtractedGridBundle {
                         star_units.push(PoiRvcUnitSpec {
                             orig_g: g,
                             bus_entity: bus_entities[g],
-                            y_gg,
-                            y_gs,
-                            y_sg,
-                            y_ss,
+                            y_gg: c.y_gg,
+                            y_gs: c.y_gs,
+                            y_sg: c.y_sg,
+                            y_ss: Complex64::new(0.0, 0.0),
                             p_spec_pu: p_spec_full[g],
                             q_fixed_pu: q_fixed_full[g],
                             q_min_pu: m.q_min_pu,
@@ -448,7 +347,7 @@ impl ExtractedGridBundle {
                             v_init: v_init_full[g],
                         });
                     }
-                    poi_rvc_orig_s_set.insert(s);
+                    poi_rvc_v_set[s] = Some(grp.v_set_pu);
                     poi_rvc_stars.push(PoiRvcStarSpec {
                         rvc_group_idx: g_idx,
                         host_perm_s: usize::MAX,
@@ -456,7 +355,7 @@ impl ExtractedGridBundle {
                         v_set_pu: grp.v_set_pu,
                         lambda_min,
                         lambda_max,
-                        b_scale: 1.0,
+                        b_scale: y_diag_full[s].im.abs().max(1.0),
                         units: star_units,
                     });
                     condensed = true;
@@ -469,70 +368,59 @@ impl ExtractedGridBundle {
 
         if enable_plant_condensation {
             for g in 0..n_bus {
-                if is_oos_bus[g]
-                    || is_slack[g]
+                if is_slack[g]
                     || is_plant_internal[g]
-                    || gen_v_set[g].is_none()
-                    || rvc_member_set.contains(&g)
-                    || rvc_target_set.contains(&g)
-                    || deg[g] != 1
+                    || !is_pv_base[g]
+                    || rvc_member_flag[g]
+                    || rvc_target_flag[g]
                 {
                     continue;
                 }
-                let s = only_nbr[g];
-                if s == usize::MAX || is_oos_bus[s] || is_plant_internal[s] {
+                let Some(c) = leaf_coupling[g] else {
+                    continue;
+                };
+                let s = c.nbr;
+                if is_plant_internal[s] {
                     continue;
                 }
-                if let Some((y_gg, y_gs, y_sg, y_ss)) = coupling_ok(g, s) {
-                    let lim = bus_q_limits[g].unwrap_or(BusQLimits {
-                        min_pu: f64::NEG_INFINITY,
-                        max_pu: f64::INFINITY,
-                    });
-                    let v_set = if v_init_override.is_some() {
-                        v_init_full[g].norm()
-                    } else {
-                        gen_v_set[g].unwrap()
-                    };
-                    let v_init_g = if v_init_override.is_some() {
-                        v_init_full[g]
-                    } else {
-                        Complex64::from_polar(v_set, v_init_full[g].arg())
-                    };
-                    is_plant_internal[g] = true;
-                    terminal_units.push(TerminalUnitSpec {
-                        orig_g: g,
-                        orig_s: s,
-                        host_perm_s: usize::MAX,
-                        bus_entity: bus_entities[g],
-                        y_gg,
-                        y_gs,
-                        y_sg,
-                        y_ss,
-                        p_spec_pu: p_spec_full[g],
-                        q_fixed_pu: q_fixed_full[g],
-                        q_min_pu: lim.min_pu,
-                        q_max_pu: lim.max_pu,
-                        v_set_pu: v_set,
-                        b_scale: y_gg.im.abs().max(1.0),
-                        v_init: v_init_g,
-                    });
-                }
+                let lim = bus_q_limits[g].unwrap_or(BusQLimits {
+                    min_pu: f64::NEG_INFINITY,
+                    max_pu: f64::INFINITY,
+                });
+                let v_set = pv_v_set[g];
+                let v_init_g = Complex64::from_polar(v_set, v_init_full[g].arg());
+                is_plant_internal[g] = true;
+                terminal_units.push(TerminalUnitSpec {
+                    orig_g: g,
+                    orig_s: s,
+                    host_perm_s: usize::MAX,
+                    bus_entity: bus_entities[g],
+                    y_gg: c.y_gg,
+                    y_gs: c.y_gs,
+                    y_sg: c.y_sg,
+                    y_ss: Complex64::new(0.0, 0.0),
+                    p_spec_pu: p_spec_full[g],
+                    q_fixed_pu: q_fixed_full[g],
+                    q_min_pu: lim.min_pu,
+                    q_max_pu: lim.max_pu,
+                    v_set_pu: v_set,
+                    b_scale: c.y_gg.im.abs().max(1.0),
+                    v_init: v_init_g,
+                });
             }
         }
 
-        // 6. Partition host buses ONCE into `[PQ | PV | Slack]`.
+        // 5. Partition host buses into `[PQ | PV | Slack]` and slice `y_host` directly from `mat.y_bus`.
         let mut host_pq = Vec::new();
         let mut host_pv = Vec::new();
         let mut host_slack = Vec::new();
         for b in 0..n_bus {
-            if is_plant_internal[b] || is_oos_bus[b] {
+            if is_plant_internal[b] {
                 continue;
             }
             if is_slack[b] {
                 host_slack.push(b);
-            } else if poi_rvc_orig_s_set.contains(&b) {
-                host_pv.push(b);
-            } else if gen_v_set[b].is_some() && !rvc_member_set.contains(&b) {
+            } else if poi_rvc_v_set[b].is_some() || (is_pv_base[b] && !rvc_member_flag[b]) {
                 host_pv.push(b);
             } else {
                 host_pq.push(b);
@@ -542,9 +430,7 @@ impl ExtractedGridBundle {
         let npv = host_pv.len();
         let n_host = npq + npv + host_slack.len();
         if host_slack.is_empty() || (npv + 2 * npq) == 0 {
-            return Err(
-                "kron_ecs: invalid host bus partition (missing slack or empty active set)".into(),
-            );
+            return Err("invalid host bus partition (missing slack or empty active set)".into());
         }
 
         let mut perm_to_orig = Vec::with_capacity(n_host);
@@ -557,29 +443,8 @@ impl ExtractedGridBundle {
             orig_to_host_perm[orig] = perm;
         }
 
-        // 7. Build compact, pre-permuted pure transmission `y_host`.
-        let mut coo = CooMatrix::new(n_host, n_host);
-        for hb in 0..n_host {
-            coo.push(hb, hb, Complex64::new(0.0, 0.0));
-        }
-        for (&(u, v), e) in &edges {
-            if is_plant_internal[u] || is_plant_internal[v] || is_oos_bus[u] || is_oos_bus[v] {
-                continue;
-            }
-            let hu = orig_to_host_perm[u];
-            let hv = orig_to_host_perm[v];
-            coo.push(hu, hu, e.y_uu);
-            coo.push(hv, hv, e.y_vv);
-            coo.push(hu, hv, e.y_uv);
-            coo.push(hv, hu, e.y_vu);
-        }
-        for b in 0..n_bus {
-            if !is_plant_internal[b] && !is_oos_bus[b] && bus_shunt[b].norm_sqr() > 0.0 {
-                let hb = orig_to_host_perm[b];
-                coo.push(hb, hb, bus_shunt[b]);
-            }
-        }
-        let y_host = CscMatrix::from(&coo);
+        let mat = world.resource::<PowerFlowMat>();
+        let y_host = slice_principal_submatrix_csc(mat, &perm_to_orig, &orig_to_host_perm);
         let mirror = mirror_positions(&y_host);
         let j_pat = JacobianCache::build_from_permuted(
             y_host.col_offsets(),
@@ -588,91 +453,56 @@ impl ExtractedGridBundle {
             npq,
         );
 
-        let mut host_b_scale = vec![0.0_f64; n_host];
-        {
-            let cp = y_host.col_offsets();
-            let ri = y_host.row_indices();
-            let yv = y_host.values();
-            for perm in 0..n_host {
-                for p in cp[perm]..cp[perm + 1] {
-                    if ri[p] == perm {
-                        host_b_scale[perm] = yv[p].im;
-                        break;
-                    }
-                }
-            }
-        }
         for u in &mut terminal_units {
             u.host_perm_s = orig_to_host_perm[u.orig_s];
-            host_b_scale[u.host_perm_s] += u.y_ss.im;
         }
         for star in &mut poi_rvc_stars {
             star.host_perm_s = orig_to_host_perm[star.orig_s];
-            for u in &star.units {
-                host_b_scale[star.host_perm_s] += u.y_ss.im;
-            }
-        }
-        for star in &mut poi_rvc_stars {
-            star.b_scale = host_b_scale[star.host_perm_s].abs().max(1.0);
         }
 
-        // 8. Build host injections, initial voltages, and MeshedPvSpec entities.
+        // 6. Build host injections, initial voltages, MeshedPvSpecs, and RemoteRvcSpecs.
         let mut s_base_pu = vec![Complex64::new(0.0, 0.0); n_host];
         let mut v_init = vec![Complex64::new(1.0, 0.0); n_host];
-        let poi_v_set_by_perm: HashMap<usize, f64> = poi_rvc_stars
-            .iter()
-            .map(|s| (s.host_perm_s, s.v_set_pu))
-            .collect();
-
         for (perm, &orig) in perm_to_orig.iter().enumerate() {
             s_base_pu[perm] = Complex64::new(p_spec_full[orig], q_fixed_full[orig]);
             let mut v = v_init_full[orig];
-            if v_init_override.is_none() {
-                if let Some(&v_set) = poi_v_set_by_perm.get(&perm) {
+            if let Some(v_set) = poi_rvc_v_set[orig] {
+                if v_init_override.is_none() {
                     v = Complex64::from_polar(v_set, v.arg());
-                } else if perm >= npq && perm < npq + npv {
-                    if let Some(v_set) = gen_v_set[orig] {
-                        v = Complex64::from_polar(v_set, v.arg());
-                    }
                 }
+            } else if perm >= npq && perm < npq + npv {
+                v = Complex64::from_polar(pv_v_set[orig], v.arg());
             }
             v_init[perm] = v;
         }
 
         let mut meshed_pvs = Vec::new();
-        for pv_off in 0..npv {
-            let perm = npq + pv_off;
-            if poi_v_set_by_perm.contains_key(&perm) {
+        for perm in npq..(npq + npv) {
+            let orig = perm_to_orig[perm];
+            if poi_rvc_v_set[orig].is_some() {
                 continue;
             }
-            let orig = perm_to_orig[perm];
             let lim = bus_q_limits[orig].unwrap_or(BusQLimits {
                 min_pu: f64::NEG_INFINITY,
                 max_pu: f64::INFINITY,
             });
-            let v_set = if v_init_override.is_some() {
-                v_init[perm].norm()
-            } else {
-                gen_v_set[orig].unwrap_or_else(|| v_init[perm].norm())
-            };
             meshed_pvs.push(MeshedPvSpec {
                 local: LocalPvSpec {
                     perm_bus: perm,
                     orig_bus: orig,
-                    v_set_pu: v_set,
+                    v_set_pu: pv_v_set[orig],
                     q_fixed_pu: q_fixed_full[orig],
                     q_min_pu: lim.min_pu,
                     q_max_pu: lim.max_pu,
-                    b_scale: host_b_scale[perm].abs().max(1.0),
+                    b_scale: y_diag_full[orig].im.abs().max(1.0),
                 },
                 bus_entity: bus_entities[orig],
             });
         }
 
-        // 9. Build remaining genuine cross-grid RemoteRvcSpec entities.
         let mut remote_rvcs = Vec::with_capacity(global_rvc_indices.len());
         for g_idx in global_rvc_indices {
-            let grp = &rvc_owned[g_idx];
+            let grp = &rvc_groups[g_idx];
             let target_orig = grp.target_bus_index;
             let target_perm = orig_to_host_perm[target_orig];
             let alpha_sum: f64 = grp.members.iter().map(|m| m.alpha).sum();
@@ -720,7 +550,7 @@ impl ExtractedGridBundle {
                     members,
                     lambda_min,
                     lambda_max,
-                    b_scale: host_b_scale[target_perm].abs().max(1.0),
+                    b_scale: y_diag_full[target_orig].im.abs().max(1.0),
                 },
             });
         }
@@ -758,12 +588,13 @@ impl ExtractedGridBundle {
             poi_rvc_stars,
             meshed_pvs,
             remote_rvcs,
-            total_rvc_groups: rvc_owned.len(),
+            total_rvc_groups: rvc_groups.len(),
+            original_to_merged,
+            gen_entities,
         })
     }
 
     /// Return a pre-populated [`KronHostBuilder`] so callers can compose additional plugins
-    /// (e.g., [`super::vpp::VirtualPowerPlantPlugin`], [`super::cpf_adapter::CpfBorderPlugin`])
     /// before calling `.build()`.
     pub fn into_builder<S: Solve + Default + Send + Sync + 'static>(
         self,
@@ -802,6 +633,134 @@ impl ExtractedGridBundle {
     ) -> KronHost<S> {
         self.into_builder::<S>(qlim_cfg).build()
     }
+}
+
+fn apply_warm_start_override(
+    v_ov: &[Complex64],
+    original_to_merged: Option<&[usize]>,
+    pv_v_set: &mut [f64],
+    v_init_full: &mut [Complex64],
+) -> Result<(), String> {
+    let n_bus = v_init_full.len();
+    if v_ov.len() == n_bus {
+        v_init_full.copy_from_slice(v_ov);
+        for b in 0..n_bus {
+            pv_v_set[b] = v_init_full[b].norm();
+        }
+        return Ok(());
+    }
+    if let Some(map) = original_to_merged {
+        if v_ov.len() == map.len() {
+            for (orig, &m) in map.iter().enumerate() {
+                if m < n_bus {
+                    v_init_full[m] = v_ov[orig];
+                    pv_v_set[m] = v_ov[orig].norm();
+                }
+            }
+            return Ok(());
+        }
+    }
+    Err(format!(
+        "v_init_override length {} does not match network buses {}",
+        v_ov.len(),
+        n_bus
+    ))
+}
+
+fn detect_degree1_leaves(
+    mat: &PowerFlowMat,
+    full_mirror: &[usize],
+) -> (Vec<Complex64>, Vec<Option<LeafCoupling>>) {
+    let n_bus = mat.v_bus_init.len();
+    let cp = mat.y_bus.col_offsets();
+    let ri = mat.y_bus.row_indices();
+    let yv = mat.y_bus.values();
+
+    let mut y_diag_orig = vec![Complex64::new(0.0, 0.0); n_bus];
+    let mut leaves = vec![None; n_bus];
+
+    for col in 0..n_bus {
+        let orig_g = mat.from_perm[col];
+        let mut diag = Complex64::new(0.0, 0.0);
+        let mut off_cnt = 0usize;
+        let mut only_p = 0usize;
+
+        for p in cp[col]..cp[col + 1] {
+            let row = ri[p];
+            if row == col {
+                diag = yv[p];
+            } else if yv[p].norm_sqr() > 0.0 {
+                off_cnt += 1;
+                only_p = p;
+            }
+        }
+        y_diag_orig[orig_g] = diag;
+
+        if off_cnt == 1 {
+            let nbr_perm = ri[only_p];
+            let y_sg = yv[only_p];
+            let y_gs = yv[full_mirror[only_p]];
+            if y_sg.norm_sqr() > MIN_COUPLING_NORM_SQR && y_gs.norm_sqr() > MIN_COUPLING_NORM_SQR {
+                leaves[orig_g] = Some(LeafCoupling {
+                    nbr: mat.from_perm[nbr_perm],
+                    y_gg: diag,
+                    y_gs,
+                    y_sg,
+                });
+            }
+        }
+    }
+
+    (y_diag_orig, leaves)
+}
+
+/// Extract the principal submatrix of `mat.y_bus` on `perm_to_orig` directly into CSC
+/// without intermediate `CooMatrix` or `HashMap` allocations.
+fn slice_principal_submatrix_csc(
+    mat: &PowerFlowMat,
+    perm_to_orig: &[usize],
+    orig_to_host_perm: &[usize],
+) -> CscMatrix<Complex64> {
+    let n_host = perm_to_orig.len();
+    let cp = mat.y_bus.col_offsets();
+    let ri = mat.y_bus.row_indices();
+    let yv = mat.y_bus.values();
+
+    let mut col_offsets = Vec::with_capacity(n_host + 1);
+    let mut row_indices = Vec::with_capacity(yv.len());
+    let mut values = Vec::with_capacity(yv.len());
+    let mut col_entries: Vec<(usize, Complex64)> = Vec::with_capacity(32);
+
+    col_offsets.push(0);
+    for &orig_c in perm_to_orig {
+        let host_c = orig_to_host_perm[orig_c];
+        let m_col = mat.to_perm[orig_c];
+        col_entries.clear();
+        let mut has_diag = false;
+
+        for p in cp[m_col]..cp[m_col + 1] {
+            let orig_r = mat.from_perm[ri[p]];
+            let host_r = orig_to_host_perm[orig_r];
+            if host_r != usize::MAX {
+                if host_r == host_c {
+                    has_diag = true;
+                }
+                col_entries.push((host_r, yv[p]));
+            }
+        }
+        if !has_diag {
+            col_entries.push((host_c, Complex64::new(0.0, 0.0)));
+        }
+        col_entries.sort_unstable_by_key(|&(r, _)| r);
+        for &(r, val) in &col_entries {
+            row_indices.push(r);
+            values.push(val);
+        }
+        col_offsets.push(row_indices.len());
+    }
+
+    CscMatrix::try_from_csc_data(n_host, n_host, col_offsets, row_indices, values)
+        .expect("principal submatrix CSC invariants violated")
 }
 
 /// Convenience helper: extract a source `World` and build a default constrained [`KronHost`].

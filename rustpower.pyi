@@ -217,7 +217,13 @@ class PowerGrid:
         """Enable or disable the Iwamoto optimal multiplier solver dynamically at runtime."""
         ...
     def prepare_lmpf(self, *, backend: str = "qdldl") -> LmpfStudy: ...
-    def prepare_qlim(self, remote_groups: Optional[list[RemoteVoltageGroup]] = None) -> QlimStudy: ...
+    def prepare_qlim(
+        self,
+        remote_groups: Optional[list[RemoteVoltageGroup]] = None,
+        *,
+        backend: Literal["global", "schur"] = "global",
+        initialization: Literal["source", "base-ac"] = "source",
+    ) -> QlimStudy: ...
     def run_cpf(self, *, tol: float = 1e-6, step0: float = 0.2,
                 step_max: float = 1.0, step_min: float = 1e-3,
                 step_grow: float = 1.3, step_shrink: float = 0.5,
@@ -228,7 +234,8 @@ class PowerGrid:
                 allow_pv_release: bool = True,
                 base_lambda: float = 1.0,
                 trace_lower_branch_points: int = 0,
-                track_spectral: bool = False) -> CpfReport: ...
+                track_spectral: bool = False,
+                backend: Literal["global", "schur"] = "global") -> CpfReport: ...
     def run_cpf_qlim(self, *, tol: float = 1e-6, step0: float = 0.2,
                      step_max: float = 1.0, step_min: float = 1e-3,
                      step_grow: float = 1.3, step_shrink: float = 0.5,
@@ -241,7 +248,8 @@ class PowerGrid:
                      use_multi_rhs: bool = True,
                      base_lambda: float = 1.0,
                      trace_lower_branch_points: int = 0,
-                     track_spectral: bool = False) -> CpfQlimReport: ...
+                     track_spectral: bool = False,
+                     backend: Literal["global", "schur"] = "global") -> CpfQlimReport: ...
     def prepare_n1(self, faults: Optional[Any] = None, *,
                    initialization: Literal["base-ac", "dc"] = "base-ac",
                    voltage_limits: bool = False,
@@ -604,6 +612,10 @@ class QlimStudy:
     @property
     def owner(self) -> PowerGrid: ...
     @property
+    def backend(self) -> Literal["global", "schur"]: ...
+    @property
+    def initialization(self) -> Literal["source", "base-ac"]: ...
+    @property
     def num_buses(self) -> int: ...
     @property
     def num_local_pv(self) -> int: ...
@@ -615,8 +627,9 @@ class QlimStudy:
             gamma_scale: float = 1.0, enable_local_qlim: bool = True,
             allow_pv_release: bool = True, qlim_activation_tol: float = 0.5,
             schur_damping: float = 1e-10, use_multi_rhs: bool = True,
+            use_fused_schur: bool = True,
             multi_rhs_strip_bytes: int = 4 * 1024 * 1024,
-            enable_adaptive_promotion: bool = True,
+            enable_adaptive_promotion: bool = False,
             promote_k_cap: int = 48,
             promote_z_budget_bytes: int = 6 * 1024 * 1024) -> QlimReport: ...
     def run_cpf(self, *, tol: float = 1e-6, step0: float = 0.2,
@@ -631,5 +644,6 @@ class QlimStudy:
                 base_lambda: float = 1.0,
                 trace_lower_branch_points: int = 0,
                 track_spectral: bool = False) -> CpfQlimReport: ...
+    def set_remote_setpoint(self, group_idx: int, v_set_pu: float) -> None: ...
     def reset(self) -> None: ...
     def apply(self) -> None: ...

@@ -10,6 +10,7 @@
 pub mod meshed_pv;
 pub mod poi_rvc;
 pub mod remote_rvc;
+pub mod storage;
 pub mod terminal;
 
 pub use meshed_pv::{MeshedPvPlugin, MeshedPvSpec, MeshedPvState, emit_host_pv_border_pure};
@@ -18,6 +19,10 @@ pub use poi_rvc::{
 };
 pub use remote_rvc::{
     RemoteRvcCommand, RemoteRvcCommandPipe, RemoteRvcPlugin, RemoteRvcSpec, RemoteRvcState,
+};
+pub use storage::{
+    InverterPriority, PiecewiseDroop, Storage, StorageEval, StorageLimitStatus, StoragePlugin,
+    StorageState, evaluate_storage_point,
 };
 pub use terminal::{
     TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, condense_terminal_unit,

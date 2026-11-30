@@ -38,7 +38,9 @@ pub struct SolverPre;
 pub enum PreSet {
     /// Drain per-plugin explicit command pipes (zero `Changed<T>`).
     FlushPluginCommands,
-    /// Channel A producers (`TerminalPlant`, `PoiRvcStar`, `RemoteRvc` member Q, `b=1` VPP).
+    /// Constitutive element evaluation: pure `(Element, PowerPort, &mut PortStamp)` systems.
+    EvalDevices,
+    /// Channel A assembly (`port_assembly_system` + 1-port plant/VPP condensers -> `PortStampTable`).
     Condense1Port,
     /// Refresh `s_calc_total = s_calc_grid + PortStampTable.s_port` and Q-limit activation latch.
     ActivateQlim,
@@ -254,6 +256,65 @@ impl HostState {
         self.iter = 0;
         self.schur_fallback_used = false;
         self.last_error = None;
+    }
+}
+
+/// Generic 1-port topological connection attaching a physical element to a host bus (`0..n_host`).
+///
+/// Kept strictly normalized (no `#[require]` hooks) so `bevy_archive` snapshots stay 3NF-clean
+/// without implicit transient component insertion on load.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PowerPort {
+    pub bus: usize,
+}
+
+impl PowerPort {
+    #[inline]
+    pub const fn new(bus: usize) -> Self {
+        Self { bus }
+    }
+}
+
+/// Shared per-entity 1-port algebraic contribution (power injection & `2 x 2` Jacobian block).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct PortStamp {
+    /// Complex power absorbed from the connected bus into the element (`P + jQ`, load convention).
+    pub s_port: Complex64,
+    /// Local `2 x 2` tangent stiffness `d(P_port, Q_port) / d(theta, |V|)`.
+    pub dj: [[f64; 2]; 2],
+    /// Additional residual offset `[dF_P, dF_Q]`.
+    pub df: [f64; 2],
+    /// Loading-direction sensitivity `[db_P, db_Q]` for continuation tangent mode.
+    pub db: [f64; 2],
+}
+
+impl PortStamp {
+    pub const ZERO: Self = Self {
+        s_port: Complex64::new(0.0, 0.0),
+        dj: [[0.0; 2]; 2],
+        df: [0.0; 2],
+        db: [0.0; 2],
+    };
+
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.s_port == Complex64::new(0.0, 0.0)
+            && self.dj == [[0.0; 2]; 2]
+            && self.df == [0.0; 2]
+            && self.db == [0.0; 2]
+    }
+
+    #[inline]
+    pub fn into_entry(self, host_perm_s: usize) -> PortStampEntry {
+        PortStampEntry {
+            host_perm_s,
+            s_port: self.s_port,
+            dj: self.dj,
+            df: self.df,
+            db: self.db,
+            kappa: 0.0,
+            rq_eff: 0.0,
+        }
     }
 }
 

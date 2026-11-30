@@ -17,6 +17,7 @@ pub mod host;
 pub mod kernel;
 pub mod math;
 pub mod plugins;
+pub mod study;
 pub mod vpp;
 
 #[cfg(test)]
@@ -24,20 +25,27 @@ mod tests;
 
 pub use contract::{
     BorderHandle, BorderPort, BorderTable, HostCommand, HostCommandPipe, HostEntityCatalog,
-    HostGrid, HostSolveOptions, HostState, HostTimings, NO_PORT_ENTRY, PortStampEntry,
-    PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre, SolverReset, SolverUpdate,
+    HostGrid, HostSolveOptions, HostState, HostTimings, NO_PORT_ENTRY, PortStamp, PortStampEntry,
+    PortStampTable, PostSet, PowerPort, PreSet, SolveMode, SolverPost, SolverPre, SolverReset,
+    SolverUpdate,
 };
 pub use cpf_adapter::{CpfBorderPlugin, CpfBorderState, CpfPortMode, KronCpfKernel};
-pub use extract::{ExtractedGridBundle, build_constrained_host};
+pub use extract::{ExtractedGridBundle, build_constrained_host, ensure_prepared_powerflow_mat};
 pub use global::{GlobalAssemblyWorkspace, GlobalAugmentedMatrixPlugin};
 pub use host::{HostSolveReport, KronHost, KronHostBuilder};
 pub use kernel::{HostMatrixPlugin, MatrixWorkspace};
 pub use plugins::{
-    ConstraintSchedulePlugin, MeshedPvPlugin, MeshedPvSpec, MeshedPvState, PoiRvcStarPlugin,
-    PoiRvcStarSpec, PoiRvcStarState, PoiRvcUnitSpec, PoiRvcUnitState, QlimControlConfig,
-    RemoteRvcCommand, RemoteRvcCommandPipe, RemoteRvcPlugin, RemoteRvcSpec, RemoteRvcState,
-    TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, collect_bus_status,
-    collect_full_voltages, collect_remote_results,
+    ConstraintSchedulePlugin, InverterPriority, MeshedPvPlugin, MeshedPvSpec, MeshedPvState,
+    PiecewiseDroop, PoiRvcStarPlugin, PoiRvcStarSpec, PoiRvcStarState, PoiRvcUnitSpec,
+    PoiRvcUnitState, QlimControlConfig, RemoteRvcCommand, RemoteRvcCommandPipe, RemoteRvcPlugin,
+    RemoteRvcSpec, RemoteRvcState, Storage, StorageEval, StorageLimitStatus, StoragePlugin,
+    StorageState, TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, collect_bus_status,
+    collect_full_voltages, collect_remote_results, evaluate_storage_point,
+};
+pub use study::{
+    AugmentedBackend, AugmentedInit, AugmentedStudy, AugmentedStudyError, EntityRemoteGroup,
+    EntityRemoteMember, PreparedAugmented, apply_report_to_world, prepare_augmented,
+    prepare_augmented_for_entities, prepare_augmented_with,
 };
 pub use vpp::{
     VirtualPowerPlantMesh, VirtualPowerPlantPlugin, VppCommand, VppCommandPipe, VppCyberCommand,

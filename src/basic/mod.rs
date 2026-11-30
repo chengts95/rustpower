@@ -6,7 +6,9 @@ pub mod jacobian_cache;
 pub(crate) mod jacobian_operator;
 #[cfg(test)]
 pub(crate) mod new_dsdvbus; // kept only for test_jacobian_pattern
+#[allow(dead_code)]
 pub(crate) mod new_dsdvbus2;
+#[allow(dead_code)]
 pub(crate) mod new_dsdvbus3;
 pub(crate) mod new_dsdvbus4;
 #[cfg(any(test, feature = "experimental_fused_scalc"))]

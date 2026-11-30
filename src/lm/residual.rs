@@ -35,6 +35,7 @@ pub(crate) fn residual(
 /// 14-bus case (ext_ref case2, renumbering-invariant) and the IEEE39
 /// `PowerFlowMat` loader.
 #[cfg(all(test, any(feature = "klu", feature = "klu_dyn")))]
+#[allow(dead_code)]
 pub(crate) mod fixtures {
     use nalgebra::DVector;
     use nalgebra_sparse::{CooMatrix, CscMatrix};
