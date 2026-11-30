@@ -19,22 +19,13 @@ use crate::{
     qlim::kernels::solve_dense_schur,
 };
 
-use super::contract::{
-    BorderTable, HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, PostSet,
-    PreSet, SolveMode, SolverPost, SolverPre, SolverUpdate,
+use super::{
+    contract::{
+        BorderTable, HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, PostSet,
+        PreSet, SolveMode, SolverPost, SolverPre, SolverUpdate,
+    },
+    math::{DenseCols, row_q_pair},
 };
-
-/// Single conjugate-mirror element returning `(j11, j21)` for row `Q_s` against bus `j`.
-/// Here `ek = v[s].re`, `fk = -v[s].im`, `yi = y[mirror[p]]`.
-#[inline(always)]
-pub(crate) fn row_q_pair(yi: Complex64, ek: f64, fk: f64, vj: Complex64) -> (f64, f64) {
-    let fj = -vj.im;
-    let va_re = yi.re * ek - yi.im * fk;
-    let va_im = yi.re * fk + yi.im * ek;
-    let j11 = fj * va_re - vj.re * va_im;
-    let j21 = -(vj.re * va_re + fj * va_im);
-    (j11, j21)
-}
 
 /// Pure-matrix linear algebra workspace held as a `Resource` inside the host `World`.
 #[derive(Resource)]
@@ -300,6 +291,101 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
         self.timings.schur += t_sch.elapsed();
         Ok((du.iter().copied().collect(), used_fallback))
     }
+
+    /// Solve a multi-RHS block through the bordered system `[J_host, U; W, C] [X; Y] = [R_0; R_u]`,
+    /// reusing the already-factored `J_host` and factoring the `k x k` Schur complement ONCE.
+    ///
+    /// - `skip_col0_host_solve`: if `true`, column 0 of `rhs_0` already holds `J_host^{-1} R_0[:, 0]`.
+    /// - Updates `rhs_0` (`n_state x n_cols`) and `rhs_u` (`k x n_cols`) in-place with zero heap churn.
+    pub fn solve_bordered_multi_rhs(
+        &mut self,
+        n_state: usize,
+        border: &BorderTable,
+        opts: &HostSolveOptions,
+        skip_col0_host_solve: bool,
+        rhs_0: &mut DenseCols,
+        rhs_u: &mut DenseCols,
+    ) -> Result<(), String> {
+        let n_cols = rhs_0.n_cols();
+        if n_cols == 0 {
+            return Ok(());
+        }
+        let strip = opts.strip_width(n_state);
+        let start_col = usize::from(skip_col0_host_solve);
+        if n_cols > start_col {
+            self.resolve_block(
+                n_state,
+                rhs_0.cols_from_mut(start_col),
+                n_cols - start_col,
+                strip,
+            )?;
+        }
+
+        let k = border.len();
+        if k == 0 {
+            return Ok(());
+        }
+
+        // Factor the k x k dense Schur complement S = C - W J_host^{-1} U once for all `n_cols`.
+        let ports = border.ports();
+        let needed_z = n_state * k;
+        if self.schur_z_buf.len() < needed_z {
+            self.schur_z_buf.resize(needed_z, 0.0);
+        }
+        self.schur_z_buf[..needed_z].fill(0.0);
+        for (j, port) in ports.iter().enumerate() {
+            let off = j * n_state;
+            for &(row, val) in &port.u_col {
+                self.schur_z_buf[off + row] += val;
+            }
+        }
+        let t_res = Instant::now();
+        for chunk in self.schur_z_buf[..needed_z].chunks_mut(n_state * strip.max(1)) {
+            self.solver
+                .resolve_multi(chunk, chunk.len() / n_state)
+                .map_err(|e| format!("multi-RHS bordered U resolve failed: {e}"))?;
+        }
+        self.timings.resolve += t_res.elapsed();
+        self.resolves += k;
+
+        let mut s_mat = DMatrix::<f64>::zeros(k, k);
+        for (i, port) in ports.iter().enumerate() {
+            for &(c, val) in &port.c_row {
+                s_mat[(i, c)] += val;
+            }
+            for j in 0..k {
+                let z_col = &self.schur_z_buf[j * n_state..(j + 1) * n_state];
+                let w_dot_z: f64 = port.w_row.iter().map(|&(col, val)| val * z_col[col]).sum();
+                s_mat[(i, j)] -= w_dot_z;
+            }
+        }
+
+        let mut schur_rhs = DVector::<f64>::zeros(k);
+        for col_idx in 0..n_cols {
+            let x_col = rhs_0.col_mut(col_idx);
+            let u_col = rhs_u.col_mut(col_idx);
+            for (i, port) in ports.iter().enumerate() {
+                let w_dot_x: f64 = port.w_row.iter().map(|&(c, val)| val * x_col[c]).sum();
+                schur_rhs[i] = u_col[i] - w_dot_x;
+            }
+            let Some((du_sol, _)) = solve_dense_schur(&s_mat, &schur_rhs, opts.schur_damping)
+            else {
+                return Err(format!("multi-RHS dense Schur solve failed (k={k})"));
+            };
+            u_col.copy_from_slice(du_sol.as_slice());
+            for j in 0..k {
+                let du_j = du_sol[j];
+                if du_j == 0.0 {
+                    continue;
+                }
+                let z_col = &self.schur_z_buf[j * n_state..(j + 1) * n_state];
+                for r in 0..n_state {
+                    x_col[r] -= du_j * z_col[r];
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Compute `s_calc_grid = V * (Y_host * V)^*` using the repo's fused CSC matvec kernel
@@ -370,14 +456,15 @@ pub fn assemble_host_residual(
     max_mis
 }
 
-/// Pure-matrix `J_host` assembly:
+/// Pure-matrix `J_host` assembly into any containing CSC matrix via [`JacobianBlock`]:
 /// 1. `JacobianOperator::fill` on pure transmission `grid.y_host`;
 /// 2. O(|ports|) `2 x 2` diagonal stiffness stamping from `PortStampTable`;
 /// 3. Zero-fill-in row-`P_s` elimination for any port with `kappa != 0.0`.
-pub fn assemble_host_jacobian_pure(
+pub(crate) fn assemble_host_jacobian_into(
     grid: &HostGrid,
     ports: &PortStampTable,
     state: &HostState,
+    block: JacobianBlock<'_>,
     j_values: &mut [f64],
 ) {
     let npq = grid.npq;
@@ -385,11 +472,6 @@ pub fn assemble_host_jacobian_pure(
     let n_active = npq + npv;
     let j_pat = &grid.j_pat;
 
-    let block = JacobianBlock {
-        column_starts: &j_pat.j_col_ptrs,
-        base: 0,
-        prefix: 0,
-    };
     let op = JacobianOperator {
         ybus: &grid.y_host,
         v: &state.v,
@@ -419,12 +501,12 @@ pub fn assemble_host_jacobian_pure(
             continue;
         }
         let d_off = j_pat.diag_ptrs[s] - y_cp[s];
-        let c0 = j_pat.j_col_ptrs[s];
+        let c0 = block.start(s);
         let active_s = j_pat.active_ends[s];
         j_values[c0 + d_off] += e.dj[0][0];
         if s < npq {
             j_values[c0 + active_s + d_off] += e.dj[1][0];
-            let c1 = j_pat.j_col_ptrs[n_active + s];
+            let c1 = block.start(n_active + s);
             j_values[c1 + d_off] += e.dj[0][1];
             j_values[c1 + active_s + d_off] += e.dj[1][1];
         }
@@ -452,8 +534,8 @@ pub fn assemble_host_jacobian_pure(
             let q = grid.mirror[p];
             let (j11, j21) = row_q_pair(y_val[q], ek, fk, state.v[j]);
             let t_in_j = q - y_cp[j];
-            j_values[j_pat.j_col_ptrs[j] + t_in_j] -= kappa * j21;
-            j_values[j_pat.j_col_ptrs[n_active + j] + t_in_j] -=
+            j_values[block.start(j) + t_in_j] -= kappa * j21;
+            j_values[block.start(n_active + j) + t_in_j] -=
                 kappa * (j11 * state.inv_vmag[j]);
         }
         for t in pq_s..active_s {
@@ -466,9 +548,24 @@ pub fn assemble_host_jacobian_pure(
                 dq_dtheta += state.s_calc_grid[s].re + e.dj[1][0];
             }
             let t_in_j = q - y_cp[j];
-            j_values[j_pat.j_col_ptrs[j] + t_in_j] -= kappa * dq_dtheta;
+            j_values[block.start(j) + t_in_j] -= kappa * dq_dtheta;
         }
     }
+}
+
+/// Convenience wrapper stamping `J_host` into its own standalone CSC array (`base = 0, prefix = 0`).
+pub fn assemble_host_jacobian_pure(
+    grid: &HostGrid,
+    ports: &PortStampTable,
+    state: &HostState,
+    j_values: &mut [f64],
+) {
+    let block = JacobianBlock {
+        column_starts: &grid.j_pat.j_col_ptrs,
+        base: 0,
+        prefix: 0,
+    };
+    assemble_host_jacobian_into(grid, ports, state, block, j_values);
 }
 
 /// `SolverUpdate` system: assemble `J_host`, refactorize KLU, solve `dx_0` and `du`.

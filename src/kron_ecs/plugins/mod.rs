@@ -1,0 +1,373 @@
+//! Zero-enum ECS Archetype constraint plugins for [`super::host::KronHost`].
+//!
+//! Each physical control modality lives in its own focused module communicating with
+//! `SolverUpdate` strictly through [`PortStampTable`] (Channel A) and [`BorderTable`] (Channel B):
+//! - [`terminal`]: 1-port `d = 1` terminal-controlled GSU plants (`TerminalPlantPlugin`);
+//! - [`poi_rvc`]: 1-to-m unit `d = 1` POI-RVC star plants (`PoiRvcStarPlugin`);
+//! - [`meshed_pv`]: meshed host PV buses (`MeshedPvPlugin`);
+//! - [`remote_rvc`]: cross-grid remote voltage control (`RemoteRvcPlugin`).
+
+pub mod meshed_pv;
+pub mod poi_rvc;
+pub mod remote_rvc;
+pub mod terminal;
+
+pub use meshed_pv::{MeshedPvPlugin, MeshedPvSpec, MeshedPvState, emit_host_pv_border_pure};
+pub use poi_rvc::{
+    PoiRvcStarPlugin, PoiRvcStarSpec, PoiRvcStarState, PoiRvcUnitSpec, PoiRvcUnitState,
+};
+pub use remote_rvc::{
+    RemoteRvcCommand, RemoteRvcCommandPipe, RemoteRvcPlugin, RemoteRvcSpec, RemoteRvcState,
+};
+pub use terminal::{
+    TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, condense_terminal_unit,
+};
+
+use bevy_app::{App, Plugin};
+use bevy_ecs::prelude::*;
+use num_complex::Complex64;
+
+use crate::qlim::{
+    kernels::{LocalPvMode, RemoteMode},
+    model::{BusQStatus, RemoteGroupResult, RemoteGroupStatus},
+};
+
+use super::{
+    contract::{
+        BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable, PostSet, PreSet,
+        SolveMode, SolverPost, SolverPre, SolverReset,
+    },
+    math::tighten_vm_damping,
+};
+
+/// Shared Box-MCP & Q-limit control configuration (explicitly reset via `SolverReset`, zero `Changed<T>`).
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct QlimControlConfig {
+    pub gamma_scale: f64,
+    pub qlim_activation_tol: f64,
+    pub enable_local_qlim: bool,
+    pub allow_pv_release: bool,
+    pub qlim_active: bool,
+    /// When `true` (CPF tangent evaluation / LIB corner probing), freeze the Box-MCP active set.
+    pub freeze_active_set: bool,
+}
+
+impl Default for QlimControlConfig {
+    fn default() -> Self {
+        Self {
+            gamma_scale: 0.05,
+            qlim_activation_tol: 1e-4,
+            enable_local_qlim: true,
+            allow_pv_release: true,
+            qlim_active: false,
+            freeze_active_set: false,
+        }
+    }
+}
+
+impl QlimControlConfig {
+    pub fn reset_for_solve(&mut self) {
+        self.qlim_active = false;
+        self.freeze_active_set = false;
+    }
+}
+
+/// Pure-matrix helper: read host bus `(d_va, d_vm)` from `HostState` and `BorderTable`.
+#[inline]
+pub fn host_bus_increment(
+    grid: &HostGrid,
+    border: &BorderTable,
+    state: &HostState,
+    s: usize,
+) -> (f64, f64) {
+    let n_active = grid.n_active();
+    if s >= n_active {
+        return (0.0, 0.0);
+    }
+    let dva = state.dx_0[s];
+    let dvm = if s < grid.npq {
+        state.dx_0[n_active + s]
+    } else if let Some(b_idx) = border.vm_border_of(s) {
+        state.du[b_idx]
+    } else {
+        0.0
+    };
+    (dva, dvm)
+}
+
+/// Shared schedule plugin installing Q-limit activation latch & host positivity damping.
+#[derive(Default)]
+pub struct ConstraintSchedulePlugin;
+
+impl Plugin for ConstraintSchedulePlugin {
+    fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<QlimControlConfig>() {
+            app.insert_resource(QlimControlConfig::default());
+        }
+        app.add_systems(SolverReset, |mut cfg: ResMut<QlimControlConfig>| {
+            cfg.reset_for_solve();
+        });
+        app.add_systems(
+            SolverPre,
+            refresh_total_power_and_qlim_latch.in_set(PreSet::ActivateQlim),
+        );
+        app.add_systems(
+            SolverPost,
+            host_positivity_guard_system.in_set(PostSet::ComputeDamping),
+        );
+    }
+}
+
+/// Host positivity guard in `PostSet::ComputeDamping`: keeps PQ & active PV `|V| >= 0.1`.
+fn host_positivity_guard_system(
+    grid: Res<HostGrid>,
+    border: Res<BorderTable>,
+    mut state: ResMut<HostState>,
+) {
+    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+        return;
+    }
+    let npq = grid.npq;
+    let n_active = grid.n_active();
+    let mut damp = state.damping;
+    for i in 0..npq {
+        damp = tighten_vm_damping(damp, state.v_m[i], state.dx_0[n_active + i], 0.1, None);
+    }
+    for (b_idx, port) in border.ports().iter().enumerate() {
+        if let Some(s) = port.host_pv_bus {
+            damp = tighten_vm_damping(damp, state.v_m[s], state.du[b_idx], 0.1, None);
+        }
+    }
+    state.damping = damp;
+}
+
+/// Refresh `s_calc_total` from Channel A and trigger the one-time Q-limit activation latch.
+fn refresh_total_power_and_qlim_latch(
+    grid: Res<HostGrid>,
+    mut ports: ResMut<PortStampTable>,
+    mut state: ResMut<HostState>,
+    mut cfg: ResMut<QlimControlConfig>,
+    mut term_q: Query<(&TerminalUnitSpec, &mut TerminalUnitState)>,
+) {
+    let n_active = grid.n_active();
+    let npq = grid.npq;
+    let alpha = state.loading_alpha;
+
+    {
+        let s = state.as_mut();
+        s.s_calc_total.copy_from_slice(&s.s_calc_grid);
+    }
+    for e in &ports.entries {
+        state.s_calc_total[e.host_perm_s] += e.s_port;
+    }
+
+    if !cfg.enable_local_qlim || cfg.qlim_active {
+        return;
+    }
+
+    let mut pre_phys = state.extra_mismatch;
+    for i in 0..n_active {
+        let s_inj = grid.effective_s_inj(i, alpha);
+        pre_phys = pre_phys.max((state.s_calc_total[i].re - s_inj.re).abs());
+        if i < npq {
+            pre_phys = pre_phys.max((state.s_calc_total[i].im - s_inj.im).abs());
+        }
+    }
+    if pre_phys >= cfg.qlim_activation_tol {
+        state.force_continue = true;
+        return;
+    }
+
+    cfg.qlim_active = true;
+    // Immediately re-classify TerminalUnit entities in-place on this same iteration (0 extra KLU factor).
+    let mut extra = 0.0_f64;
+    for (spec, mut st) in &mut term_q {
+        let s = spec.host_perm_s;
+        let old_e = st.last_stamp;
+        let (new_e, eq_err, inact_err) = condense_terminal_unit(
+            spec,
+            &mut st,
+            state.v[s],
+            state.v_m[s],
+            state.inv_vmag[s],
+            alpha,
+            true,
+            true,
+            cfg.allow_pv_release,
+            cfg.gamma_scale,
+        );
+        let delta = stamp_delta(s, &old_e, &new_e);
+        ports.accumulate(delta);
+        state.s_calc_total[s] += delta.s_port;
+        extra = extra.max(eq_err).max(inact_err);
+    }
+    state.extra_mismatch = state.extra_mismatch.max(extra);
+}
+
+/// Difference between an updated and previous 1-port stamp on host bus `s`.
+#[inline]
+pub(crate) fn stamp_delta(s: usize, old: &PortStampEntry, new: &PortStampEntry) -> PortStampEntry {
+    PortStampEntry {
+        host_perm_s: s,
+        s_port: new.s_port - old.s_port,
+        dj: [
+            [new.dj[0][0] - old.dj[0][0], new.dj[0][1] - old.dj[0][1]],
+            [new.dj[1][0] - old.dj[1][0], new.dj[1][1] - old.dj[1][1]],
+        ],
+        df: [new.df[0] - old.df[0], new.df[1] - old.df[1]],
+        db: [new.db[0] - old.db[0], new.db[1] - old.db[1]],
+        kappa: 0.0,
+        rq_eff: 0.0,
+    }
+}
+
+// ============================================================================
+// Decoupled ECS post-processing queries
+// ============================================================================
+
+/// Reconstruct the full-grid voltage vector (host buses + condensed small-mesh internal buses).
+pub fn collect_full_voltages(world: &mut World) -> nalgebra::DVector<Complex64> {
+    let grid = world.resource::<HostGrid>();
+    let state = world.resource::<HostState>();
+    let mut v_full = nalgebra::DVector::from_element(grid.n_orig_buses, Complex64::new(1.0, 0.0));
+    for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
+        if orig < v_full.len() {
+            v_full[orig] = state.v[perm];
+        }
+    }
+    {
+        let mut q = world.query::<(&TerminalUnitSpec, &TerminalUnitState)>();
+        for (spec, st) in q.iter(world) {
+            if spec.orig_g < v_full.len() {
+                v_full[spec.orig_g] = st.v_g;
+            }
+        }
+    }
+    {
+        let mut q = world.query::<(&PoiRvcStarSpec, &PoiRvcStarState)>();
+        for (spec, st) in q.iter(world) {
+            for (uspec, ust) in spec.units.iter().zip(st.units.iter()) {
+                if uspec.orig_g < v_full.len() {
+                    v_full[uspec.orig_g] = ust.v_g;
+                }
+            }
+        }
+    }
+    v_full
+}
+
+/// Collect full-grid per-bus reactive-control status (`BusQStatus`) directly via ECS queries.
+pub fn collect_bus_status(world: &mut World) -> Vec<BusQStatus> {
+    let (n_orig, slack_origs) = {
+        let grid = world.resource::<HostGrid>();
+        (grid.n_orig_buses, grid.perm_to_orig[grid.n_active()..].to_vec())
+    };
+    let mut status = vec![BusQStatus::Pq; n_orig];
+    for orig in slack_origs {
+        if orig < n_orig {
+            status[orig] = BusQStatus::Slack;
+        }
+    }
+    let map_mode = |m: LocalPvMode| match m {
+        LocalPvMode::Pv => BusQStatus::Pv,
+        LocalPvMode::QMax => BusQStatus::QMax,
+        LocalPvMode::QMin => BusQStatus::QMin,
+    };
+    {
+        let mut q = world.query::<(&MeshedPvSpec, &MeshedPvState)>();
+        for (spec, st) in q.iter(world) {
+            status[spec.local.orig_bus] = map_mode(st.mode);
+        }
+    }
+    {
+        let mut q = world.query::<(&TerminalUnitSpec, &TerminalUnitState)>();
+        for (spec, st) in q.iter(world) {
+            status[spec.orig_g] = map_mode(st.mode);
+        }
+    }
+    {
+        let mut q = world.query::<&PoiRvcStarSpec>();
+        for spec in q.iter(world) {
+            for u in &spec.units {
+                status[u.orig_g] = BusQStatus::RemoteControlledGen;
+            }
+        }
+    }
+    {
+        let mut q = world.query::<&RemoteRvcSpec>();
+        for spec in q.iter(world) {
+            for m in &spec.group.members {
+                status[m.orig_bus] = BusQStatus::RemoteControlledGen;
+            }
+        }
+    }
+    status
+}
+
+/// Collect remote voltage control group results sorted by original `rvc_group_idx`.
+pub fn collect_remote_results(world: &mut World, total_groups: usize) -> Vec<RemoteGroupResult> {
+    let v_m_host = world.resource::<HostState>().v_m.clone();
+    let mut results = vec![
+        RemoteGroupResult {
+            target_bus_index: 0,
+            v_set_pu: 1.0,
+            v_actual_pu: 1.0,
+            lambda: 0.0,
+            status: RemoteGroupStatus::Regulating,
+            member_q_pu: Vec::new(),
+        };
+        total_groups
+    ];
+    let map_remote = |m: RemoteMode, conflicting: bool| {
+        if conflicting {
+            RemoteGroupStatus::Conflicting
+        } else {
+            match m {
+                RemoteMode::Regulating => RemoteGroupStatus::Regulating,
+                RemoteMode::AtMin => RemoteGroupStatus::AllAtQMin,
+                RemoteMode::AtMax => RemoteGroupStatus::AllAtQMax,
+            }
+        }
+    };
+    {
+        let mut q = world.query::<(&PoiRvcStarSpec, &PoiRvcStarState)>();
+        for (spec, st) in q.iter(world) {
+            if spec.rvc_group_idx < total_groups {
+                results[spec.rvc_group_idx] = RemoteGroupResult {
+                    target_bus_index: spec.orig_s,
+                    v_set_pu: spec.v_set_pu,
+                    v_actual_pu: v_m_host[spec.host_perm_s],
+                    lambda: st.rvc_lambda,
+                    status: map_remote(st.rvc_mode, false),
+                    member_q_pu: spec
+                        .units
+                        .iter()
+                        .zip(st.units.iter())
+                        .map(|(u, us)| (u.orig_g, us.q_gen_pu))
+                        .collect(),
+                };
+            }
+        }
+    }
+    {
+        let mut q = world.query::<(&RemoteRvcSpec, &RemoteRvcState)>();
+        for (spec, st) in q.iter(world) {
+            if spec.rvc_group_idx < total_groups {
+                results[spec.rvc_group_idx] = RemoteGroupResult {
+                    target_bus_index: spec.group.target_orig_bus,
+                    v_set_pu: st.v_set_pu,
+                    v_actual_pu: v_m_host[spec.group.target_perm_bus],
+                    lambda: st.lambda,
+                    status: map_remote(st.mode, st.conflicting),
+                    member_q_pu: spec
+                        .group
+                        .members
+                        .iter()
+                        .map(|m| (m.orig_bus, m.q_at(st.lambda)))
+                        .collect(),
+                };
+            }
+        }
+    }
+    results
+}

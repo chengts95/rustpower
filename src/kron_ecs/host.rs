@@ -257,7 +257,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             .reset_solver();
     }
 
-    /// Explicitly drain and apply all queued commands in [`HostCommandPipe`].
+    /// Explicitly drain and apply all queued commands in [`HostCommandPipe`] with zero clones.
     pub fn flush_commands(&mut self) {
         let cmds: Vec<HostCommand> = {
             let mut pipe = self.world.resource_mut::<HostCommandPipe>();
@@ -266,21 +266,22 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             }
             std::mem::take(&mut pipe.queue)
         };
-        let grid = self.world.resource::<HostGrid>().clone();
-        let mut state = self.world.resource_mut::<HostState>();
-        for cmd in cmds {
-            match cmd {
-                HostCommand::SetLoading(alpha) => state.loading_alpha = alpha,
-                HostCommand::SetSolveMode(mode) => state.mode = mode,
-                HostCommand::ResetVoltagesToInit => state.reset_to_init(&grid),
-                HostCommand::SetVoltages(v_new) => {
-                    if v_new.len() == state.v.len() {
-                        state.v.copy_from_slice(&v_new);
-                        state.sync_polar_from_v();
+        self.world.resource_scope(|world, grid: Mut<HostGrid>| {
+            let mut state = world.resource_mut::<HostState>();
+            for cmd in cmds {
+                match cmd {
+                    HostCommand::SetLoading(alpha) => state.loading_alpha = alpha,
+                    HostCommand::SetSolveMode(mode) => state.mode = mode,
+                    HostCommand::ResetVoltagesToInit => state.reset_to_init(&grid),
+                    HostCommand::SetVoltages(v_new) => {
+                        if v_new.len() == state.v.len() {
+                            state.v.copy_from_slice(&v_new);
+                            state.sync_polar_from_v();
+                        }
                     }
                 }
             }
-        }
+        });
     }
 
     /// Clear per-iteration channel tables and refresh `s_calc_grid` + `inv_vmag` once.

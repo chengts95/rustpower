@@ -1,47 +1,130 @@
 //! Recursive [`VirtualPowerPlantMesh`] (VPP) subdomain component & plugin.
 //!
-//! A `VirtualPowerPlantMesh` wraps a complete nested [`KronHost`] (which itself can hold
-//! `TerminalPlantPlugin`, `PoiRvcStarPlugin`, `MeshedPvPlugin`, `RemoteRvcPlugin`, or even
-//! deeper nested `VirtualPowerPlantMesh`es) connected to its parent host via:
-//! - `b >= 1` physical AC tie-lines `Gamma = {(parent_bus_r, child_bus_r, Y_tie_r)}`;
-//! - `m >= 0` optional cross-area cyber control commands (e.g., parent grid regulating a
-//!   parent target bus by commanding reactive power of a BESS / generator inside the VPP).
+//! Wraps a complete nested [`KronHost`] connected to its parent host via:
+//! - `b >= 1` physical AC tie-lines (`VppTieLine`);
+//! - `m >= 0` optional cross-area cyber control commands (`VppCyberCommand`).
 //!
 //! Pure-matrix invariant:
-//! - `b = 1, m = 0`: condenses 100% into parent's Channel A (`PortStampTable`) — zero fill-in,
-//!   zero Schur border ports!
-//! - `b >= 2` or `m > 0`: diagonal tie-line stiffness stamps into Channel A (`PortStampTable`),
-//!   while off-diagonal tie-line coupling (`-Delta J_{Gamma,off}`) and projected cyber columns
-//!   `U_tilde = -J_{Gamma,A} J_{AA}^{-1} U_{A,c}` enter parent's Channel B (`BorderTable`) —
-//!   keeping parent's `J_host` CSC symbolic factorization **100% invariant** even as remote
-//!   commands are dynamically enabled, disabled, or retargeted via [`VppCommandPipe`]!
+//! - `b = 1, m = 0`: condenses 100% into parent's Channel A (`PortStampTable`) — zero fill-in.
+//! - `b >= 2` or `m > 0`: diagonal tie blocks stamp into Channel A, while off-diagonal tie
+//!   coupling and projected cyber columns enter Channel B (`BorderTable`) — parent's KLU
+//!   symbolic factorization remains 100% invariant under live [`VppCommandPipe`] mutations.
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use nalgebra::{DMatrix, DVector};
 use num_complex::Complex64;
 
 use crate::{
     basic::solver::{DefaultSolver, Solve},
-    qlim::kernels::{RemoteMode, solve_dense_schur},
+    qlim::kernels::RemoteMode,
 };
 
 use super::{
     contract::{
-        BorderHandle, BorderTable, HostGrid, HostSolveOptions, HostState, PortStampEntry,
-        PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre, SolverReset,
+        BorderHandle, BorderTable, HostCommand, HostGrid, HostSolveOptions, HostState,
+        PortStampEntry, PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre,
+        SolverReset,
     },
     host::KronHost,
     kernel::MatrixWorkspace,
+    math::{
+        DenseCols, TwoPortAdmittance, TwoPortLinearization, classify_scalar_rvc, tighten_vm_damping,
+    },
     plugins::{ConstraintSchedulePlugin, QlimControlConfig, host_bus_increment},
 };
 
-/// One physical 2-port AC tie-line connecting `parent_perm_bus` (in parent `HostGrid`)
-/// to `child_perm_bus` (in child VPP's `HostGrid`).
+const MAX_SUBDOMAIN_DVA_RAD: f64 = 0.5;
+const MAX_SUBDOMAIN_DVM_PU: f64 = 0.35;
+
+/// Self-documenting column layout for the multi-RHS subdomain condensation solve:
+/// `[ residual | tie_ports (angle, vm per tie) | cyber_commands (1 scalar per command) ]`.
+#[derive(Clone, Copy, Debug, Default)]
+struct CondensationLayout {
+    n_ties: usize,
+    n_cyber: usize,
+}
+
+impl CondensationLayout {
+    const RESIDUAL_COL: usize = 0;
+    const DOFS_PER_TIE: usize = 2; // 0 = angle (theta), 1 = magnitude (|V|)
+
+    #[inline]
+    fn new(n_ties: usize, n_cyber: usize) -> Self {
+        Self { n_ties, n_cyber }
+    }
+
+    #[inline]
+    fn tie_dof_count(self) -> usize {
+        self.n_ties * Self::DOFS_PER_TIE
+    }
+
+    #[inline]
+    fn total_cols(self) -> usize {
+        1 + self.tie_dof_count() + self.n_cyber
+    }
+
+    #[inline]
+    fn tie_dof_col(self, tie_idx: usize, dof: usize) -> usize {
+        debug_assert!(dof < Self::DOFS_PER_TIE);
+        1 + tie_idx * Self::DOFS_PER_TIE + dof
+    }
+
+    #[inline]
+    fn cyber_col(self, cmd_idx: usize) -> usize {
+        1 + self.tie_dof_count() + cmd_idx
+    }
+}
+
+/// Condensed `2b x 2b` tie-line stiffness blocks `Delta J[tie_r, tie_q]` (`2 x 2` per pair).
+#[derive(Clone, Debug, Default)]
+struct CondensedTieBlocks {
+    n_ties: usize,
+    blocks: Vec<[[f64; 2]; 2]>, // row-major `n_ties x n_ties`
+}
+
+impl CondensedTieBlocks {
+    fn resize_zero(&mut self, n_ties: usize) {
+        self.n_ties = n_ties;
+        self.blocks.resize(n_ties * n_ties, [[0.0; 2]; 2]);
+        self.blocks.fill([[0.0; 2]; 2]);
+    }
+
+    #[inline]
+    fn block(&self, row_tie: usize, col_tie: usize) -> [[f64; 2]; 2] {
+        self.blocks[row_tie * self.n_ties + col_tie]
+    }
+
+    #[inline]
+    fn block_mut(&mut self, row_tie: usize, col_tie: usize) -> &mut [[f64; 2]; 2] {
+        &mut self.blocks[row_tie * self.n_ties + col_tie]
+    }
+}
+
+/// Reusable zero-allocation scratch buffers owned by one [`VirtualPowerPlantMesh`].
+#[derive(Default)]
+struct VppScratch {
+    layout: CondensationLayout,
+    tie_lin: Vec<TwoPortLinearization>,
+    /// Multi-RHS solution `[d0_x | L_gamma_x | L_cyber_x]` (`n_state_child x total_cols`).
+    sol_x: DenseCols,
+    /// Multi-RHS border solution `[d0_u | L_gamma_u | L_cyber_u]` (`k_child x total_cols`).
+    sol_u: DenseCols,
+    /// Condensed tie-line stiffness blocks `Delta J_{Gamma, Gamma}`.
+    dj_ties: CondensedTieBlocks,
+    /// Projected cyber columns `U_tilde[tie_r, cmd_j] = [u_P, u_Q]` (`n_ties x n_cyber`).
+    u_cyber_ties: Vec<[f64; 2]>,
+    /// Active cyber border handles allocated in parent's `BorderTable`.
+    cyber_handles: Vec<Option<BorderHandle>>,
+    /// Recovered child host & border increments cached between `ComputeDamping` and `ApplyUpdates`.
+    recovered_dx: Vec<f64>,
+    recovered_du: Vec<f64>,
+    recovered_d_cyber: Vec<f64>,
+}
+
+/// One physical 2-port AC tie-line connecting `parent_perm_bus` to `child_perm_bus`.
 ///
-/// Convention: `child.grid.y_host` MUST already contain the tie-line self-admittance `y_cc`
-/// on `child_perm_bus`'s diagonal so child `Y_AA` is grounded through the tie-lines.
-/// `parent.grid.y_host` MUST NOT contain `y_pp` (it is stamped cleanly by `VirtualPowerPlantMesh`).
+/// Convention: `child.grid.y_host` already includes `y_cc` on `child_perm_bus`'s diagonal;
+/// `parent.grid.y_host` excludes `y_pp` (stamped cleanly via `PortStampTable`).
 #[derive(Clone, Copy, Debug)]
 pub struct VppTieLine {
     pub parent_perm_bus: usize,
@@ -52,7 +135,21 @@ pub struct VppTieLine {
     pub y_cc: Complex64,
 }
 
-/// One participating internal device (e.g., BESS or generator inside the VPP) responding to
+impl VppTieLine {
+    /// 2-port admittance oriented `(g = child, s = parent)` with `y_gg = 0` because
+    /// `y_cc` is already baked into `child.grid.y_host`.
+    #[inline]
+    fn cross_admittance(&self) -> TwoPortAdmittance {
+        TwoPortAdmittance {
+            y_gg: Complex64::new(0.0, 0.0),
+            y_gs: self.y_cp,
+            y_sg: self.y_pc,
+            y_ss: self.y_pp,
+        }
+    }
+}
+
+/// One participating internal device (e.g., BESS/generator inside the VPP) responding to
 /// a parent-issued cross-area cyber control command `lambda_c`.
 #[derive(Clone, Copy, Debug)]
 pub struct VppCyberMember {
@@ -76,7 +173,7 @@ impl VppCyberMember {
     }
 }
 
-/// One cross-area cyber voltage-control command issued by the parent host to internal VPP devices.
+/// Cross-area cyber voltage-control command issued by the parent host to internal VPP devices.
 #[derive(Clone, Debug)]
 pub struct VppCyberCommand {
     pub enabled: bool,
@@ -103,36 +200,30 @@ impl VppCyberCommand {
         for m in &mut members {
             m.alpha /= alpha_sum;
             m.q0_pu = m.q0_pu.clamp(m.q_min_pu, m.q_max_pu);
-            let l_min = if m.q_min_pu.is_finite() {
-                (m.q_min_pu - m.q0_pu) / m.alpha
+            if m.q_min_pu.is_finite() {
+                lambda_min = lambda_min.min((m.q_min_pu - m.q0_pu) / m.alpha);
             } else {
-                f64::NEG_INFINITY
-            };
-            let l_max = if m.q_max_pu.is_finite() {
-                (m.q_max_pu - m.q0_pu) / m.alpha
+                lambda_min = f64::NEG_INFINITY;
+            }
+            if m.q_max_pu.is_finite() {
+                lambda_max = lambda_max.max((m.q_max_pu - m.q0_pu) / m.alpha);
             } else {
-                f64::INFINITY
-            };
-            lambda_min = lambda_min.min(l_min);
-            lambda_max = lambda_max.max(l_max);
+                lambda_max = f64::INFINITY;
+            }
         }
-        let lambda = 0.0_f64.clamp(lambda_min, lambda_max);
-        let mode = if lambda_min >= lambda_max {
-            RemoteMode::AtMax
-        } else {
-            RemoteMode::Regulating
-        };
-        Self {
+        let mut cmd = Self {
             enabled: true,
             parent_target_perm_bus,
             v_set_pu,
             b_scale: b_scale.max(1.0),
             lambda_min,
             lambda_max,
-            lambda,
-            mode,
+            lambda: 0.0,
+            mode: RemoteMode::Regulating,
             members,
-        }
+        };
+        cmd.reset();
+        cmd
     }
 
     pub fn reset(&mut self) {
@@ -166,28 +257,14 @@ pub struct VppCommandPipe {
     pub queue: Vec<VppCommand>,
 }
 
-/// Recursive Virtual Power Plant component wrapping a full nested [`KronHost`].
+/// Recursive Virtual Power Plant component wrapping a complete nested [`KronHost`].
 #[derive(Component)]
 pub struct VirtualPowerPlantMesh<S: Solve + Default + Send + Sync + 'static = DefaultSolver> {
     pub name: String,
     pub child: KronHost<S>,
     pub tie_lines: Vec<VppTieLine>,
     pub cyber_commands: Vec<VppCyberCommand>,
-
-    // Cached condensation operators for exact recovery in `SolverPost`.
-    d0_x: Vec<f64>,
-    d0_u: Vec<f64>,
-    l_gamma_x: Vec<Vec<f64>>,
-    l_gamma_u: Vec<Vec<f64>>,
-    l_cyber_x: Vec<Vec<f64>>,
-    l_cyber_u: Vec<Vec<f64>>,
-    dj_gamma: Vec<f64>,      // (2b) x (2b) row-major
-    u_gamma_cyber: Vec<f64>, // (2b) x m row-major
-    tie_border_handles: Vec<(Option<BorderHandle>, Option<BorderHandle>)>,
-    cyber_border_handles: Vec<Option<BorderHandle>>,
-    cached_dx_child: Vec<f64>,
-    cached_du_child: Vec<f64>,
-    cached_d_cyber: Vec<f64>,
+    scratch: VppScratch,
 }
 
 impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
@@ -202,420 +279,60 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             child,
             tie_lines,
             cyber_commands,
-            d0_x: Vec::new(),
-            d0_u: Vec::new(),
-            l_gamma_x: Vec::new(),
-            l_gamma_u: Vec::new(),
-            l_cyber_x: Vec::new(),
-            l_cyber_u: Vec::new(),
-            dj_gamma: Vec::new(),
-            u_gamma_cyber: Vec::new(),
-            tie_border_handles: Vec::new(),
-            cyber_border_handles: Vec::new(),
-            cached_dx_child: Vec::new(),
-            cached_du_child: Vec::new(),
-            cached_d_cyber: Vec::new(),
+            scratch: VppScratch::default(),
         }
     }
 
     pub fn reset_for_solve(&mut self) {
-        self.child.push_command(super::contract::HostCommand::ResetVoltagesToInit);
+        self.child.push_command(HostCommand::ResetVoltagesToInit);
         self.child.flush_commands();
         self.child.world_mut().run_schedule(SolverReset);
         for cmd in &mut self.cyber_commands {
             cmd.reset();
         }
-        self.tie_border_handles.clear();
-        self.cyber_border_handles.clear();
+        self.scratch.cyber_handles.clear();
     }
 
-    /// Condense the nested child `KronHost` wrt its `b` physical tie-lines and `m` cyber commands.
+    /// Condense this VPP wrt its physical tie-lines and cyber commands (zero hot-loop clones!).
     ///
-    /// Stamps diagonal tie-line blocks & powers directly into `parent_ports`, and stores
-    /// off-diagonal `dj_gamma` + `u_gamma_cyber` for emission into `BorderTable` during `EmitBorders`.
+    /// Returns `(child_max_mismatch, child_force_continue)`.
     pub fn condense_into_parent(
         &mut self,
         parent_v: &[Complex64],
+        parent_vm: &[f64],
         parent_inv_vm: &[f64],
         parent_iter: usize,
         gamma_scale: f64,
         parent_opts: &HostSolveOptions,
         parent_ports: &mut PortStampTable,
     ) -> Result<(f64, bool), String> {
-        let b = self.tie_lines.len();
-        let m = self.cyber_commands.len();
-        if b == 0 {
+        if self.tie_lines.is_empty() {
             return Ok((0.0, false));
         }
 
-        // 0. Classify cross-area cyber command modes up-front against current parent target voltages.
-        for cmd in &mut self.cyber_commands {
-            if !cmd.enabled {
-                continue;
-            }
-            let v_t = parent_v[cmd.parent_target_perm_bus].norm();
-            let gamma = gamma_scale * cmd.b_scale;
-            let a = cmd.lambda - cmd.lambda_max;
-            let b_val = gamma * (v_t - cmd.v_set_pu);
-            let c = cmd.lambda - cmd.lambda_min;
-            cmd.mode = if cmd.lambda_min >= cmd.lambda_max {
-                RemoteMode::AtMax
-            } else if b_val <= a {
-                RemoteMode::AtMax
-            } else if b_val >= c {
-                RemoteMode::AtMin
-            } else {
-                RemoteMode::Regulating
-            };
-        }
+        // 1. Classify cross-area cyber command modes against current parent target voltages.
+        self.classify_cyber_commands(parent_vm, gamma_scale);
 
-        // 1. Prepare child iteration: refresh child `s_calc_grid` and clear child channels.
+        // 2. Refresh child grid power and inject tie-line + cyber boundary terms into child Channel A.
         self.child.prepare_iteration(parent_iter);
+        self.linearize_and_inject_boundary_into_child(parent_v, parent_vm, parent_inv_vm);
 
-        // 2. Inject parent-side tie-line cross-terms & cyber member Q into child's PortStampTable.
-        let mut j_ag_blocks: Vec<[[f64; 2]; 2]> = Vec::with_capacity(b);
-        let mut j_ga_blocks: Vec<[[f64; 2]; 2]> = Vec::with_capacity(b);
-        let mut j_gg_dir_blocks: Vec<[[f64; 2]; 2]> = Vec::with_capacity(b);
-        let mut s_parent_ties: Vec<Complex64> = Vec::with_capacity(b);
-
-        {
-            let child_v = self.child.state().v.clone();
-            let child_inv_vm = self.child.state().inv_vmag.clone();
-            let mut child_ports = self.child.world_mut().resource_mut::<PortStampTable>();
-
-            for tie in &self.tie_lines {
-                let vp = parent_v[tie.parent_perm_bus];
-                let vm_p = vp.norm();
-                let inv_vp = parent_inv_vm[tie.parent_perm_bus];
-                let vc = child_v[tie.child_perm_bus];
-                let inv_vc = child_inv_vm[tie.child_perm_bus];
-
-                // Child-side cross power Delta S_c = V_c * (y_cp * V_p)^*
-                let c_cp = vc * (tie.y_cp * vp).conj();
-                let dj_cc_cross = [
-                    [-c_cp.im, c_cp.re * inv_vc],
-                    [c_cp.re, c_cp.im * inv_vc],
-                ];
-                child_ports.accumulate(PortStampEntry {
-                    host_perm_s: tie.child_perm_bus,
-                    s_port: c_cp,
-                    dj: dj_cc_cross,
-                    df: [0.0, 0.0],
-                    db: [0.0, 0.0],
-                    kappa: 0.0,
-                    rq_eff: 0.0,
-                });
-
-                // d(Delta S_c) / d(theta_p, |V_p|)
-                j_ag_blocks.push([
-                    [c_cp.im, c_cp.re * inv_vp],
-                    [-c_cp.re, c_cp.im * inv_vp],
-                ]);
-
-                // Parent-side tie power S_p = |V_p|^2 y_pp^* + V_p (y_pc V_c)^*
-                let c_pp = Complex64::new(vm_p * vm_p, 0.0) * tie.y_pp.conj();
-                let c_pc = vp * (tie.y_pc * vc).conj();
-                let s_p = c_pp + c_pc;
-                s_parent_ties.push(s_p);
-
-                j_gg_dir_blocks.push([
-                    [-c_pc.im, (s_p.re + c_pp.re) * inv_vp],
-                    [c_pc.re, (s_p.im + c_pp.im) * inv_vp],
-                ]);
-                j_ga_blocks.push([
-                    [c_pc.im, c_pc.re * inv_vc],
-                    [-c_pc.re, c_pc.im * inv_vc],
-                ]);
-            }
-
-            // Stamp active cyber command Q_i(lambda_c) into child's PortStampTable (immutable s_base_pu!).
-            for cmd in &self.cyber_commands {
-                if !cmd.enabled {
-                    continue;
-                }
-                for mem in &cmd.members {
-                    child_ports.accumulate(PortStampEntry {
-                        host_perm_s: mem.child_perm_bus,
-                        s_port: Complex64::new(0.0, -mem.q_at(cmd.lambda)),
-                        dj: [[0.0; 2]; 2],
-                        df: [0.0, 0.0],
-                        db: [0.0, 0.0],
-                        kappa: 0.0,
-                        rq_eff: 0.0,
-                    });
-                }
-            }
-        }
-
-        // 3. Run child's own `SolverPre` (condensing child's internal plants, BESS, PV limits, sub-VPPs!).
+        // 3. Run child's own `SolverPre`, assemble residual, and factor `J_AA` ONCE in `Condense` mode.
         self.child.run_pre();
         let child_mismatch = self.child.assemble_residual();
-
-        // 4. Factor child's `J_AA` ONCE in `Condense` mode (also computes `-J_AA^{-1} F_A`).
         self.child.world_mut().resource_mut::<HostState>().mode = SolveMode::Condense;
         self.child.run_update()?;
 
-        // 5. Solve all `M = 1 + 2b + m` RHS columns through child's bordered Jacobian `[J_AA, U_A; W_A, C_A]`.
-        let n_state_a = self.child.grid().n_state();
-        let n_active_a = self.child.grid().n_active();
-        let npq_a = self.child.grid().npq;
-        let k_a = self.child.world().resource::<BorderTable>().len();
+        // 4. Solve `[d0 | L_gamma | L_cyber]` through child's bordered Jacobian with zero clones.
+        self.solve_child_sensitivities(parent_opts)?;
 
-        let n_cols = 1 + 2 * b + m;
-        let mut rhs_0 = vec![0.0_f64; n_state_a * n_cols];
-        let mut rhs_u = vec![0.0_f64; k_a * n_cols];
+        // 5. Project sensitivities onto parent tie ports (stamping diagonal blocks into Channel A).
+        self.project_onto_parent_ports(parent_ports);
 
-        // Column 0: residual [-F_A; -phi_A] (note J_AA^{-1}(-F_A) is already in `child.state.dx_0`!).
-        let child_border = self.child.world().resource::<BorderTable>().clone();
-        let child_ports_snap = self.child.world().resource::<PortStampTable>().clone();
-        for i in 0..k_a {
-            rhs_u[i] = -child_border.ports()[i].phi;
-        }
-
-        // Columns 1..=2b: tie-line sensitivities J_{A,Gamma} and W_{A,Gamma}.
-        for (r, tie) in self.tie_lines.iter().enumerate() {
-            let c_bus = tie.child_perm_bus;
-            let jag = j_ag_blocks[r];
-            let kappa_c = child_ports_snap
-                .get_by_host(c_bus)
-                .map_or(0.0, |e| e.kappa);
-            for local_col in 0..2 {
-                let col_idx = 1 + 2 * r + local_col;
-                let off0 = col_idx * n_state_a;
-                let offu = col_idx * k_a;
-                if c_bus < n_active_a {
-                    let mut p_val = jag[0][local_col];
-                    if kappa_c != 0.0 {
-                        p_val -= kappa_c * jag[1][local_col];
-                    }
-                    rhs_0[off0 + c_bus] += p_val;
-                    if c_bus < npq_a {
-                        rhs_0[off0 + n_active_a + c_bus] += jag[1][local_col];
-                    } else if let Some(b_row) = child_border.vm_border_of(c_bus) {
-                        rhs_u[offu + b_row] += jag[1][local_col];
-                    }
-                }
-            }
-        }
-
-        // Columns 1+2b..1+2b+m: cyber command columns U_{A,c}.
-        for (j, cmd) in self.cyber_commands.iter().enumerate() {
-            if !cmd.enabled || cmd.mode != RemoteMode::Regulating {
-                continue;
-            }
-            let col_idx = 1 + 2 * b + j;
-            let off0 = col_idx * n_state_a;
-            let offu = col_idx * k_a;
-            let mut any_unsat = false;
-            for mem in &cmd.members {
-                if mem.is_unsaturated(cmd.lambda, 1e-12) {
-                    any_unsat = true;
-                    stamp_cyber_member_col(
-                        mem,
-                        npq_a,
-                        n_active_a,
-                        &child_ports_snap,
-                        &child_border,
-                        &mut rhs_0[off0..off0 + n_state_a],
-                        &mut rhs_u[offu..offu + k_a],
-                    );
-                }
-            }
-            if !any_unsat {
-                for mem in &cmd.members {
-                    let raw = mem.q0_pu + mem.alpha * cmd.lambda;
-                    if raw >= mem.q_min_pu - 1e-9 && raw <= mem.q_max_pu + 1e-9 {
-                        stamp_cyber_member_col(
-                            mem,
-                            npq_a,
-                            n_active_a,
-                            &child_ports_snap,
-                            &child_border,
-                            &mut rhs_0[off0..off0 + n_state_a],
-                            &mut rhs_u[offu..offu + k_a],
-                        );
-                    }
-                }
-            }
-        }
-
-        // Solve `J_AA^{-1}` for all columns 1..n_cols (column 0 is already solved in `child.state.dx_0`!).
-        {
-            let dx0_col0 = self.child.state().dx_0.clone();
-            rhs_0[..n_state_a].copy_from_slice(&dx0_col0);
-
-            let strip = parent_opts.strip_width(n_state_a);
-            let mut ws = self.child.world_mut().resource_mut::<MatrixWorkspace<S>>();
-            if n_cols > 1 {
-                ws.resolve_block(n_state_a, &mut rhs_0[n_state_a..], n_cols - 1, strip)?;
-            }
-
-            // If child has active internal borders (`k_a > 0`), apply child's exact Schur complement
-            // across all `n_cols` columns using ONE `k_a x k_a` dense factorization!
-            if k_a > 0 {
-                let ports_a = child_border.ports();
-                let mut z_u = vec![0.0_f64; n_state_a * k_a];
-                for (col_j, p) in ports_a.iter().enumerate() {
-                    let off = col_j * n_state_a;
-                    for &(r, val) in &p.u_col {
-                        z_u[off + r] += val;
-                    }
-                }
-                ws.resolve_block(n_state_a, &mut z_u, k_a, strip)?;
-
-                let mut s_mat = DMatrix::<f64>::zeros(k_a, k_a);
-                for (i, p) in ports_a.iter().enumerate() {
-                    for &(c, val) in &p.c_row {
-                        s_mat[(i, c)] += val;
-                    }
-                    for col_j in 0..k_a {
-                        let z_col = &z_u[col_j * n_state_a..(col_j + 1) * n_state_a];
-                        let w_dot_z: f64 =
-                            p.w_row.iter().map(|&(col, val)| val * z_col[col]).sum();
-                        s_mat[(i, col_j)] -= w_dot_z;
-                    }
-                }
-
-                // Solve each column's border vector `du_col` and update `x_col -= Z_u * du_col`.
-                let mut rhs_s = DVector::<f64>::zeros(k_a);
-                for col_idx in 0..n_cols {
-                    let x_col = &mut rhs_0[col_idx * n_state_a..(col_idx + 1) * n_state_a];
-                    let u_col = &mut rhs_u[col_idx * k_a..(col_idx + 1) * k_a];
-                    for (i, p) in ports_a.iter().enumerate() {
-                        let w_dot_x: f64 = p.w_row.iter().map(|&(c, val)| val * x_col[c]).sum();
-                        rhs_s[i] = u_col[i] - w_dot_x;
-                    }
-                    let Some((du_sol, _)) =
-                        solve_dense_schur(&s_mat, &rhs_s, parent_opts.schur_damping)
-                    else {
-                        return Err(format!(
-                            "VPP '{}' internal Schur complement solve failed (k_a={k_a})",
-                            self.name
-                        ));
-                    };
-                    for i in 0..k_a {
-                        u_col[i] = du_sol[i];
-                    }
-                    for col_j in 0..k_a {
-                        let du_j = du_sol[col_j];
-                        if du_j == 0.0 {
-                            continue;
-                        }
-                        let z_col = &z_u[col_j * n_state_a..(col_j + 1) * n_state_a];
-                        for r in 0..n_state_a {
-                            x_col[r] -= du_j * z_col[r];
-                        }
-                    }
-                }
-            }
-        }
-
-        // 6. Store cached condensation factors for exact recovery in `SolverPost`.
-        self.d0_x = rhs_0[..n_state_a].to_vec();
-        self.d0_u = rhs_u[..k_a].to_vec();
-        self.l_gamma_x.clear();
-        self.l_gamma_u.clear();
-        for col in 0..(2 * b) {
-            let c = 1 + col;
-            self.l_gamma_x
-                .push(rhs_0[c * n_state_a..(c + 1) * n_state_a].to_vec());
-            self.l_gamma_u
-                .push(rhs_u[c * k_a..(c + 1) * k_a].to_vec());
-        }
-        self.l_cyber_x.clear();
-        self.l_cyber_u.clear();
-        for j in 0..m {
-            let c = 1 + 2 * b + j;
-            self.l_cyber_x
-                .push(rhs_0[c * n_state_a..(c + 1) * n_state_a].to_vec());
-            self.l_cyber_u
-                .push(rhs_u[c * k_a..(c + 1) * k_a].to_vec());
-        }
-
-        // Helper to extract child bus `c_bus` `(d_theta, d_vm)` from `(x, u)`.
-        let extract_child_bus_inc = |x: &[f64], u: &[f64], c_bus: usize| -> [f64; 2] {
-            if c_bus >= n_active_a {
-                return [0.0, 0.0];
-            }
-            let d_th = x[c_bus];
-            let d_vm = if c_bus < npq_a {
-                x[n_active_a + c_bus]
-            } else if let Some(b_idx) = child_border.vm_border_of(c_bus) {
-                u[b_idx]
-            } else {
-                0.0
-            };
-            [d_th, d_vm]
-        };
-
-        // 7. Project onto parent tie-lines: Delta F_Gamma, Delta J_{Gamma,Gamma}, U_tilde_{Gamma,c}.
-        let dim = 2 * b;
-        self.dj_gamma.assign_zeros(dim * dim);
-        self.u_gamma_cyber.assign_zeros(dim * m);
-
-        for (r, tie) in self.tie_lines.iter().enumerate() {
-            let jga = j_ga_blocks[r];
-            let d0_c = extract_child_bus_inc(&self.d0_x, &self.d0_u, tie.child_perm_bus);
-            let df_r = [
-                jga[0][0] * d0_c[0] + jga[0][1] * d0_c[1],
-                jga[1][0] * d0_c[0] + jga[1][1] * d0_c[1],
-            ];
-
-            let mut dj_rr = [[0.0; 2]; 2];
-            for q in 0..b {
-                for local_col in 0..2 {
-                    let col_q = 2 * q + local_col;
-                    let l_c = extract_child_bus_inc(
-                        &self.l_gamma_x[col_q],
-                        &self.l_gamma_u[col_q],
-                        tie.child_perm_bus,
-                    );
-                    let prod0 = jga[0][0] * l_c[0] + jga[0][1] * l_c[1];
-                    let prod1 = jga[1][0] * l_c[0] + jga[1][1] * l_c[1];
-                    let base0 = if r == q { j_gg_dir_blocks[r][0][local_col] } else { 0.0 };
-                    let base1 = if r == q { j_gg_dir_blocks[r][1][local_col] } else { 0.0 };
-                    let v0 = base0 - prod0;
-                    let v1 = base1 - prod1;
-                    self.dj_gamma[(2 * r) * dim + col_q] = v0;
-                    self.dj_gamma[(2 * r + 1) * dim + col_q] = v1;
-                    if r == q {
-                        dj_rr[0][local_col] = v0;
-                        dj_rr[1][local_col] = v1;
-                    }
-                }
-            }
-
-            // Stamp diagonal block & tie power into parent Channel A (`PortStampTable`, 0 fill-in!).
-            parent_ports.accumulate(PortStampEntry {
-                host_perm_s: tie.parent_perm_bus,
-                s_port: s_parent_ties[r],
-                dj: dj_rr,
-                df: df_r,
-                db: [0.0, 0.0],
-                kappa: 0.0,
-                rq_eff: 0.0,
-            });
-
-            // Project cyber commands onto parent tie-line bus `r`: U_tilde = -J_{Gamma,A} * L_c.
-            for j in 0..m {
-                let l_c = extract_child_bus_inc(
-                    &self.l_cyber_x[j],
-                    &self.l_cyber_u[j],
-                    tie.child_perm_bus,
-                );
-                self.u_gamma_cyber[(2 * r) * m + j] =
-                    -(jga[0][0] * l_c[0] + jga[0][1] * l_c[1]);
-                self.u_gamma_cyber[(2 * r + 1) * m + j] =
-                    -(jga[1][0] * l_c[0] + jga[1][1] * l_c[1]);
-            }
-        }
-
-        let child_force_continue = self.child.state().force_continue;
-        Ok((child_mismatch, child_force_continue))
+        Ok((child_mismatch, self.child.state().force_continue))
     }
 
-    /// Emit off-diagonal `b >= 2` tie-line coupling and active cross-area cyber commands
-    /// into parent's Channel B (`BorderTable`) without ever modifying parent's CSC structure.
+    /// Emit off-diagonal `b >= 2` tie-line coupling and cross-area cyber commands into parent Channel B.
     pub fn emit_parent_borders(
         &mut self,
         parent_grid: &HostGrid,
@@ -624,306 +341,43 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
         parent_state: &mut HostState,
         gamma_scale: f64,
     ) {
-        let b = self.tie_lines.len();
-        let m = self.cyber_commands.len();
-        let dim = 2 * b;
-        let npq = parent_grid.npq;
-        let n_active = parent_grid.n_active();
-
-        self.tie_border_handles.clear();
-        self.cyber_border_handles.clear();
-
-        // 1. Off-diagonal tie-line coupling (ONLY when b >= 2):
-        //    [ J_parent       I_Gamma ] [ dx_parent ] = [ -F_parent ]
-        //    [ -dJ_off        I       ] [ eta_Gamma ]   [ 0         ]
-        if b >= 2 {
-            for r in 0..b {
-                let p_bus = self.tie_lines[r].parent_perm_bus;
-                if p_bus >= n_active {
-                    self.tie_border_handles.push((None, None));
-                    continue;
-                }
-                let kappa_p = parent_ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
-
-                // Row P_r auxiliary variable eta_{P,r}
-                let h_p = parent_border.alloc_port(None);
-                {
-                    let mut w_row = Vec::new();
-                    let mut c_row = Vec::new();
-                    c_row.push((h_p.0, 1.0));
-                    for q in 0..b {
-                        if q == r {
-                            continue;
-                        }
-                        let q_bus = self.tie_lines[q].parent_perm_bus;
-                        if q_bus >= n_active {
-                            continue;
-                        }
-                        let val_th = self.dj_gamma[(2 * r) * dim + (2 * q)];
-                        let val_vm = self.dj_gamma[(2 * r) * dim + (2 * q + 1)];
-                        if val_th != 0.0 {
-                            w_row.push((q_bus, -val_th));
-                        }
-                        if val_vm != 0.0 {
-                            if q_bus < npq {
-                                w_row.push((n_active + q_bus, -val_vm));
-                            } else if let Some(b_col) = parent_border.vm_border_of(q_bus) {
-                                c_row.push((b_col, -val_vm));
-                            }
-                        }
-                    }
-                    let port = parent_border.port_mut(h_p);
-                    port.u_col.push((p_bus, 1.0));
-                    port.w_row = w_row;
-                    port.c_row = c_row;
-                    port.phi = 0.0;
-                }
-
-                // Row Q_r auxiliary variable eta_{Q,r} (active if p_bus is PQ, saturated PV, or kappa_p != 0)
-                let p_vm_border = parent_border.vm_border_of(p_bus);
-                let h_q = if p_bus < npq || p_vm_border.is_some() || kappa_p != 0.0 {
-                    let h = parent_border.alloc_port(None);
-                    let mut w_row = Vec::new();
-                    let mut c_row = Vec::new();
-                    c_row.push((h.0, 1.0));
-                    for q in 0..b {
-                        if q == r {
-                            continue;
-                        }
-                        let q_bus = self.tie_lines[q].parent_perm_bus;
-                        if q_bus >= n_active {
-                            continue;
-                        }
-                        let val_th = self.dj_gamma[(2 * r + 1) * dim + (2 * q)];
-                        let val_vm = self.dj_gamma[(2 * r + 1) * dim + (2 * q + 1)];
-                        if val_th != 0.0 {
-                            w_row.push((q_bus, -val_th));
-                        }
-                        if val_vm != 0.0 {
-                            if q_bus < npq {
-                                w_row.push((n_active + q_bus, -val_vm));
-                            } else if let Some(b_col) = parent_border.vm_border_of(q_bus) {
-                                c_row.push((b_col, -val_vm));
-                            }
-                        }
-                    }
-                    let port = parent_border.port_mut(h);
-                    if p_bus < npq {
-                        port.u_col.push((n_active + p_bus, 1.0));
-                    } else if kappa_p != 0.0 {
-                        port.u_col.push((p_bus, -kappa_p));
-                    }
-                    port.w_row = w_row;
-                    port.c_row = c_row;
-                    port.phi = 0.0;
-                    if let Some(pb) = p_vm_border {
-                        parent_border.port_mut(BorderHandle(pb)).c_row.push((h.0, 1.0));
-                    }
-                    Some(h)
-                } else {
-                    None
-                };
-
-                self.tie_border_handles.push((Some(h_p), h_q));
-            }
+        if self.tie_lines.len() >= 2 {
+            self.emit_off_diagonal_tie_borders(parent_grid, parent_ports, parent_border);
         }
-
-        // 2. Cross-area cyber control commands (e.g., parent regulating a parent bus using BESS inside VPP).
-        let mut extra = 0.0_f64;
-        for j in 0..m {
-            let cmd = &mut self.cyber_commands[j];
-            if !cmd.enabled {
-                self.cyber_border_handles.push(None);
-                continue;
-            }
-            let t_bus = cmd.parent_target_perm_bus;
-            let v_t = parent_state.v[t_bus].norm();
-            let gamma = gamma_scale * cmd.b_scale;
-
-            let a = cmd.lambda - cmd.lambda_max;
-            let b_val = gamma * (v_t - cmd.v_set_pu);
-            let c = cmd.lambda - cmd.lambda_min;
-            let (mode, res) = if cmd.lambda_min >= cmd.lambda_max {
-                (RemoteMode::AtMax, cmd.lambda - cmd.lambda_max)
-            } else if b_val <= a {
-                (RemoteMode::AtMax, a)
-            } else if b_val >= c {
-                (RemoteMode::AtMin, c)
-            } else {
-                (RemoteMode::Regulating, b_val)
-            };
-            cmd.mode = mode;
-            let err = match mode {
-                RemoteMode::Regulating => (v_t - cmd.v_set_pu).abs().max(res.abs()),
-                RemoteMode::AtMin | RemoteMode::AtMax => res.abs(),
-            };
-            extra = extra.max(err);
-
-            let handle = parent_border.alloc_port(None);
-            self.cyber_border_handles.push(Some(handle));
-
-            let mut u_col = Vec::new();
-            let mut pv_c_injections: Vec<(usize, f64)> = Vec::new();
-            if mode == RemoteMode::Regulating {
-                for r in 0..b {
-                    let p_bus = self.tie_lines[r].parent_perm_bus;
-                    if p_bus >= n_active {
-                        continue;
-                    }
-                    let u_p = self.u_gamma_cyber[(2 * r) * m + j];
-                    let u_q = self.u_gamma_cyber[(2 * r + 1) * m + j];
-                    let kappa_p = parent_ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
-                    let eff_p = u_p - kappa_p * u_q;
-                    if eff_p != 0.0 {
-                        u_col.push((p_bus, eff_p));
-                    }
-                    if u_q != 0.0 {
-                        if p_bus < npq {
-                            u_col.push((n_active + p_bus, u_q));
-                        } else if let Some(pb) = parent_border.vm_border_of(p_bus) {
-                            pv_c_injections.push((pb, u_q));
-                        }
-                    }
-                }
-            }
-
-            let mut w_row = Vec::new();
-            let mut c_row = Vec::new();
-            match mode {
-                RemoteMode::Regulating => {
-                    if t_bus < npq {
-                        w_row.push((n_active + t_bus, gamma));
-                    } else if let Some(b_col) = parent_border.vm_border_of(t_bus) {
-                        c_row.push((b_col, gamma));
-                    }
-                }
-                RemoteMode::AtMin | RemoteMode::AtMax => {
-                    c_row.push((handle.0, 1.0));
-                }
-            }
-
-            let port = parent_border.port_mut(handle);
-            port.u_col = u_col;
-            port.w_row = w_row;
-            port.c_row = c_row;
-            port.phi = res;
-
-            for (pb, val) in pv_c_injections {
-                parent_border.port_mut(BorderHandle(pb)).c_row.push((handle.0, val));
-            }
-        }
-        parent_state.extra_mismatch = parent_state.extra_mismatch.max(extra);
+        self.emit_cyber_command_borders(
+            parent_grid,
+            parent_ports,
+            parent_border,
+            parent_state,
+            gamma_scale,
+        );
     }
 
-    /// Phase 3a (`PostSet::ComputeDamping`): recover exact child increments `(dx_A, du_A)`
-    /// from parent `(dx_Gamma, d_lambda_c)` and tighten parent's global positivity guard.
+    /// Phase 3a (`PostSet::ComputeDamping`): recover child increments `(dx_A, du_A)` and
+    /// tighten parent's global damping scalar.
     pub fn compute_recovery_and_damping(
         &mut self,
         parent_grid: &HostGrid,
         parent_border: &BorderTable,
         parent_state: &mut HostState,
     ) {
-        let b = self.tie_lines.len();
-        let m = self.cyber_commands.len();
-        if b == 0 {
+        if self.tie_lines.is_empty() {
             return;
         }
-        let n_state_a = self.d0_x.len();
-        let k_a = self.d0_u.len();
-
-        let mut dx_a = self.d0_x.clone();
-        let mut du_a = self.d0_u.clone();
-
-        for (r, tie) in self.tie_lines.iter().enumerate() {
-            let (dva_p, dvm_p) =
-                host_bus_increment(parent_grid, parent_border, parent_state, tie.parent_perm_bus);
-            let l_th_x = &self.l_gamma_x[2 * r];
-            let l_vm_x = &self.l_gamma_x[2 * r + 1];
-            for i in 0..n_state_a {
-                dx_a[i] -= l_th_x[i] * dva_p + l_vm_x[i] * dvm_p;
-            }
-            let l_th_u = &self.l_gamma_u[2 * r];
-            let l_vm_u = &self.l_gamma_u[2 * r + 1];
-            for i in 0..k_a {
-                du_a[i] -= l_th_u[i] * dva_p + l_vm_u[i] * dvm_p;
-            }
-        }
-
-        self.cached_d_cyber.clear();
-        self.cached_d_cyber.resize(m, 0.0);
-        for j in 0..m {
-            if let Some(h) = self.cyber_border_handles.get(j).copied().flatten() {
-                let d_lam = parent_state.du[h.0];
-                self.cached_d_cyber[j] = d_lam;
-                if d_lam != 0.0 {
-                    let lc_x = &self.l_cyber_x[j];
-                    for i in 0..n_state_a {
-                        dx_a[i] -= lc_x[i] * d_lam;
-                    }
-                    let lc_u = &self.l_cyber_u[j];
-                    for i in 0..k_a {
-                        du_a[i] -= lc_u[i] * d_lam;
-                    }
-                }
-            }
-        }
-
-        // Guard child bus voltage positivity (`|V_i| >= 0.1`) and trust-region step size
-        // (`|d_va| <= 0.5 rad`, `|d_vm| <= 0.35 pu`) so a saturating cyber command cannot blow up child angles.
-        let child_grid = self.child.grid();
-        let npq_a = child_grid.npq;
-        let n_active_a = child_grid.n_active();
-        let child_v = &self.child.state().v;
-        let child_border = self.child.world().resource::<BorderTable>();
-        let mut damp = parent_state.damping;
-        for i in 0..n_active_a {
-            let dva = dx_a[i].abs();
-            if damp * dva > 0.5 {
-                damp = damp.min(0.5 / dva);
-            }
-        }
-        for i in 0..npq_a {
-            let vm = child_v[i].norm();
-            let dvm = dx_a[n_active_a + i];
-            if damp * dvm.abs() > 0.35 {
-                damp = damp.min(0.35 / dvm.abs());
-            }
-            if vm + damp * dvm < 0.1 {
-                let allowed = (0.1 - vm) / dvm;
-                if allowed > 0.0 {
-                    damp = damp.min(0.5 * allowed);
-                }
-            }
-        }
-        for (b_idx, port) in child_border.ports().iter().enumerate() {
-            if let Some(s) = port.host_pv_bus {
-                let vm = child_v[s].norm();
-                let dvm = du_a[b_idx];
-                if damp * dvm.abs() > 0.35 {
-                    damp = damp.min(0.35 / dvm.abs());
-                }
-                if vm + damp * dvm < 0.1 {
-                    let allowed = (0.1 - vm) / dvm;
-                    if allowed > 0.0 {
-                        damp = damp.min(0.5 * allowed);
-                    }
-                }
-            }
-        }
-        parent_state.damping = damp;
-        self.cached_dx_child = dx_a;
-        self.cached_du_child = du_a;
+        self.combine_recovered_child_step(parent_grid, parent_border, parent_state);
+        parent_state.damping = self.tighten_child_damping(parent_state.damping);
     }
 
-    /// Phase 3b (`PostSet::ApplyUpdates`): apply `damping`-scaled child `SolverPost` & cyber updates.
+    /// Phase 3b (`PostSet::ApplyUpdates`): push damped step into child `SolverPost` and update cyber scalars.
     pub fn apply_recovery(&mut self, damping: f64) {
         if self.tie_lines.is_empty() {
             return;
         }
         {
             let mut st = self.child.world_mut().resource_mut::<HostState>();
-            st.dx_0.copy_from_slice(&self.cached_dx_child);
-            st.du = self.cached_du_child.clone();
+            st.dx_0.copy_from_slice(&self.scratch.recovered_dx);
+            st.du.clear();
+            st.du.extend_from_slice(&self.scratch.recovered_du);
             st.mode = SolveMode::Newton;
             st.damping = damping;
         }
@@ -934,16 +388,536 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                 continue;
             }
             match cmd.mode {
-                RemoteMode::Regulating => cmd.lambda += damping * self.cached_d_cyber[j],
+                RemoteMode::Regulating => cmd.lambda += damping * self.scratch.recovered_d_cyber[j],
                 RemoteMode::AtMax => cmd.lambda = cmd.lambda_max,
                 RemoteMode::AtMin => cmd.lambda = cmd.lambda_min,
             }
         }
     }
+
+    // ------------------------------------------------------------------------
+    // Focused internal steps (each reads as one clean mathematical operation)
+    // ------------------------------------------------------------------------
+
+    fn classify_cyber_commands(&mut self, parent_vm: &[f64], gamma_scale: f64) {
+        for cmd in &mut self.cyber_commands {
+            if !cmd.enabled {
+                continue;
+            }
+            let (mode, _) = classify_scalar_rvc(
+                cmd.lambda,
+                parent_vm[cmd.parent_target_perm_bus],
+                cmd.v_set_pu,
+                cmd.lambda_min,
+                cmd.lambda_max,
+                gamma_scale * cmd.b_scale,
+                cmd.mode,
+                true,
+            );
+            cmd.mode = mode;
+        }
+    }
+
+    fn linearize_and_inject_boundary_into_child(
+        &mut self,
+        parent_v: &[Complex64],
+        parent_vm: &[f64],
+        parent_inv_vm: &[f64],
+    ) {
+        self.scratch.tie_lin.clear();
+        let tie_lines = &self.tie_lines;
+        let cyber_commands = &self.cyber_commands;
+        let tie_lin = &mut self.scratch.tie_lin;
+
+        self.child
+            .world_mut()
+            .resource_scope(|world, child_state: Mut<HostState>| {
+                let mut child_ports = world.resource_mut::<PortStampTable>();
+                for tie in tie_lines {
+                    let c = tie.child_perm_bus;
+                    let p = tie.parent_perm_bus;
+                    let lin = tie.cross_admittance().linearize(
+                        child_state.v[c],
+                        child_state.v_m[c],
+                        child_state.inv_vmag[c],
+                        parent_v[p],
+                        parent_vm[p],
+                        parent_inv_vm[p],
+                    );
+                    child_ports.accumulate(PortStampEntry {
+                        host_perm_s: c,
+                        s_port: lin.s_g,
+                        dj: lin.j_gg,
+                        ..Default::default()
+                    });
+                    tie_lin.push(lin);
+                }
+                for cmd in cyber_commands {
+                    if !cmd.enabled {
+                        continue;
+                    }
+                    for mem in &cmd.members {
+                        child_ports.accumulate(PortStampEntry {
+                            host_perm_s: mem.child_perm_bus,
+                            s_port: Complex64::new(0.0, -mem.q_at(cmd.lambda)),
+                            ..Default::default()
+                        });
+                    }
+                }
+            });
+    }
+
+    fn solve_child_sensitivities(&mut self, parent_opts: &HostSolveOptions) -> Result<(), String> {
+        let layout = CondensationLayout::new(self.tie_lines.len(), self.cyber_commands.len());
+        self.scratch.layout = layout;
+
+        let tie_lines = &self.tie_lines;
+        let cyber_commands = &self.cyber_commands;
+        let tie_lin = &self.scratch.tie_lin;
+        let sol_x = &mut self.scratch.sol_x;
+        let sol_u = &mut self.scratch.sol_u;
+        let mut solve_err: Option<String> = None;
+
+        // Zero-clone scoped borrow of child's immutable grid, channels, state, and linear workspace.
+        self.child.world_mut().resource_scope(|world, grid: Mut<HostGrid>| {
+            world.resource_scope(|world, child_ports: Mut<PortStampTable>| {
+                world.resource_scope(|world, child_border: Mut<BorderTable>| {
+                    world.resource_scope(|world, child_state: Mut<HostState>| {
+                        let n_state = grid.n_state();
+                        let n_active = grid.n_active();
+                        let npq = grid.npq;
+                        let k_child = child_border.len();
+
+                        sol_x.resize_zero(n_state, layout.total_cols());
+                        sol_u.resize_zero(k_child, layout.total_cols());
+
+                        // Residual column: `sol_x[:, 0]` already holds `-J_AA^{-1} F_A` from `Condense` update.
+                        sol_x
+                            .col_mut(CondensationLayout::RESIDUAL_COL)
+                            .copy_from_slice(&child_state.dx_0);
+                        let res_u = sol_u.col_mut(CondensationLayout::RESIDUAL_COL);
+                        for (i, port) in child_border.ports().iter().enumerate() {
+                            res_u[i] = -port.phi;
+                        }
+
+                        // Tie-line sensitivity columns `J_{A, Gamma}` & `W_{A, Gamma}`.
+                        for (r, tie) in tie_lines.iter().enumerate() {
+                            let c_bus = tie.child_perm_bus;
+                            if c_bus >= n_active {
+                                continue;
+                            }
+                            let j_gs = tie_lin[r].j_gs;
+                            let kappa = child_ports.get_by_host(c_bus).map_or(0.0, |e| e.kappa);
+                            for dof in 0..CondensationLayout::DOFS_PER_TIE {
+                                let col = layout.tie_dof_col(r, dof);
+                                let col_x = sol_x.col_mut(col);
+                                col_x[c_bus] += j_gs[0][dof] - kappa * j_gs[1][dof];
+                                if c_bus < npq {
+                                    col_x[n_active + c_bus] += j_gs[1][dof];
+                                } else if let Some(b_row) = child_border.vm_border_of(c_bus) {
+                                    sol_u.col_mut(col)[b_row] += j_gs[1][dof];
+                                }
+                            }
+                        }
+
+                        // Cyber-command sensitivity columns `U_{A, c}`.
+                        for (j, cmd) in cyber_commands.iter().enumerate() {
+                            if !cmd.enabled || cmd.mode != RemoteMode::Regulating {
+                                continue;
+                            }
+                            let col = layout.cyber_col(j);
+                            stamp_cyber_command_column(
+                                cmd,
+                                npq,
+                                n_active,
+                                &child_ports,
+                                &child_border,
+                                sol_x.col_mut(col),
+                                sol_u.col_mut(col),
+                            );
+                        }
+
+                        let mut ws = world.resource_mut::<MatrixWorkspace<S>>();
+                        if let Err(err) = ws.solve_bordered_multi_rhs(
+                            n_state,
+                            &child_border,
+                            parent_opts,
+                            true,
+                            sol_x,
+                            sol_u,
+                        ) {
+                            solve_err = Some(err);
+                        }
+                    });
+                });
+            });
+        });
+
+        if let Some(err) = solve_err {
+            return Err(format!("VPP '{}' condensation failed: {err}", self.name));
+        }
+        Ok(())
+    }
+
+    fn project_onto_parent_ports(&mut self, parent_ports: &mut PortStampTable) {
+        let layout = self.scratch.layout;
+        let b = self.tie_lines.len();
+        let m = self.cyber_commands.len();
+
+        let n_active_a = self.child.grid().n_active();
+        let npq_a = self.child.grid().npq;
+        let perm_to_vm_a = self
+            .child
+            .world()
+            .resource::<BorderTable>()
+            .perm_to_vm_border();
+
+        let extract_child_dof = |col_idx: usize, c_bus: usize, sol_x: &DenseCols, sol_u: &DenseCols| -> [f64; 2] {
+            if c_bus >= n_active_a {
+                return [0.0, 0.0];
+            }
+            let x = sol_x.col(col_idx);
+            let d_vm = if c_bus < npq_a {
+                x[n_active_a + c_bus]
+            } else {
+                let b_idx = perm_to_vm_a[c_bus];
+                if b_idx != usize::MAX {
+                    sol_u.col(col_idx)[b_idx]
+                } else {
+                    0.0
+                }
+            };
+            [x[c_bus], d_vm]
+        };
+
+        self.scratch.dj_ties.resize_zero(b);
+        self.scratch.u_cyber_ties.resize(b * m, [0.0; 2]);
+        self.scratch.u_cyber_ties.fill([0.0; 2]);
+
+        for (r, tie) in self.tie_lines.iter().enumerate() {
+            let lin = self.scratch.tie_lin[r];
+            let j_sg = lin.j_sg;
+
+            // Condensed residual shift `Delta F_r = J_{Gamma, A} * d0_child`.
+            let d0_c = extract_child_dof(
+                CondensationLayout::RESIDUAL_COL,
+                tie.child_perm_bus,
+                &self.scratch.sol_x,
+                &self.scratch.sol_u,
+            );
+            let df_r = [
+                j_sg[0][0] * d0_c[0] + j_sg[0][1] * d0_c[1],
+                j_sg[1][0] * d0_c[0] + j_sg[1][1] * d0_c[1],
+            ];
+
+            // Condensed tie stiffness `Delta J[r, q] = delta_{rq} J_{ss,dir} - J_{sg} L_Gamma[q]`.
+            for q in 0..b {
+                let mut blk = if r == q { lin.j_ss_dir } else { [[0.0; 2]; 2] };
+                for dof in 0..CondensationLayout::DOFS_PER_TIE {
+                    let l_c = extract_child_dof(
+                        layout.tie_dof_col(q, dof),
+                        tie.child_perm_bus,
+                        &self.scratch.sol_x,
+                        &self.scratch.sol_u,
+                    );
+                    blk[0][dof] -= j_sg[0][0] * l_c[0] + j_sg[0][1] * l_c[1];
+                    blk[1][dof] -= j_sg[1][0] * l_c[0] + j_sg[1][1] * l_c[1];
+                }
+                *self.scratch.dj_ties.block_mut(r, q) = blk;
+            }
+
+            // Stamp diagonal tie block & power flow into parent Channel A (zero fill-in!).
+            parent_ports.accumulate(PortStampEntry {
+                host_perm_s: tie.parent_perm_bus,
+                s_port: lin.s_s,
+                dj: self.scratch.dj_ties.block(r, r),
+                df: df_r,
+                ..Default::default()
+            });
+
+            // Projected cyber columns `U_tilde[r, j] = -J_{sg} * L_cyber[j]`.
+            for j in 0..m {
+                let l_c = extract_child_dof(
+                    layout.cyber_col(j),
+                    tie.child_perm_bus,
+                    &self.scratch.sol_x,
+                    &self.scratch.sol_u,
+                );
+                self.scratch.u_cyber_ties[r * m + j] = [
+                    -(j_sg[0][0] * l_c[0] + j_sg[0][1] * l_c[1]),
+                    -(j_sg[1][0] * l_c[0] + j_sg[1][1] * l_c[1]),
+                ];
+            }
+        }
+    }
+
+    /// Emit exact auxiliary border ports `[J_parent, I_Gamma; -dJ_off, I]` for `b >= 2` tie-lines.
+    fn emit_off_diagonal_tie_borders(
+        &self,
+        parent_grid: &HostGrid,
+        parent_ports: &PortStampTable,
+        parent_border: &mut BorderTable,
+    ) {
+        let b = self.tie_lines.len();
+        let npq = parent_grid.npq;
+        let n_active = parent_grid.n_active();
+
+        for r in 0..b {
+            let p_bus = self.tie_lines[r].parent_perm_bus;
+            if p_bus >= n_active {
+                continue;
+            }
+            let kappa_p = parent_ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
+
+            // Active-power off-diagonal port `eta_{P,r}`.
+            let h_p = parent_border.alloc_port(None);
+            self.fill_tie_aux_port(parent_border, h_p, r, 0, npq, n_active, Some((p_bus, 1.0)));
+
+            // Reactive-power off-diagonal port `eta_{Q,r}` (when bus `p_bus` has an active Q row).
+            let p_vm_border = parent_border.vm_border_of(p_bus);
+            let u_q = if p_bus < npq {
+                Some((n_active + p_bus, 1.0))
+            } else if kappa_p != 0.0 {
+                Some((p_bus, -kappa_p))
+            } else {
+                None
+            };
+            if u_q.is_some() || p_vm_border.is_some() {
+                let h_q = parent_border.alloc_port(None);
+                self.fill_tie_aux_port(parent_border, h_q, r, 1, npq, n_active, u_q);
+                if let Some(pb) = p_vm_border {
+                    parent_border.port_mut(BorderHandle(pb)).c_row.push((h_q.0, 1.0));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_tie_aux_port(
+        &self,
+        parent_border: &mut BorderTable,
+        handle: BorderHandle,
+        row_tie: usize,
+        eq_dof: usize,
+        npq: usize,
+        n_active: usize,
+        u_entry: Option<(usize, f64)>,
+    ) {
+        let (port, perm_to_vm) = parent_border.port_mut_with_vm_map(handle);
+        port.u_col.clear();
+        port.w_row.clear();
+        port.c_row.clear();
+        if let Some(u) = u_entry {
+            port.u_col.push(u);
+        }
+        port.c_row.push((handle.0, 1.0));
+        for q in 0..self.tie_lines.len() {
+            if q == row_tie {
+                continue;
+            }
+            let q_bus = self.tie_lines[q].parent_perm_bus;
+            if q_bus >= n_active {
+                continue;
+            }
+            let blk = self.scratch.dj_ties.block(row_tie, q);
+            if blk[eq_dof][0] != 0.0 {
+                port.w_row.push((q_bus, -blk[eq_dof][0]));
+            }
+            if blk[eq_dof][1] != 0.0 {
+                if q_bus < npq {
+                    port.w_row.push((n_active + q_bus, -blk[eq_dof][1]));
+                } else if perm_to_vm[q_bus] != usize::MAX {
+                    port.c_row.push((perm_to_vm[q_bus], -blk[eq_dof][1]));
+                }
+            }
+        }
+        port.phi = 0.0;
+    }
+
+    fn emit_cyber_command_borders(
+        &mut self,
+        parent_grid: &HostGrid,
+        parent_ports: &PortStampTable,
+        parent_border: &mut BorderTable,
+        parent_state: &mut HostState,
+        gamma_scale: f64,
+    ) {
+        let b = self.tie_lines.len();
+        let m = self.cyber_commands.len();
+        let npq = parent_grid.npq;
+        let n_active = parent_grid.n_active();
+
+        self.scratch.cyber_handles.clear();
+        let mut extra = 0.0_f64;
+
+        for j in 0..m {
+            let cmd = &mut self.cyber_commands[j];
+            if !cmd.enabled {
+                self.scratch.cyber_handles.push(None);
+                continue;
+            }
+            let t_bus = cmd.parent_target_perm_bus;
+            let v_t = parent_state.v_m[t_bus];
+            let gamma = gamma_scale * cmd.b_scale;
+            let (mode, res) = classify_scalar_rvc(
+                cmd.lambda,
+                v_t,
+                cmd.v_set_pu,
+                cmd.lambda_min,
+                cmd.lambda_max,
+                gamma,
+                cmd.mode,
+                true,
+            );
+            cmd.mode = mode;
+
+            let err = match mode {
+                RemoteMode::Regulating => (v_t - cmd.v_set_pu).abs().max(res.abs()),
+                RemoteMode::AtMin | RemoteMode::AtMax => res.abs(),
+            };
+            extra = extra.max(err);
+
+            let handle = parent_border.alloc_port(None);
+            self.scratch.cyber_handles.push(Some(handle));
+
+            let mut pv_c_injections: Vec<(usize, f64)> = Vec::new();
+            let (port, perm_to_vm) = parent_border.port_mut_with_vm_map(handle);
+            port.u_col.clear();
+            port.w_row.clear();
+            port.c_row.clear();
+
+            if mode == RemoteMode::Regulating {
+                for r in 0..b {
+                    let p_bus = self.tie_lines[r].parent_perm_bus;
+                    if p_bus >= n_active {
+                        continue;
+                    }
+                    let [u_p, u_q] = self.scratch.u_cyber_ties[r * m + j];
+                    let kappa_p = parent_ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
+                    let eff_p = u_p - kappa_p * u_q;
+                    if eff_p != 0.0 {
+                        port.u_col.push((p_bus, eff_p));
+                    }
+                    if u_q != 0.0 {
+                        if p_bus < npq {
+                            port.u_col.push((n_active + p_bus, u_q));
+                        } else if perm_to_vm[p_bus] != usize::MAX {
+                            pv_c_injections.push((perm_to_vm[p_bus], u_q));
+                        }
+                    }
+                }
+                if t_bus < npq {
+                    port.w_row.push((n_active + t_bus, gamma));
+                } else if perm_to_vm[t_bus] != usize::MAX {
+                    port.c_row.push((perm_to_vm[t_bus], gamma));
+                }
+            } else {
+                port.c_row.push((handle.0, 1.0));
+            }
+            port.phi = res;
+
+            for (pb, val) in pv_c_injections {
+                parent_border.port_mut(BorderHandle(pb)).c_row.push((handle.0, val));
+            }
+        }
+        parent_state.extra_mismatch = parent_state.extra_mismatch.max(extra);
+    }
+
+    fn combine_recovered_child_step(
+        &mut self,
+        parent_grid: &HostGrid,
+        parent_border: &BorderTable,
+        parent_state: &HostState,
+    ) {
+        let layout = self.scratch.layout;
+        let n_state = self.scratch.sol_x.n_rows();
+        let k_child = self.scratch.sol_u.n_rows();
+
+        self.scratch.recovered_dx.resize(n_state, 0.0);
+        self.scratch
+            .recovered_dx
+            .copy_from_slice(self.scratch.sol_x.col(CondensationLayout::RESIDUAL_COL));
+        self.scratch.recovered_du.resize(k_child, 0.0);
+        self.scratch
+            .recovered_du
+            .copy_from_slice(self.scratch.sol_u.col(CondensationLayout::RESIDUAL_COL));
+
+        for (r, tie) in self.tie_lines.iter().enumerate() {
+            let (dva_p, dvm_p) =
+                host_bus_increment(parent_grid, parent_border, parent_state, tie.parent_perm_bus);
+            let inc = [dva_p, dvm_p];
+            for (dof, &delta) in inc.iter().enumerate() {
+                if delta == 0.0 {
+                    continue;
+                }
+                let col = layout.tie_dof_col(r, dof);
+                axpy_sub(&mut self.scratch.recovered_dx, self.scratch.sol_x.col(col), delta);
+                axpy_sub(&mut self.scratch.recovered_du, self.scratch.sol_u.col(col), delta);
+            }
+        }
+
+        let m = self.cyber_commands.len();
+        self.scratch.recovered_d_cyber.resize(m, 0.0);
+        self.scratch.recovered_d_cyber.fill(0.0);
+        for j in 0..m {
+            if let Some(h) = self.scratch.cyber_handles.get(j).copied().flatten() {
+                let d_lam = parent_state.du[h.0];
+                self.scratch.recovered_d_cyber[j] = d_lam;
+                if d_lam != 0.0 {
+                    let col = layout.cyber_col(j);
+                    axpy_sub(&mut self.scratch.recovered_dx, self.scratch.sol_x.col(col), d_lam);
+                    axpy_sub(&mut self.scratch.recovered_du, self.scratch.sol_u.col(col), d_lam);
+                }
+            }
+        }
+    }
+
+    fn tighten_child_damping(&self, mut damp: f64) -> f64 {
+        let child_grid = self.child.grid();
+        let npq_a = child_grid.npq;
+        let n_active_a = child_grid.n_active();
+        let child_vm = &self.child.state().v_m;
+        let child_border = self.child.world().resource::<BorderTable>();
+
+        for i in 0..n_active_a {
+            let dva = self.scratch.recovered_dx[i].abs();
+            if damp * dva > MAX_SUBDOMAIN_DVA_RAD {
+                damp = damp.min(MAX_SUBDOMAIN_DVA_RAD / dva);
+            }
+        }
+        for i in 0..npq_a {
+            damp = tighten_vm_damping(
+                damp,
+                child_vm[i],
+                self.scratch.recovered_dx[n_active_a + i],
+                0.1,
+                Some(MAX_SUBDOMAIN_DVM_PU),
+            );
+        }
+        for (b_idx, port) in child_border.ports().iter().enumerate() {
+            if let Some(s) = port.host_pv_bus {
+                damp = tighten_vm_damping(
+                    damp,
+                    child_vm[s],
+                    self.scratch.recovered_du[b_idx],
+                    0.1,
+                    Some(MAX_SUBDOMAIN_DVM_PU),
+                );
+            }
+        }
+        damp
+    }
 }
 
-fn stamp_cyber_member_col(
-    mem: &VppCyberMember,
+#[inline]
+fn axpy_sub(dst: &mut [f64], col: &[f64], scale: f64) {
+    for (d, &c) in dst.iter_mut().zip(col.iter()) {
+        *d -= c * scale;
+    }
+}
+
+fn stamp_cyber_command_column(
+    cmd: &VppCyberCommand,
     npq_a: usize,
     n_active_a: usize,
     child_ports: &PortStampTable,
@@ -951,36 +925,43 @@ fn stamp_cyber_member_col(
     rhs_0_col: &mut [f64],
     rhs_u_col: &mut [f64],
 ) {
-    let g = mem.child_perm_bus;
-    if g >= n_active_a {
-        return;
+    let mut stamp_member = |mem: &VppCyberMember| {
+        let g = mem.child_perm_bus;
+        if g >= n_active_a {
+            return;
+        }
+        let val = -mem.alpha;
+        if g < npq_a {
+            rhs_0_col[n_active_a + g] += val;
+        } else if let Some(b_row) = child_border.vm_border_of(g) {
+            rhs_u_col[b_row] += val;
+        }
+        if let Some(pe) = child_ports.get_by_host(g) {
+            if pe.kappa != 0.0 {
+                rhs_0_col[g] -= pe.kappa * val;
+            }
+        }
+    };
+
+    let mut any_unsat = false;
+    for mem in &cmd.members {
+        if mem.is_unsaturated(cmd.lambda, 1e-12) {
+            any_unsat = true;
+            stamp_member(mem);
+        }
     }
-    let val = -mem.alpha;
-    if g < npq_a {
-        rhs_0_col[n_active_a + g] += val;
-    } else if let Some(b_row) = child_border.vm_border_of(g) {
-        rhs_u_col[b_row] += val;
-    }
-    if let Some(pe) = child_ports.get_by_host(g) {
-        if pe.kappa != 0.0 {
-            rhs_0_col[g] -= pe.kappa * val;
+    if !any_unsat {
+        for mem in &cmd.members {
+            let raw = mem.q0_pu + mem.alpha * cmd.lambda;
+            if raw >= mem.q_min_pu - 1e-9 && raw <= mem.q_max_pu + 1e-9 {
+                stamp_member(mem);
+            }
         }
     }
 }
 
-trait AssignZeros {
-    fn assign_zeros(&mut self, len: usize);
-}
-
-impl AssignZeros for Vec<f64> {
-    fn assign_zeros(&mut self, len: usize) {
-        self.clear();
-        self.resize(len, 0.0);
-    }
-}
-
 // ============================================================================
-// VirtualPowerPlantPlugin systems
+// VirtualPowerPlantPlugin systems (zero hot-loop clones via split borrows)
 // ============================================================================
 
 fn vpp_reset_system<S: Solve + Default + Send + Sync + 'static>(
@@ -998,8 +979,7 @@ fn vpp_flush_commands_system<S: Solve + Default + Send + Sync + 'static>(
     if pipe.queue.is_empty() {
         return;
     }
-    let cmds = std::mem::take(&mut pipe.queue);
-    for cmd in cmds {
+    for cmd in std::mem::take(&mut pipe.queue) {
         match cmd {
             VppCommand::SetCyberEnabled {
                 vpp_name,
@@ -1038,26 +1018,37 @@ fn vpp_pre_condense_system<S: Solve + Default + Send + Sync + 'static>(
     mut state: ResMut<HostState>,
     mut q: Query<&mut VirtualPowerPlantMesh<S>>,
 ) {
-    let iter = state.iter;
-    let v_snap = state.v.clone();
-    let inv_snap = state.inv_vmag.clone();
+    let s = state.as_mut();
     let mut extra = 0.0_f64;
     let mut force_cont = false;
+    let mut err_out = None;
 
     for mut vpp in &mut q {
-        match vpp.condense_into_parent(&v_snap, &inv_snap, iter, cfg.gamma_scale, &opts, &mut ports) {
+        match vpp.condense_into_parent(
+            &s.v,
+            &s.v_m,
+            &s.inv_vmag,
+            s.iter,
+            cfg.gamma_scale,
+            &opts,
+            &mut ports,
+        ) {
             Ok((mis, fc)) => {
                 extra = extra.max(mis);
                 force_cont |= fc;
             }
             Err(err) => {
-                state.last_error = Some(err);
-                return;
+                err_out = Some(err);
+                break;
             }
         }
     }
-    state.extra_mismatch = state.extra_mismatch.max(extra);
-    state.force_continue |= force_cont;
+    if let Some(err) = err_out {
+        s.last_error = Some(err);
+    } else {
+        s.extra_mismatch = s.extra_mismatch.max(extra);
+        s.force_continue |= force_cont;
+    }
 }
 
 fn vpp_pre_emit_borders_system<S: Solve + Default + Send + Sync + 'static>(

@@ -13,10 +13,11 @@ use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::{Schedule, Schedules};
 use nalgebra_sparse::{CooMatrix, CscMatrix};
 
+use crate::basic::jacobian_operator::JacobianBlock;
 use crate::basic::solver::{DefaultSolver, Solve};
 use crate::qlim::model::PreparedRemoteGroup;
 
-use super::kernel::assemble_host_jacobian_pure;
+use super::kernel::assemble_host_jacobian_into;
 use super::{
     BorderTable, CpfBorderState, HostGrid, HostState, MatrixWorkspace, MeshedPvSpec,
     PoiRvcStarSpec, PortStampTable, RemoteRvcSpec, RemoteRvcState, SolveMode, SolverUpdate,
@@ -72,8 +73,6 @@ impl FixedPortLayout {
 #[derive(Resource, Default)]
 pub struct GlobalAssemblyWorkspace {
     layout: Option<FixedPortLayout>,
-    host_values: Vec<f64>,
-    host_map: Vec<usize>,
     u_maps: Vec<HashMap<usize, usize>>,
     w_maps: Vec<HashMap<usize, usize>>,
     c_maps: Vec<HashMap<usize, usize>>,
@@ -162,7 +161,6 @@ impl GlobalAssemblyWorkspace {
         }
 
         let csc = CscMatrix::from(&coo);
-        let mut host_lookup = HashMap::with_capacity(grid.j_pat.j_row_indices.len());
         self.u_maps.clear();
         self.w_maps.clear();
         self.c_maps.clear();
@@ -174,7 +172,7 @@ impl GlobalAssemblyWorkspace {
                 let row = csc.row_indices()[p];
                 match (row < n0, col < n0) {
                     (true, true) => {
-                        host_lookup.insert((row, col), p);
+                        // Filled directly in-place by `JacobianOperator` via `JacobianBlock`.
                     }
                     (true, false) => {
                         self.u_maps[col - n0].insert(row, p);
@@ -189,15 +187,6 @@ impl GlobalAssemblyWorkspace {
             }
         }
 
-        self.host_values.resize(grid.j_pat.j_row_indices.len(), 0.0);
-        self.host_map.clear();
-        self.host_map.reserve(self.host_values.len());
-        for col in 0..n0 {
-            for p in grid.j_pat.j_col_ptrs[col]..grid.j_pat.j_col_ptrs[col + 1] {
-                self.host_map
-                    .push(host_lookup[&(grid.j_pat.j_row_indices[p], col)]);
-            }
-        }
         self.diag_maps = (0..k).map(|slot| self.c_maps[slot][&slot]).collect();
         self.active_to_fixed.clear();
         self.fixed_active.clear();
@@ -269,11 +258,7 @@ impl GlobalAssemblyWorkspace {
         Ok(())
     }
 
-    fn scatter(&self, border: &BorderTable, values: &mut [f64]) -> Result<(), String> {
-        values.fill(0.0);
-        for (&value, &dst) in self.host_values.iter().zip(&self.host_map) {
-            values[dst] += value;
-        }
+    fn scatter_borders(&self, border: &BorderTable, values: &mut [f64]) -> Result<(), String> {
         for (slot, &active) in self.fixed_active.iter().enumerate() {
             if !active {
                 values[self.diag_maps[slot]] = 1.0;
@@ -402,10 +387,23 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
         state.last_error = Some(err);
         return;
     }
-    assemble_host_jacobian_pure(&grid, &ports, &state, &mut global.host_values);
-    if let Err(err) = global.scatter(&border, &mut ws.j_values) {
-        state.last_error = Some(err);
-        return;
+    {
+        let MatrixWorkspace {
+            col_ptrs,
+            j_values,
+            ..
+        } = ws.as_mut();
+        j_values.fill(0.0);
+        let block = JacobianBlock {
+            column_starts: col_ptrs,
+            base: 0,
+            prefix: 0,
+        };
+        assemble_host_jacobian_into(&grid, &ports, &state, block, j_values);
+        if let Err(err) = global.scatter_borders(&border, j_values) {
+            state.last_error = Some(err);
+            return;
+        }
     }
     let GlobalAssemblyWorkspace {
         active_to_fixed,

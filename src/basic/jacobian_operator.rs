@@ -22,7 +22,7 @@ pub(crate) struct JacobianBlock<'a> {
 }
 impl JacobianBlock<'_> {
     #[inline(always)]
-    fn start(self, column: usize) -> usize {
+    pub(crate) fn start(self, column: usize) -> usize {
         self.base + self.column_starts[column] + self.prefix
     }
 }
