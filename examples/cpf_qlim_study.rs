@@ -10,8 +10,8 @@ use rustpower::cpf::CpfOptions;
 use rustpower::io::pandapower::load_csv_zip;
 use rustpower::prelude::{PPNetwork, default_app};
 use rustpower::qlim::{
-    BifurcationType, CpfQlimOptions, CpfQlimReport, RemoteVoltageGroup, RemoteVoltageMember,
-    prepare_qlim,
+    BifurcationType, CpfQlimOptions, CpfQlimReport, RemoteGroupStatus, RemoteVoltageGroup,
+    RemoteVoltageMember, prepare_qlim,
 };
 use serde::Serialize;
 
@@ -43,7 +43,9 @@ struct CpfPointRecord {
     lambda: f64,
     v_monitor: f64,
     v_min: f64,
+    v_min_bus: usize,
     v_rvc_target: Option<f64>,
+    rvc_status: Option<String>,
     clamped_qmax: usize,
     clamped_qmin: usize,
     active_border_k: usize,
@@ -79,16 +81,29 @@ fn record_report(
         .points
         .iter()
         .map(|p| {
-            let v_min = p
+            let (v_min_bus, v_min) = p
                 .voltage
                 .iter()
-                .map(|v| v.norm())
-                .fold(f64::INFINITY, f64::min);
+                .enumerate()
+                .map(|(i, v)| (i, v.norm()))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+                .unwrap_or((0, 0.0));
+            let rvc_status = p.rvc_status.first().copied().map(|s| {
+                match s {
+                    RemoteGroupStatus::Regulating => "regulating",
+                    RemoteGroupStatus::AllAtQMax => "all_at_qmax",
+                    RemoteGroupStatus::AllAtQMin => "all_at_qmin",
+                    RemoteGroupStatus::Conflicting => "conflicting",
+                }
+                .to_string()
+            });
             CpfPointRecord {
                 lambda: p.lambda,
                 v_monitor: p.voltage[monitor_bus].norm(),
                 v_min,
+                v_min_bus,
                 v_rvc_target: rvc_target_bus.map(|b| p.voltage[b].norm()),
+                rvc_status,
                 clamped_qmax: p.clamped_qmax,
                 clamped_qmin: p.clamped_qmin,
                 active_border_k: p.active_border_k,
@@ -181,7 +196,7 @@ fn main() {
                 ..Default::default()
             },
             enable_local_qlim: true,
-            trace_lower_branch_points: 20,
+            trace_lower_branch_points: 45,
             track_spectral: true,
             ..Default::default()
         })
@@ -227,7 +242,7 @@ fn main() {
                 ..Default::default()
             },
             enable_local_qlim: true,
-            trace_lower_branch_points: 20,
+            trace_lower_branch_points: 45,
             track_spectral: true,
             ..Default::default()
         })
