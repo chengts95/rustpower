@@ -12,6 +12,7 @@ pub mod poi_rvc;
 pub mod remote_rvc;
 pub mod storage;
 pub mod terminal;
+pub mod vsc;
 
 pub use meshed_pv::{MeshedPvPlugin, MeshedPvSpec, MeshedPvState, emit_host_pv_border_pure};
 pub use poi_rvc::{
@@ -26,6 +27,11 @@ pub use storage::{
 };
 pub use terminal::{
     TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, condense_terminal_unit,
+};
+pub use vsc::{
+    VscActiveControl, VscCondenseMode, VscConflictError, VscControl, VscConverter, VscDcEnvelope,
+    VscLimitFlags, VscPlugin, VscPriority, VscReactiveControl, VscState, VscValveLimits,
+    validate_vsc_configuration,
 };
 
 use bevy_app::{App, Plugin};

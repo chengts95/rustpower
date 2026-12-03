@@ -1857,3 +1857,393 @@ fn extract_honors_switch_type_a_merge_and_pending_param_diff_without_run_pf() {
         "prepare_augmented missed pending SBusChangeEvent / ParamDiff: {dv_diff:.3e}"
     );
 }
+
+#[test]
+#[ignore]
+fn pegase9241_requests_ieee118_pq_then_commands_bess_demo() {
+    use crate::{
+        basic::{
+            jacobian_cache::{JacobianCache, mirror_positions},
+            solver::DefaultSolver,
+        },
+        kron_ecs::{
+            contract::{PortStamp, PowerPort},
+            plugins::{
+                InverterPriority, PiecewiseDroop, Storage, StorageLimitStatus, StoragePlugin,
+                StorageState,
+            },
+        },
+    };
+    use nalgebra_sparse::{CooMatrix, CscMatrix};
+    use num_complex::Complex64;
+
+    let mut app9241 = load_case_app("cases/pegase9241/data.zip");
+    let mut app118 = load_case_app("cases/IEEE118/data.zip");
+
+    let mut b118 = ExtractedGridBundle::from_world(app118.world_mut(), Some(&[]), None, true).unwrap();
+    let n118_host = b118.grid.n_host;
+    let npq118 = b118.grid.npq;
+    let npv118 = b118.grid.npv;
+    let slack_perm_old = npq118 + npv118;
+
+    let v118_base_host = {
+        let mut tmp = b118.clone().into_host::<DefaultSolver>(QlimControlConfig::default());
+        let r = tmp.solve(&HostSolveOptions {
+            tol: 1e-10,
+            max_iter: 25,
+            ..Default::default()
+        });
+        assert!(r.converged);
+        r.v_host
+    };
+    let s_slack_base = {
+        let cp = b118.grid.y_host.col_offsets();
+        let ri = b118.grid.y_host.row_indices();
+        let yv = b118.grid.y_host.values();
+        let mut i_slack = Complex64::new(0.0, 0.0);
+        for col in 0..n118_host {
+            for p in cp[col]..cp[col + 1] {
+                if ri[p] == slack_perm_old {
+                    i_slack += yv[p] * v118_base_host[col];
+                }
+            }
+        }
+        v118_base_host[slack_perm_old] * i_slack.conj()
+    };
+
+    let b9241 = ExtractedGridBundle::from_world(app9241.world_mut(), Some(&[]), None, true).unwrap();
+    let v9241_base_host = {
+        let mut tmp9 = b9241.clone().into_host::<DefaultSolver>(QlimControlConfig::default());
+        let r = tmp9.solve(&HostSolveOptions {
+            tol: 1e-8,
+            max_iter: 25,
+            ..Default::default()
+        });
+        assert!(r.converged);
+        r.v_host
+    };
+
+    let (p_tie0, p_tie1, p_target_bscale) = {
+        let cp = b9241.grid.y_host.col_offsets();
+        let ri = b9241.grid.y_host.row_indices();
+        let yv = b9241.grid.y_host.values();
+        let npq9 = b9241.grid.npq;
+        let diag_b = |u: usize| -> f64 {
+            for p in cp[u]..cp[u + 1] {
+                if ri[p] == u {
+                    return yv[p].im.abs();
+                }
+            }
+            100.0
+        };
+        let mut found = None;
+        'outer: for u in 0..npq9 {
+            let vu = v9241_base_host[u];
+            if !(0.97..=1.03).contains(&vu.norm()) || diag_b(u) > 40.0 {
+                continue;
+            }
+            for p in cp[u]..cp[u + 1] {
+                let v = ri[p];
+                let bv = diag_b(v);
+                if v != u && v < npq9 && bv <= 40.0 {
+                    let vv = v9241_base_host[v];
+                    if (0.97..=1.03).contains(&vv.norm()) && (vu.arg() - vv.arg()).abs() < 0.05 {
+                        found = Some((u, v, bv.max(1.0)));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        found.unwrap()
+    };
+    let p_target = p_tie1;
+
+    let (c_tie0_new, c_tie1_new, c_bess_bus) = {
+        let cp = b118.grid.y_host.col_offsets();
+        let ri = b118.grid.y_host.row_indices();
+        let mut found = None;
+        'outer118: for u in 0..npq118 {
+            for p in cp[u]..cp[u + 1] {
+                let v = ri[p];
+                if v != u && v < npq118 {
+                    for p2 in cp[v]..cp[v + 1] {
+                        let w = ri[p2];
+                        if w != u && w != v && w < npq118 {
+                            found = Some((u, v, w));
+                            break 'outer118;
+                        }
+                    }
+                }
+            }
+        }
+        found.unwrap()
+    };
+
+    let y_tie1 = Complex64::new(1.0, 0.0) / Complex64::new(0.015, 0.06);
+    let y_tie2 = Complex64::new(1.0, 0.0) / Complex64::new(0.020, 0.08);
+    let c_former_slack = npq118;
+    let sync_rot = Complex64::from_polar(
+        1.0,
+        v9241_base_host[p_tie0].arg() - v118_base_host[c_tie0_new].arg(),
+    );
+
+    let mut old_to_new = vec![0usize; n118_host];
+    for i in 0..npq118 {
+        old_to_new[i] = i;
+    }
+    old_to_new[slack_perm_old] = c_former_slack;
+    for i in npq118..(npq118 + npv118) {
+        old_to_new[i] = i + 1;
+    }
+    let new_npq118 = npq118 + 1;
+    let mut coo = CooMatrix::new(n118_host, n118_host);
+    {
+        let cp = b118.grid.y_host.col_offsets();
+        let ri = b118.grid.y_host.row_indices();
+        let yv = b118.grid.y_host.values();
+        for old_col in 0..n118_host {
+            let nc = old_to_new[old_col];
+            for p in cp[old_col]..cp[old_col + 1] {
+                coo.push(old_to_new[ri[p]], nc, yv[p]);
+            }
+        }
+    }
+    coo.push(c_tie0_new, c_tie0_new, y_tie1);
+    coo.push(c_tie1_new, c_tie1_new, y_tie2);
+    let y_child = CscMatrix::from(&coo);
+    let mirror_child = mirror_positions(&y_child);
+    let j_pat_child = JacobianCache::build_from_permuted(
+        y_child.col_offsets(),
+        y_child.row_indices(),
+        npv118,
+        new_npq118,
+    );
+
+    let mut s_base_child = vec![Complex64::new(0.0, 0.0); n118_host];
+    let mut v_init_child = vec![Complex64::new(1.0, 0.0); n118_host];
+    let mut perm_to_orig_child = vec![0usize; n118_host];
+    for old_i in 0..n118_host {
+        let ni = old_to_new[old_i];
+        s_base_child[ni] = b118.grid.s_base_pu[old_i];
+        v_init_child[ni] = v118_base_host[old_i] * sync_rot;
+        perm_to_orig_child[ni] = b118.grid.perm_to_orig[old_i];
+    }
+    s_base_child[c_former_slack] = s_slack_base;
+    let mut orig_to_perm_child = vec![usize::MAX; b118.grid.n_orig_buses];
+    for (p, &o) in perm_to_orig_child.iter().enumerate() {
+        orig_to_perm_child[o] = p;
+    }
+    for u in &mut b118.terminal_units {
+        u.host_perm_s = old_to_new[u.host_perm_s];
+        u.v_init *= sync_rot;
+    }
+    for pv in &mut b118.meshed_pvs {
+        pv.local.perm_bus = old_to_new[pv.local.perm_bus];
+    }
+
+    b118.grid = HostGrid {
+        n_host: n118_host,
+        npq: new_npq118,
+        npv: npv118,
+        sbase: b118.grid.sbase,
+        y_host: y_child,
+        mirror: mirror_child,
+        j_pat: j_pat_child,
+        s_base_pu: s_base_child.clone(),
+        s_dir_pu: s_base_child,
+        v_init: v_init_child,
+        perm_to_orig: perm_to_orig_child,
+        orig_to_host_perm: orig_to_perm_child,
+        n_orig_buses: b118.grid.n_orig_buses,
+    };
+
+    // Build IEEE 118 child VPP WITH `StoragePlugin` and spawn a 200 MVA / 800 MWh BESS inside IEEE 118!
+    let mut child_builder = b118
+        .into_builder::<DefaultSolver>(QlimControlConfig::default())
+        .add_plugin(StoragePlugin);
+    let mut bess_spec = Storage::from_physical(100.0, 200.0, 800.0, 1.0);
+    bess_spec.priority = InverterPriority::ReactiveFirst;
+    bess_spec.volt_var = Some(PiecewiseDroop::ieee1547_volt_var(
+        0.92, 0.98, 1.02, 1.08, 0.80, 0.80,
+    ));
+    let bess_entity = child_builder
+        .world_mut()
+        .spawn((
+            PowerPort { bus: c_bess_bus },
+            bess_spec,
+            StorageState::with_soc(0.55),
+            PortStamp::default(),
+        ))
+        .id();
+    let child_118_host = child_builder.build();
+
+    // Coordinated 60/40 reactive dispatch pool inside IEEE 118 (`c_tie0_new` & `c_tie1_new`).
+    let mut cyber_cmd = VppCyberCommand::new(
+        p_target,
+        1.02,
+        p_target_bscale,
+        vec![
+            VppCyberMember {
+                child_perm_bus: c_tie0_new,
+                alpha: 0.4,
+                q0_pu: 0.0,
+                q_min_pu: -3.0,
+                q_max_pu: 3.0,
+            },
+            VppCyberMember {
+                child_perm_bus: c_tie1_new,
+                alpha: 0.6,
+                q0_pu: 0.0,
+                q_min_pu: -3.0,
+                q_max_pu: 3.0,
+            },
+        ],
+    );
+    cyber_cmd.enabled = false;
+
+    let ties = vec![
+        VppTieLine {
+            parent_perm_bus: p_tie0,
+            child_perm_bus: c_tie0_new,
+            y_pp: y_tie1,
+            y_pc: -y_tie1,
+            y_cp: -y_tie1,
+            y_cc: y_tie1,
+        },
+        VppTieLine {
+            parent_perm_bus: p_tie1,
+            child_perm_bus: c_tie1_new,
+            y_pp: y_tie2,
+            y_pc: -y_tie2,
+            y_cp: -y_tie2,
+            y_cc: y_tie2,
+        },
+    ];
+
+    let mut parent_builder = b9241
+        .into_builder::<DefaultSolver>(QlimControlConfig::default())
+        .add_plugin(VirtualPowerPlantPlugin::<DefaultSolver>::default());
+    parent_builder
+        .world_mut()
+        .spawn(VirtualPowerPlantMesh::new("ieee118_vpp", child_118_host, ties.clone(), vec![cyber_cmd]));
+    let mut parent_host = parent_builder.build();
+
+    let opts = HostSolveOptions {
+        tol: 1e-8,
+        max_iter: 30,
+        ..Default::default()
+    };
+
+    // Helper to read exact net power delivered from IEEE 118 into PEGASE 9241 (`MW, MVar`),
+    // cyber reactive pool (`MVar`), and internal BESS telemetry (`P_inj_MW, Q_inj_MVar, |S|_MVA, regime`).
+    let inspect = |ph: &mut KronHost<DefaultSolver>| {
+        let vp0 = ph.state().v[p_tie0];
+        let vp1 = ph.state().v[p_tie1];
+        let mut q_vpp = ph.world_mut().query::<&mut VirtualPowerPlantMesh<DefaultSolver>>();
+        let vpp = q_vpp.iter_mut(ph.world_mut()).next().unwrap();
+        let vc0 = vpp.child.state().v[c_tie0_new];
+        let vc1 = vpp.child.state().v[c_tie1_new];
+        // Power injected INTO PEGASE 9241 from IEEE 118 at parent tie buses = `-S_parent_leaving`.
+        let s_in_0 = -(vp0 * (y_tie1 * vp0 - y_tie1 * vc0).conj()) * 100.0;
+        let s_in_1 = -(vp1 * (y_tie2 * vp1 - y_tie2 * vc1).conj()) * 100.0;
+        let s_tot = s_in_0 + s_in_1;
+
+        let q_cyber_mvar: f64 = if vpp.cyber_commands[0].enabled {
+            vpp.cyber_commands[0]
+                .members
+                .iter()
+                .map(|m| m.q_at(vpp.cyber_commands[0].lambda) * 100.0)
+                .sum()
+        } else {
+            0.0
+        };
+        let bst = *vpp.child.world().get::<StorageState>(bess_entity).unwrap();
+        // Generator-sign injection of BESS (`-p_abs_pu * 100`, `-q_abs_pu * 100`).
+        let p_bess_gen = -bst.p_abs_pu * 100.0;
+        let q_bess_gen = -bst.q_abs_pu * 100.0;
+        let s_bess_mva = p_bess_gen.hypot(q_bess_gen);
+        let child_sym = vpp.child.world().resource::<crate::kron_ecs::kernel::MatrixWorkspace<DefaultSolver>>().symbolic_builds;
+        (s_tot.re, s_in_1.im, q_cyber_mvar, p_bess_gen, q_bess_gen, s_bess_mva, bst.limit_status, child_sym)
+    };
+
+    // --- Stage 0: Coupled Standby Equilibrium ---
+    let r0 = parent_host.solve(&opts);
+    assert!(r0.converged);
+    let v0 = r0.v_host[p_target].norm();
+    let (p_tie_0, q_tie_0, q_cyb_0, pb_0, qb_0, sb_0, reg_0, csym_0) = inspect(&mut parent_host);
+
+    // --- Stage 1: PEGASE 9241 Requests +160 MW Active Export + Remote Voltage/Reactive Support (+0.0045 pu) from IEEE 118 ---
+    let v_target_1 = v0 + 0.0045;
+    {
+        let mut q_vpp = parent_host.world_mut().query::<&mut VirtualPowerPlantMesh<DefaultSolver>>();
+        let mut vpp = q_vpp.iter_mut(parent_host.world_mut()).next().unwrap();
+        // Dispatch +160 MW across IEEE 118 AGC generators (`c_former_slack` + `c_tie0_new`).
+        let mut child_grid = vpp.child.world_mut().resource_mut::<HostGrid>();
+        child_grid.s_base_pu[c_former_slack].re += 1.00; // +100 MW
+        child_grid.s_base_pu[c_tie0_new].re += 0.60;     // +60 MW
+    }
+    {
+        let mut pipe = parent_host.world_mut().resource_mut::<VppCommandPipe>();
+        pipe.queue.push(VppCommand::SetCyberSetpoint {
+            vpp_name: "ieee118_vpp".into(),
+            cmd_idx: 0,
+            v_set_pu: v_target_1,
+        });
+        pipe.queue.push(VppCommand::SetCyberEnabled {
+            vpp_name: "ieee118_vpp".into(),
+            cmd_idx: 0,
+            enabled: true,
+        });
+    }
+    let r1 = parent_host.solve(&opts);
+    assert!(r1.converged, "Stage 1 failed: {:?}", r1.error);
+    let v1 = r1.v_host[p_target].norm();
+    let (p_tie_1, q_tie_1, q_cyb_1, pb_1, qb_1, sb_1, reg_1, csym_1) = inspect(&mut parent_host);
+    assert!((v1 - v_target_1).abs() < 1e-7);
+    assert!(p_tie_1 - p_tie_0 > 130.0, "Expected strong active power export into PEGASE 9241");
+
+    // --- Stage 2: Direct Command to IEEE 118's Internal `Storage` BESS (-180 MW, -140 MVar -> 228 MVA > 200 MVA circle!) ---
+    {
+        let mut q_vpp = parent_host.world_mut().query::<&mut VirtualPowerPlantMesh<DefaultSolver>>();
+        let mut vpp = q_vpp.iter_mut(parent_host.world_mut()).next().unwrap();
+        let mut bess = vpp.child.world_mut().get_mut::<Storage>(bess_entity).unwrap();
+        bess.p_set_pu = -1.80; // Discharge +180 MW into grid
+        bess.q_set_pu = -1.40; // Inject +140 MVar capacitive boost (total 228 MVA -> hits 200 MVA circle!)
+    }
+    let r2 = parent_host.solve(&opts);
+    assert!(r2.converged, "Stage 2 (BESS command) failed: {:?}", r2.error);
+    let v2 = r2.v_host[p_target].norm();
+    let (p_tie_2, q_tie_2, q_cyb_2, pb_2, qb_2, sb_2, reg_2, csym_2) = inspect(&mut parent_host);
+    // --- Stage 3: Second Command to BESS (`soc = 0.105` near `soc_min = 0.10` -> ActiveSocLimited!) ---
+    {
+        let mut q_vpp = parent_host.world_mut().query::<&mut VirtualPowerPlantMesh<DefaultSolver>>();
+        let mut vpp = q_vpp.iter_mut(parent_host.world_mut()).next().unwrap();
+        vpp.child.world_mut().get_mut::<StorageState>(bess_entity).unwrap().soc = 0.105;
+    }
+    let r3 = parent_host.solve(&opts);
+    assert!(r3.converged, "Stage 3 (BESS low SoC) failed: {:?}", r3.error);
+    let v3 = r3.v_host[p_target].norm();
+    let (p_tie_3, q_tie_3, q_cyb_3, pb_3, qb_3, sb_3, reg_3, csym_3) = inspect(&mut parent_host);
+
+    println!(
+        "\n=== PEGASE 9241 <-> IEEE 118 VPP <-> 200 MVA Storage BESS Live Hierarchical Dispatch ===\n\
+         Stage 0 (Standby):            it={:>2} {:>6.1}ms | V_9241={:.6} | Tie->9241: P_net={:+7.2} MW, Q_poi={:+7.2} MVar | 118_CyberQ={:+7.2} MVar | BESS: P={:+7.2} MW, Q={:+7.2} MVar, |S|={:6.2} MVA ({:?}) | sym={}/{}\n\
+         Stage 1 (9241 asks 118 P+Q):  it={:>2} {:>6.1}ms | V_9241={:.6} | Tie->9241: P_net={:+7.2} MW, Q_poi={:+7.2} MVar | 118_CyberQ={:+7.2} MVar | BESS: P={:+7.2} MW, Q={:+7.2} MVar, |S|={:6.2} MVA ({:?}) | sym={}/{}\n\
+         Stage 2 (Cmd BESS 180P+140Q): it={:>2} {:>6.1}ms | V_9241={:.6} | Tie->9241: P_net={:+7.2} MW, Q_poi={:+7.2} MVar | 118_CyberQ={:+7.2} MVar | BESS: P={:+7.2} MW, Q={:+7.2} MVar, |S|={:6.2} MVA ({:?}) | sym={}/{}\n\
+         Stage 3 (BESS SoC=10.5% cap): it={:>2} {:>6.1}ms | V_9241={:.6} | Tie->9241: P_net={:+7.2} MW, Q_poi={:+7.2} MVar | 118_CyberQ={:+7.2} MVar | BESS: P={:+7.2} MW, Q={:+7.2} MVar, |S|={:6.2} MVA ({:?}) | sym={}/{}",
+        r0.iterations, r0.elapsed.as_secs_f64() * 1e3, v0, p_tie_0, q_tie_0, q_cyb_0, pb_0, qb_0, sb_0, reg_0, r0.symbolic_builds, csym_0,
+        r1.iterations, r1.elapsed.as_secs_f64() * 1e3, v1, p_tie_1, q_tie_1, q_cyb_1, pb_1, qb_1, sb_1, reg_1, r1.symbolic_builds, csym_1,
+        r2.iterations, r2.elapsed.as_secs_f64() * 1e3, v2, p_tie_2, q_tie_2, q_cyb_2, pb_2, qb_2, sb_2, reg_2, r2.symbolic_builds, csym_2,
+        r3.iterations, r3.elapsed.as_secs_f64() * 1e3, v3, p_tie_3, q_tie_3, q_cyb_3, pb_3, qb_3, sb_3, reg_3, r3.symbolic_builds, csym_3,
+    );
+
+    assert!((v2 - v_target_1).abs() < 1e-7);
+    assert_eq!(reg_2, StorageLimitStatus::ApparentPowerCircle);
+    assert!((sb_2 - 200.0).abs() < 1e-4, "BESS must sit on exact 200 MVA inverter circle, got {sb_2}");
+    assert!(p_tie_2 - p_tie_1 > 110.0, "BESS discharge must surge active export to PEGASE 9241");
+    assert!(q_cyb_3 < q_cyb_1, "At equal active flow (Stage 3 vs Stage 1), BESS +140 MVar relieves IEEE 118 cyber pool");
+    assert!((v3 - v_target_1).abs() < 1e-7);
+    assert_eq!(reg_3, StorageLimitStatus::ActiveSocLimited);
+    assert_eq!(r3.symbolic_builds, 1, "PEGASE 9241 must NEVER rebuild KLU symbolic!");
+    assert_eq!(csym_3, 1, "IEEE 118 child VPP must NEVER rebuild KLU symbolic!");
+}

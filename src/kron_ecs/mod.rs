@@ -39,8 +39,11 @@ pub use plugins::{
     PiecewiseDroop, PoiRvcStarPlugin, PoiRvcStarSpec, PoiRvcStarState, PoiRvcUnitSpec,
     PoiRvcUnitState, QlimControlConfig, RemoteRvcCommand, RemoteRvcCommandPipe, RemoteRvcPlugin,
     RemoteRvcSpec, RemoteRvcState, Storage, StorageEval, StorageLimitStatus, StoragePlugin,
-    StorageState, TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, collect_bus_status,
+    StorageState, TerminalPlantPlugin, TerminalUnitSpec, TerminalUnitState, VscActiveControl,
+    VscCondenseMode, VscConflictError, VscControl, VscConverter, VscDcEnvelope, VscLimitFlags,
+    VscPlugin, VscPriority, VscReactiveControl, VscState, VscValveLimits, collect_bus_status,
     collect_full_voltages, collect_remote_results, evaluate_storage_point,
+    validate_vsc_configuration,
 };
 pub use study::{
     AugmentedBackend, AugmentedInit, AugmentedStudy, AugmentedStudyError, EntityRemoteGroup,
