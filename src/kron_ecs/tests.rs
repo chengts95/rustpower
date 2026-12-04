@@ -2247,3 +2247,615 @@ fn pegase9241_requests_ieee118_pq_then_commands_bess_demo() {
     assert_eq!(r3.symbolic_builds, 1, "PEGASE 9241 must NEVER rebuild KLU symbolic!");
     assert_eq!(csym_3, 1, "IEEE 118 child VPP must NEVER rebuild KLU symbolic!");
 }
+
+#[test]
+fn stage3_vpp_active_interchange_exact_and_per_line() {
+    use crate::basic::solver::DefaultSolver;
+    use crate::qlim::kernels::RemoteMode;
+    use num_complex::Complex64;
+
+    // 6-bus meshed AC system (Parent: p0(0), p1(1), slack(2); Child: c0(0), c1(1), gen(2), 0 slack).
+    // Child bus 2 has strong export surplus (+1.45 pu) so natural flow strongly exports Child -> Parent.
+    let y_line = |r: f64, x: f64| Complex64::new(1.0, 0.0) / Complex64::new(r, x);
+    let y_p01 = y_line(0.02, 0.08);
+    let y_p02 = y_line(0.025, 0.10);
+    let y_p12 = y_line(0.03, 0.12);
+    let y_c01 = y_line(0.02, 0.09);
+    let y_c02 = y_line(0.015, 0.07);
+    let y_c12 = y_line(0.02, 0.08);
+    let y_tie1 = y_line(0.014, 0.060); // stronger tie 0 -> naturally carries higher share
+    let y_tie2 = y_line(0.028, 0.120); // weaker tie 1
+
+    let s_parent = vec![
+        Complex64::new(-0.55, -0.20),
+        Complex64::new(-0.70, -0.35),
+        Complex64::new(0.0, 0.0),
+    ];
+    let s_child = vec![
+        Complex64::new(-0.30, -0.12),
+        Complex64::new(-0.25, -0.14),
+        Complex64::new(1.45, -0.05), // strong exporting generator inside Child A
+    ];
+
+    let h_opts = HostSolveOptions {
+        tol: 1e-11,
+        max_iter: 30,
+        ..Default::default()
+    };
+
+    // Helper: monolithic 6-bus ground-truth solve with optional delta_p on child gen (bus 4) and delta_q.
+    let solve_mono = |n_ties: usize, dp_gen: f64, dq_gen: f64| -> Vec<Complex64> {
+        let mut mono_branches = vec![
+            (5, 0, y_p01),
+            (5, 1, y_p02),
+            (0, 1, y_p12),
+            (2, 3, y_c01),
+            (2, 4, y_c02),
+            (3, 4, y_c12),
+            (0, 2, y_tie1),
+        ];
+        if n_ties == 2 {
+            mono_branches.push((1, 3, y_tie2));
+        }
+        let mut mono_s = vec![
+            s_parent[0],
+            s_parent[1],
+            s_child[0],
+            s_child[1],
+            s_child[2] + Complex64::new(dp_gen, dq_gen),
+            s_parent[2],
+        ];
+        mono_s[5] = Complex64::new(0.0, 0.0);
+        let mono_grid = build_synthetic_host_grid(
+            6,
+            5,
+            0,
+            &mono_branches,
+            &[],
+            mono_s,
+            vec![
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.02, 0.0),
+            ],
+        );
+        let mut host = KronHost::<DefaultSolver>::builder(mono_grid, HostEntityCatalog::default()).build();
+        let rep = host.solve(&h_opts);
+        assert!(rep.converged, "mono ref failed: {:?}", rep.error);
+        rep.v_host
+    };
+
+    let build_vpp_host = |n_ties: usize,
+                          cyber: Vec<VppCyberCommand>,
+                          ic: VppActiveInterchange|
+     -> KronHost<DefaultSolver> {
+        let mut child_shunts = vec![(0, y_tie1)];
+        let mut ties = vec![VppTieLine {
+            parent_perm_bus: 0,
+            child_perm_bus: 0,
+            y_pp: y_tie1,
+            y_pc: -y_tie1,
+            y_cp: -y_tie1,
+            y_cc: y_tie1,
+        }];
+        if n_ties == 2 {
+            child_shunts.push((1, y_tie2));
+            ties.push(VppTieLine {
+                parent_perm_bus: 1,
+                child_perm_bus: 1,
+                y_pp: y_tie2,
+                y_pc: -y_tie2,
+                y_cp: -y_tie2,
+                y_cc: y_tie2,
+            });
+        }
+        let child_grid = build_synthetic_host_grid(
+            3,
+            3,
+            0,
+            &[(0, 1, y_c01), (0, 2, y_c02), (1, 2, y_c12)],
+            &child_shunts,
+            s_child.clone(),
+            vec![Complex64::new(1.0, 0.0); 3],
+        );
+        let child_host = KronHost::<DefaultSolver>::builder(child_grid, HostEntityCatalog::default()).build();
+        let parent_grid = build_synthetic_host_grid(
+            3,
+            2,
+            0,
+            &[(2, 0, y_p01), (2, 1, y_p02), (0, 1, y_p12)],
+            &[],
+            s_parent.clone(),
+            vec![
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(1.02, 0.0),
+            ],
+        );
+        let mut parent_b = KronHost::<DefaultSolver>::builder(parent_grid, HostEntityCatalog::default())
+            .insert_resource(QlimControlConfig::default())
+            .add_plugin(VirtualPowerPlantPlugin::<DefaultSolver>::default());
+        parent_b.world_mut().spawn(
+            VirtualPowerPlantMesh::new("vpp_a", child_host, ties, cyber).with_active_interchange(ic),
+        );
+        parent_b.build()
+    };
+
+    let read_vpp = |host: &mut KronHost<DefaultSolver>| {
+        let mut q = host.world_mut().query::<&VirtualPowerPlantMesh<DefaultSolver>>();
+        let vpp = q.iter(host.world()).next().unwrap();
+        let flows = vpp.tie_export_flows_pu();
+        let ic = &vpp.active_interchanges[0];
+        let dp = ic.total_dispatch_delta_pu();
+        let dq = vpp
+            .cyber_commands
+            .first()
+            .map_or(0.0, |c| c.members.iter().map(|m| m.q_at(c.lambda)).sum());
+        (
+            vpp.child.state().v.clone(),
+            flows,
+            ic.mode(),
+            ic.active_tie(),
+            ic.lambda,
+            dp,
+            dq,
+        )
+    };
+
+    // --- 1. b = 1: Unconstrained -> Active Export Cap -> Exhausted Headroom -> Simultaneous P-cap + Q-cyber ---
+    let member_full = vec![VppActiveMember {
+        child_perm_bus: 2,
+        alpha: 1.0,
+        dp_min_pu: -1.45,
+        dp_max_pu: 0.50,
+    }];
+    let mut host1 = build_vpp_host(1, vec![], VppActiveInterchange::export_cap(5.0, member_full.clone()));
+    let r_uncon = host1.solve(&h_opts);
+    assert!(r_uncon.converged, "b=1 uncon failed: {:?}", r_uncon.error);
+    assert_eq!(r_uncon.k_max, 0, "b=1 localized VppActiveInterchange must emit ZERO parent Schur ports!");
+    let (cv_u, fl_u, mode_u, _, lam_u, dp_u, _) = read_vpp(&mut host1);
+    assert_eq!(mode_u, RemoteMode::AtMax);
+    assert!(lam_u.abs() < 1e-12 && dp_u.abs() < 1e-12);
+    let p_nat_1 = fl_u[0].re;
+    assert!(p_nat_1 > 0.70, "expected strong natural export, got {p_nat_1}");
+    let mono_u = solve_mono(1, 0.0, 0.0);
+    let v_rec_u = [r_uncon.v_host[0], r_uncon.v_host[1], cv_u[0], cv_u[1], cv_u[2], r_uncon.v_host[2]];
+    let dv_u = mono_u.iter().zip(v_rec_u.iter()).map(|(a, b)| (a - b).norm()).fold(0.0_f64, f64::max);
+    assert!(dv_u < 1e-11, "b=1 uncon mismatch {dv_u:.3e}");
+
+    // Live tighten cap to 0.40 pu via VppCommandPipe -> ZERO parent KLU symbolic rebuilds!
+    host1.world_mut().resource_mut::<VppCommandPipe>().queue.push(
+        VppCommand::SetInterchangeTarget {
+            vpp_name: "vpp_a".into(),
+            idx: 0,
+            target: VppInterchangeTarget::TotalInterface { p_limit_pu: 0.40 },
+        },
+    );
+    let r_cap1 = host1.solve(&h_opts);
+    assert!(r_cap1.converged, "b=1 cap failed: {:?}", r_cap1.error);
+    assert_eq!(r_cap1.symbolic_builds, 1);
+    assert_eq!(r_cap1.k_max, 0, "100%-localized b=1 export cap must emit ZERO parent Schur ports!");
+    let (cv_c1, fl_c1, mode_c1, _, _, dp_c1, _) = read_vpp(&mut host1);
+    assert_eq!(mode_c1, RemoteMode::Regulating);
+    assert!((fl_c1[0].re - 0.40).abs() < 1e-11, "expected P_tie=0.40, got {}", fl_c1[0].re);
+    assert!(dp_c1 < -0.35, "expected curtailment in Child A, got {dp_c1}");
+    let mono_c1 = solve_mono(1, dp_c1, 0.0);
+    let v_rec_c1 = [r_cap1.v_host[0], r_cap1.v_host[1], cv_c1[0], cv_c1[1], cv_c1[2], r_cap1.v_host[2]];
+    let dv_c1 = mono_c1.iter().zip(v_rec_c1.iter()).map(|(a, b)| (a - b).norm()).fold(0.0_f64, f64::max);
+    assert!(dv_c1 < 1e-11, "b=1 capped mismatch vs mono {dv_c1:.3e}");
+
+    // Simultaneous P-export cap (0.40 pu) + Q-cyber voltage control (V_parent[0] = 1.015 pu) on b=1!
+    let mut host_pq = build_vpp_host(
+        1,
+        vec![VppCyberCommand::new(
+            0,
+            1.015,
+            15.0,
+            vec![VppCyberMember {
+                child_perm_bus: 2,
+                alpha: 1.0,
+                q0_pu: 0.0,
+                q_min_pu: -2.0,
+                q_max_pu: 2.0,
+            }],
+        )],
+        VppActiveInterchange::export_cap(0.40, member_full.clone()),
+    );
+    let r_pq = host_pq.solve(&h_opts);
+    assert!(r_pq.converged, "b=1 P+Q dual control failed: {:?}", r_pq.error);
+    assert_eq!(r_pq.k_max, 1, "Only remote Q-cyber should emit 1 parent Schur port; P-cap is 100% local!");
+    let (cv_pq, fl_pq, mode_pq, _, _, dp_pq, dq_pq) = read_vpp(&mut host_pq);
+    assert_eq!(mode_pq, RemoteMode::Regulating);
+    assert!((fl_pq[0].re - 0.40).abs() < 1e-10);
+    assert!((r_pq.v_host[0].norm() - 1.015).abs() < 1e-10);
+    let mono_pq = solve_mono(1, dp_pq, dq_pq);
+    let v_rec_pq = [r_pq.v_host[0], r_pq.v_host[1], cv_pq[0], cv_pq[1], cv_pq[2], r_pq.v_host[2]];
+    let dv_pq = mono_pq.iter().zip(v_rec_pq.iter()).map(|(a, b)| (a - b).norm()).fold(0.0_f64, f64::max);
+    assert!(dv_pq < 1e-10, "b=1 P+Q mismatch {dv_pq:.3e}");
+
+    // Exhausted curtailment headroom (`dp_min = -0.15 pu`, cap = 0.20 pu unreachable -> AtMin).
+    let mut host_sat = build_vpp_host(
+        1,
+        vec![],
+        VppActiveInterchange::export_cap(
+            0.20,
+            vec![VppActiveMember {
+                child_perm_bus: 2,
+                alpha: 1.0,
+                dp_min_pu: -0.15,
+                dp_max_pu: 0.0,
+            }],
+        ),
+    );
+    let r_sat = host_sat.solve(&h_opts);
+    assert!(r_sat.converged, "headroom exhausted case failed: {:?}", r_sat.error);
+    assert_eq!(r_sat.k_max, 0, "b=1 saturated AtMin must emit ZERO parent Schur ports!");
+    let (_, fl_sat, mode_sat, _, lam_sat, dp_sat, _) = read_vpp(&mut host_sat);
+    assert_eq!(mode_sat, RemoteMode::AtMin);
+    assert!((lam_sat + 0.15).abs() < 1e-12 && (dp_sat + 0.15).abs() < 1e-12);
+    assert!(fl_sat[0].re > 0.20);
+
+    // --- 2. b = 2: Total Interface Cap + Per-Line Thermal Cap (PerLineMax) ---
+    let mut host2 = build_vpp_host(2, vec![], VppActiveInterchange::export_cap(0.45, member_full));
+    let r_tot2 = host2.solve(&h_opts);
+    assert!(r_tot2.converged, "b=2 total cap failed: {:?}", r_tot2.error);
+    assert_eq!(r_tot2.k_max, 4, "b=2 localized P-cap adds ZERO extra Schur ports beyond the 4 off-diag tie ports!");
+    let (cv_t2, fl_t2, mode_t2, _, _, dp_t2, _) = read_vpp(&mut host2);
+    assert_eq!(mode_t2, RemoteMode::Regulating);
+    let p_sum2 = fl_t2[0].re + fl_t2[1].re;
+    assert!((p_sum2 - 0.45).abs() < 1e-11, "b=2 total sum expected 0.45, got {p_sum2}");
+    let mono_t2 = solve_mono(2, dp_t2, 0.0);
+    let v_rec_t2 = [r_tot2.v_host[0], r_tot2.v_host[1], cv_t2[0], cv_t2[1], cv_t2[2], r_tot2.v_host[2]];
+    let dv_t2 = mono_t2.iter().zip(v_rec_t2.iter()).map(|(a, b)| (a - b).norm()).fold(0.0_f64, f64::max);
+    assert!(dv_t2 < 1e-11, "b=2 total cap mismatch {dv_t2:.3e}");
+
+    // Live switch to PerLineMax: Tie 0 capped at 0.20 pu, Tie 1 capped at 0.35 pu -> Tie 0 binds!
+    host2.world_mut().resource_mut::<VppCommandPipe>().queue.push(
+        VppCommand::SetInterchangeTarget {
+            vpp_name: "vpp_a".into(),
+            idx: 0,
+            target: VppInterchangeTarget::PerLineMax {
+                p_max_pu: vec![0.20, 0.35],
+            },
+        },
+    );
+    let r_pl2 = host2.solve(&h_opts);
+    assert!(r_pl2.converged, "b=2 PerLineMax failed: {:?}", r_pl2.error);
+    assert_eq!(r_pl2.symbolic_builds, 1, "PerLineMax switch must NEVER rebuild parent KLU!");
+    assert_eq!(r_pl2.k_max, 4, "b=2 PerLineMax adds ZERO extra Schur ports beyond the 4 off-diag tie ports!");
+    let (cv_pl2, fl_pl2, mode_pl2, r_star, _, dp_pl2, _) = read_vpp(&mut host2);
+    assert_eq!(mode_pl2, RemoteMode::Regulating);
+    assert_eq!(r_star, 0, "Tie 0 should be the active bottleneck");
+    assert!((fl_pl2[0].re - 0.20).abs() < 1e-11, "Tie 0 expected 0.20, got {}", fl_pl2[0].re);
+    assert!(fl_pl2[1].re < 0.35, "Tie 1 must remain strictly under 0.35, got {}", fl_pl2[1].re);
+    let mono_pl2 = solve_mono(2, dp_pl2, 0.0);
+    let v_rec_pl2 = [r_pl2.v_host[0], r_pl2.v_host[1], cv_pl2[0], cv_pl2[1], cv_pl2[2], r_pl2.v_host[2]];
+    let dv_pl2 = mono_pl2.iter().zip(v_rec_pl2.iter()).map(|(a, b)| (a - b).norm()).fold(0.0_f64, f64::max);
+    assert!(dv_pl2 < 1e-11, "b=2 PerLineMax mismatch {dv_pl2:.3e}");
+
+    println!(
+        "[Stage 3 VPP ActiveInterchange 6-bus (100% Localized)]\n  \
+         b=1 uncon: P_nat={:.4} dv={dv_u:.2e} parent_k={} | cap=0.40: it={} P={:.6} dP={:+.4} dv={dv_c1:.2e} parent_k={}\n  \
+         b=1 P+Q:   it={} P={:.6} V_p0={:.6} dv={dv_pq:.2e} parent_k={} | sat(AtMin): it={} P={:.4} dP={:+.4} parent_k={}\n  \
+         b=2 total: it={} P_sum={:.6} ({:.4}+{:.4}) dv={dv_t2:.2e} parent_k={}\n  \
+         b=2 perLn: it={} tie0={:.6}<=0.20 tie1={:.6}<=0.35 (active={r_star}) dv={dv_pl2:.2e} parent_k={} sym={}",
+        p_nat_1,
+        r_uncon.k_max,
+        r_cap1.iterations,
+        fl_c1[0].re,
+        dp_c1,
+        r_cap1.k_max,
+        r_pq.iterations,
+        fl_pq[0].re,
+        r_pq.v_host[0].norm(),
+        r_pq.k_max,
+        r_sat.iterations,
+        fl_sat[0].re,
+        dp_sat,
+        r_sat.k_max,
+        r_tot2.iterations,
+        p_sum2,
+        fl_t2[0].re,
+        fl_t2[1].re,
+        r_tot2.k_max,
+        r_pl2.iterations,
+        fl_pl2[0].re,
+        fl_pl2[1].re,
+        r_pl2.k_max,
+        r_pl2.symbolic_builds,
+    );
+}
+
+#[test]
+fn stage3_dual_ieee118_interchange_cap() {
+    use crate::basic::jacobian_cache::{JacobianCache, mirror_positions};
+    use crate::basic::solver::DefaultSolver;
+    use crate::qlim::kernels::RemoteMode;
+    use nalgebra_sparse::{CooMatrix, CscMatrix};
+    use num_complex::Complex64;
+
+    // Interconnect two full IEEE 118-bus grids with ALL internal generator Q-limits active:
+    //   Child  = Exporting Region A (IEEE 118, zero slack, +300 MW surplus on AGC pool)
+    //   Parent = Importing Region B (IEEE 118, Bus 69 slack, +300 MW import load)
+    let mut app_a = load_case_app("cases/IEEE118/data.zip");
+    let mut app_b = load_case_app("cases/IEEE118/data.zip");
+    let bundle_a_template = ExtractedGridBundle::from_world(app_a.world_mut(), Some(&[]), None, true).unwrap();
+    let bundle_b_template = ExtractedGridBundle::from_world(app_b.world_mut(), Some(&[]), None, true).unwrap();
+
+    let base_opts = HostSolveOptions {
+        tol: 1e-9,
+        max_iter: 30,
+        ..Default::default()
+    };
+
+    // Standalone baseline solve to obtain exact balanced slack power & synchronized angles.
+    let mut base_host = bundle_a_template
+        .clone()
+        .into_host::<DefaultSolver>(QlimControlConfig::default());
+    let base_rep = base_host.solve(&base_opts);
+    assert!(base_rep.converged, "IEEE 118 standalone failed: {:?}", base_rep.error);
+    let slack_perm_old = bundle_a_template.grid.n_active();
+    let s_slack_base = base_host.state().s_calc_total[slack_perm_old];
+    let v118_base = base_rep.v_host.clone();
+
+    let n118 = bundle_a_template.grid.n_host;
+    let npq118 = bundle_a_template.grid.npq;
+    let npv118 = bundle_a_template.grid.npv;
+
+    // Pick two adjacent PQ boundary buses in IEEE 118 for clean tie-line attachment.
+    let (tie_bus_0, tie_bus_1) = {
+        let cp = bundle_a_template.grid.y_host.col_offsets();
+        let ri = bundle_a_template.grid.y_host.row_indices();
+        let mut pair = None;
+        'find: for u in 0..npq118 {
+            for p in cp[u]..cp[u + 1] {
+                let v = ri[p];
+                if v != u && v < npq118 {
+                    pair = Some((u, v));
+                    break 'find;
+                }
+            }
+        }
+        pair.unwrap()
+    };
+
+    let y_tie_a = Complex64::new(1.0, 0.0) / Complex64::new(0.010, 0.050); // lower-Z tie 0
+    let y_tie_b = Complex64::new(1.0, 0.0) / Complex64::new(0.018, 0.090); // higher-Z tie 1
+
+    let build_dual_118 = |n_ties: usize, ic: VppActiveInterchange| -> KronHost<DefaultSolver> {
+        let mut ba = bundle_a_template.clone();
+        let mut bb = bundle_b_template.clone();
+
+        // Demote Child A's slack into a PQ bus at index `npq118` (zero-slack synchronous subdomain).
+        let c_former_slack = npq118;
+        let mut old_to_new = vec![0usize; n118];
+        for i in 0..npq118 {
+            old_to_new[i] = i;
+        }
+        old_to_new[slack_perm_old] = c_former_slack;
+        for i in npq118..(npq118 + npv118) {
+            old_to_new[i] = i + 1;
+        }
+        let new_npq = npq118 + 1;
+
+        let mut coo = CooMatrix::new(n118, n118);
+        {
+            let cp = ba.grid.y_host.col_offsets();
+            let ri = ba.grid.y_host.row_indices();
+            let yv = ba.grid.y_host.values();
+            for old_col in 0..n118 {
+                let nc = old_to_new[old_col];
+                for p in cp[old_col]..cp[old_col + 1] {
+                    coo.push(old_to_new[ri[p]], nc, yv[p]);
+                }
+            }
+        }
+        coo.push(tie_bus_0, tie_bus_0, y_tie_a);
+        if n_ties == 2 {
+            coo.push(tie_bus_1, tie_bus_1, y_tie_b);
+        }
+        let y_child = CscMatrix::from(&coo);
+        let mirror_child = mirror_positions(&y_child);
+        let j_pat_child = JacobianCache::build_from_permuted(
+            y_child.col_offsets(),
+            y_child.row_indices(),
+            npv118,
+            new_npq,
+        );
+
+        let mut s_base_child = vec![Complex64::new(0.0, 0.0); n118];
+        let mut v_init_child = vec![Complex64::new(1.0, 0.0); n118];
+        let mut perm_to_orig_child = vec![0usize; n118];
+        for old_i in 0..n118 {
+            let ni = old_to_new[old_i];
+            s_base_child[ni] = ba.grid.s_base_pu[old_i];
+            v_init_child[ni] = v118_base[old_i];
+            perm_to_orig_child[ni] = ba.grid.perm_to_orig[old_i];
+        }
+        s_base_child[c_former_slack] = s_slack_base;
+
+        // Add +300 MW export surplus in Region A (200 MW on former slack + 100 MW on tie_bus_0),
+        // and +300 MW import load on Region B's tie_bus_0 so natural transfer is ~300 MW.
+        s_base_child[c_former_slack].re += 2.00;
+        s_base_child[tie_bus_0].re += 1.00;
+        bb.grid.s_base_pu[tie_bus_0].re -= 3.00;
+        bb.grid.s_dir_pu = bb.grid.s_base_pu.clone();
+
+        let mut orig_to_perm_child = vec![usize::MAX; ba.grid.n_orig_buses];
+        for (p, &o) in perm_to_orig_child.iter().enumerate() {
+            orig_to_perm_child[o] = p;
+        }
+        for u in &mut ba.terminal_units {
+            u.host_perm_s = old_to_new[u.host_perm_s];
+        }
+        for pv in &mut ba.meshed_pvs {
+            pv.local.perm_bus = old_to_new[pv.local.perm_bus];
+        }
+
+        ba.grid = HostGrid {
+            n_host: n118,
+            npq: new_npq,
+            npv: npv118,
+            sbase: ba.grid.sbase,
+            y_host: y_child,
+            mirror: mirror_child,
+            j_pat: j_pat_child,
+            s_base_pu: s_base_child.clone(),
+            s_dir_pu: s_base_child,
+            v_init: v_init_child,
+            perm_to_orig: perm_to_orig_child,
+            orig_to_host_perm: orig_to_perm_child,
+            n_orig_buses: ba.grid.n_orig_buses,
+        };
+        let child_host = ba.into_host::<DefaultSolver>(QlimControlConfig::default());
+
+        let mut ties = vec![VppTieLine {
+            parent_perm_bus: tie_bus_0,
+            child_perm_bus: tie_bus_0,
+            y_pp: y_tie_a,
+            y_pc: -y_tie_a,
+            y_cp: -y_tie_a,
+            y_cc: y_tie_a,
+        }];
+        if n_ties == 2 {
+            ties.push(VppTieLine {
+                parent_perm_bus: tie_bus_1,
+                child_perm_bus: tie_bus_1,
+                y_pp: y_tie_b,
+                y_pc: -y_tie_b,
+                y_cp: -y_tie_b,
+                y_cc: y_tie_b,
+            });
+        }
+
+        let mut parent_b = bb
+            .into_builder::<DefaultSolver>(QlimControlConfig::default())
+            .add_plugin(VirtualPowerPlantPlugin::<DefaultSolver>::default());
+        parent_b.world_mut().spawn(
+            VirtualPowerPlantMesh::new("region_a_118", child_host, ties, vec![])
+                .with_active_interchange(ic),
+        );
+        parent_b.build()
+    };
+
+    let c_former_slack = npq118;
+    // 2-unit AGC participation pool inside Region A (67% on former slack, 33% on tie_bus_0).
+    let agc_pool = vec![
+        VppActiveMember {
+            child_perm_bus: c_former_slack,
+            alpha: 2.0,
+            dp_min_pu: -3.50,
+            dp_max_pu: 2.00,
+        },
+        VppActiveMember {
+            child_perm_bus: tie_bus_0,
+            alpha: 1.0,
+            dp_min_pu: -1.50,
+            dp_max_pu: 1.00,
+        },
+    ];
+
+    let inspect_118 = |host: &mut KronHost<DefaultSolver>| {
+        let mut q = host.world_mut().query::<&VirtualPowerPlantMesh<DefaultSolver>>();
+        let vpp = q.iter(host.world()).next().unwrap();
+        let flows_mw: Vec<f64> = vpp.tie_export_flows_pu().iter().map(|s| s.re * 100.0).collect();
+        let ic = &vpp.active_interchanges[0];
+        let csym = vpp
+            .child
+            .world()
+            .resource::<crate::kron_ecs::kernel::MatrixWorkspace<DefaultSolver>>()
+            .symbolic_builds;
+        (
+            flows_mw,
+            ic.mode(),
+            ic.active_tie(),
+            ic.total_dispatch_delta_pu() * 100.0,
+            csym,
+        )
+    };
+
+    // --- Case 1: b = 1 Single Tie-Line (Unconstrained -> 150 MW Cap -> 220 MW Live Retarget) ---
+    let mut dual1 = build_dual_118(1, VppActiveInterchange::export_cap(5.0, agc_pool.clone()));
+    let r1_u = dual1.solve(&base_opts);
+    assert!(r1_u.converged, "Dual-118 b=1 uncon failed: {:?}", r1_u.error);
+    let (fl1_u, mode1_u, _, dp1_u, csym1_u) = inspect_118(&mut dual1);
+    assert_eq!(mode1_u, RemoteMode::AtMax);
+    assert!(fl1_u[0] > 250.0, "expected >250 MW natural export, got {:.2}", fl1_u[0]);
+
+    dual1.world_mut().resource_mut::<VppCommandPipe>().queue.push(
+        VppCommand::SetInterchangeTarget {
+            vpp_name: "region_a_118".into(),
+            idx: 0,
+            target: VppInterchangeTarget::TotalInterface { p_limit_pu: 1.50 }, // 150 MW cap
+        },
+    );
+    let r1_c = dual1.solve(&base_opts);
+    assert!(r1_c.converged, "Dual-118 b=1 150MW cap failed: {:?}", r1_c.error);
+    let (fl1_c, mode1_c, _, dp1_c, csym1_c) = inspect_118(&mut dual1);
+    assert_eq!(mode1_c, RemoteMode::Regulating);
+    assert!((fl1_c[0] - 150.0).abs() < 1e-6, "b=1 expected 150.0 MW, got {:.6}", fl1_c[0]);
+    assert_eq!(r1_c.symbolic_builds, 1);
+    assert_eq!(csym1_c, 1);
+
+    // --- Case 2: b = 2 Parallel AC Tie-Lines (Total 180 MW Cap -> Per-Line [100, 150] MW Cap) ---
+    let mut dual2 = build_dual_118(2, VppActiveInterchange::export_cap(5.0, agc_pool));
+    let r2_u = dual2.solve(&base_opts);
+    assert!(r2_u.converged, "Dual-118 b=2 uncon failed: {:?}", r2_u.error);
+    let (fl2_u, mode2_u, _, _, _) = inspect_118(&mut dual2);
+    assert_eq!(mode2_u, RemoteMode::AtMax);
+    let sum2_u = fl2_u[0] + fl2_u[1];
+    assert!(sum2_u > 260.0, "expected >260 MW total natural export, got {sum2_u:.2}");
+
+    // Mode 1: Total Interface Cap = 180 MW
+    dual2.world_mut().resource_mut::<VppCommandPipe>().queue.push(
+        VppCommand::SetInterchangeTarget {
+            vpp_name: "region_a_118".into(),
+            idx: 0,
+            target: VppInterchangeTarget::TotalInterface { p_limit_pu: 1.80 },
+        },
+    );
+    let r2_tot = dual2.solve(&base_opts);
+    assert!(r2_tot.converged, "Dual-118 b=2 total cap failed: {:?}", r2_tot.error);
+    let (fl2_tot, mode2_tot, _, dp2_tot, csym2_tot) = inspect_118(&mut dual2);
+    assert_eq!(mode2_tot, RemoteMode::Regulating);
+    assert!(((fl2_tot[0] + fl2_tot[1]) - 180.0).abs() < 1e-6);
+    assert_eq!(r2_tot.symbolic_builds, 1);
+    assert_eq!(csym2_tot, 1);
+
+    // Mode 2: Per-Line Thermal Cap = [100 MW, 150 MW] -> Tie 0 binds at 100.000 MW, Tie 1 < 150 MW!
+    dual2.world_mut().resource_mut::<VppCommandPipe>().queue.push(
+        VppCommand::SetInterchangeTarget {
+            vpp_name: "region_a_118".into(),
+            idx: 0,
+            target: VppInterchangeTarget::PerLineMax {
+                p_max_pu: vec![1.00, 1.50],
+            },
+        },
+    );
+    let r2_pl = dual2.solve(&base_opts);
+    assert!(r2_pl.converged, "Dual-118 b=2 PerLineMax failed: {:?}", r2_pl.error);
+    let (fl2_pl, mode2_pl, r_star2, dp2_pl, csym2_pl) = inspect_118(&mut dual2);
+    assert_eq!(mode2_pl, RemoteMode::Regulating);
+    assert_eq!(r_star2, 0);
+    assert!((fl2_pl[0] - 100.0).abs() < 1e-6, "Tie 0 expected 100.0 MW, got {:.6}", fl2_pl[0]);
+    assert!(fl2_pl[1] < 150.0, "Tie 1 must stay < 150 MW, got {:.6}", fl2_pl[1]);
+    assert_eq!(r2_pl.symbolic_builds, 1);
+    assert_eq!(csym2_pl, 1);
+
+    println!(
+        "\n=== Dual IEEE 118 (Exporting Region A -> Importing Region B, Full Q-Limits) ===\n  \
+         b=1 Unconstrained:     it={:>2} {:>5.2}ms | Tie0={:6.2} MW | dP_A={:+7.2} MW | sym={}/{}\n  \
+         b=1 Cap 150 MW:        it={:>2} {:>5.2}ms | Tie0={:6.2} MW | dP_A={:+7.2} MW | sym={}/{}\n  \
+         b=2 Unconstrained:     it={:>2} {:>5.2}ms | Sum={:6.2} MW ({:6.2} + {:6.2}) | sym={}\n  \
+         b=2 Interface 180 MW:  it={:>2} {:>5.2}ms | Sum={:6.2} MW ({:6.2} + {:6.2}) | dP_A={:+7.2} MW | sym={}/{}\n  \
+         b=2 PerLine [100,150]: it={:>2} {:>5.2}ms | Tie0={:6.2}<=100, Tie1={:6.2}<=150 (active={r_star2}) | dP_A={:+7.2} MW | sym={}/{}",
+        r1_u.iterations, r1_u.elapsed.as_secs_f64() * 1e3, fl1_u[0], dp1_u, r1_u.symbolic_builds, csym1_u,
+        r1_c.iterations, r1_c.elapsed.as_secs_f64() * 1e3, fl1_c[0], dp1_c, r1_c.symbolic_builds, csym1_c,
+        r2_u.iterations, r2_u.elapsed.as_secs_f64() * 1e3, sum2_u, fl2_u[0], fl2_u[1], r2_u.symbolic_builds,
+        r2_tot.iterations, r2_tot.elapsed.as_secs_f64() * 1e3, fl2_tot[0] + fl2_tot[1], fl2_tot[0], fl2_tot[1], dp2_tot, r2_tot.symbolic_builds, csym2_tot,
+        r2_pl.iterations, r2_pl.elapsed.as_secs_f64() * 1e3, fl2_pl[0], fl2_pl[1], dp2_pl, r2_pl.symbolic_builds, csym2_pl,
+    );
+}

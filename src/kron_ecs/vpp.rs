@@ -111,10 +111,12 @@ struct VppScratch {
     sol_u: DenseCols,
     /// Condensed tie-line stiffness blocks `Delta J_{Gamma, Gamma}`.
     dj_ties: CondensedTieBlocks,
-    /// Projected cyber columns `U_tilde[tie_r, cmd_j] = [u_P, u_Q]` (`n_ties x n_cyber`).
+    /// Projected Q-cyber columns `U_tilde[tie_r, cmd_j] = [u_P, u_Q]` (`n_ties x n_cyber`).
     u_cyber_ties: Vec<[f64; 2]>,
-    /// Active cyber border handles allocated in parent's `BorderTable`.
+    /// Active Q-cyber border handles allocated in parent's `BorderTable`.
     cyber_handles: Vec<Option<BorderHandle>>,
+    /// Localized P-interchange border handles allocated in child's own `BorderTable`.
+    child_interchange_handles: Vec<Option<BorderHandle>>,
     /// Recovered child host & border increments cached between `ComputeDamping` and `ApplyUpdates`.
     recovered_dx: Vec<f64>,
     recovered_du: Vec<f64>,
@@ -236,6 +238,237 @@ impl VppCyberCommand {
     }
 }
 
+/// One participating internal active-power actuator (area swing generator, AGC group,
+/// renewable curtailment, or BESS) inside a [`VirtualPowerPlantMesh`].
+///
+/// Injects incremental active power `dp_at(lam) = clip(alpha * lam, dp_min_pu, dp_max_pu)`
+/// on top of `child.grid.s_base_pu[child_perm_bus]`.
+#[derive(Clone, Copy, Debug)]
+pub struct VppActiveMember {
+    pub child_perm_bus: usize,
+    pub alpha: f64,
+    /// Minimum incremental active power (p.u., typically `<= 0.0`, e.g., downward curtailment).
+    pub dp_min_pu: f64,
+    /// Maximum incremental active power (p.u., typically `>= 0.0`, e.g., upward reserve headroom).
+    pub dp_max_pu: f64,
+}
+
+impl VppActiveMember {
+    #[inline]
+    pub fn dp_at(&self, lam: f64) -> f64 {
+        (self.alpha * lam).clamp(self.dp_min_pu, self.dp_max_pu)
+    }
+
+    #[inline]
+    pub fn is_unsaturated(&self, lam: f64, eps: f64) -> bool {
+        let raw = self.alpha * lam;
+        raw > self.dp_min_pu + eps && raw < self.dp_max_pu - eps
+    }
+}
+
+/// Which tie-line active-power quantity (measured as receiving-end export from child to parent,
+/// `P_export,r = -Re(s_s[r])`) is regulated or capped.
+#[derive(Clone, Debug)]
+pub enum VppInterchangeTarget {
+    /// Total active power exported across all `b` tie-lines: `sum_r P_export,r` vs `p_limit_pu`.
+    TotalInterface { p_limit_pu: f64 },
+    /// Per-line upper limit across `b` tie-lines: `max_r (P_export,r - p_max_pu[r]) <= 0`.
+    PerLineMax { p_max_pu: Vec<f64> },
+}
+
+/// One-sided vs two-sided complementarity clamping mode for [`VppActiveInterchange`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VppInterchangeKind {
+    /// One-sided export transfer cap (`P <= P_max`): `lambda <= 0.0` (curtails only when overloaded).
+    ExportCap,
+    /// Fixed area interchange schedule (`P == P_sched`): `lambda in [lambda_min, lambda_max]`.
+    FixedSchedule,
+    /// One-sided import transfer cap (`P >= P_min`): `lambda >= 0.0` (boosts child gen only when under-limit).
+    ImportCap,
+}
+
+/// Active-power twin of [`VppCyberCommand`]: Area Interchange Control / Tie-Line Transfer Cap.
+///
+/// Pairs 1 internal scalar dispatch/curtailment variable `lambda_P` inside the child VPP with
+/// 1 Box-MCP border equation on the tie-line export flow(s) in the parent's `BorderTable`.
+#[derive(Clone, Debug)]
+pub struct VppActiveInterchange {
+    pub enabled: bool,
+    pub target: VppInterchangeTarget,
+    pub kind: VppInterchangeKind,
+    pub gamma: f64,
+    pub lambda_min: f64,
+    pub lambda_max: f64,
+    pub lambda: f64,
+    pub(crate) mode: RemoteMode,
+    pub(crate) active_tie: usize,
+    pub members: Vec<VppActiveMember>,
+}
+
+impl VppActiveInterchange {
+    /// Create a general active-power interchange controller.
+    pub fn new(
+        target: VppInterchangeTarget,
+        kind: VppInterchangeKind,
+        mut members: Vec<VppActiveMember>,
+    ) -> Self {
+        let alpha_sum: f64 = members.iter().map(|m| m.alpha).sum();
+        assert!(alpha_sum > 0.0, "VppActiveInterchange requires positive total alpha");
+        let mut lambda_min = f64::INFINITY;
+        let mut lambda_max = f64::NEG_INFINITY;
+        for m in &mut members {
+            m.alpha /= alpha_sum;
+            assert!(
+                m.dp_min_pu <= m.dp_max_pu,
+                "VppActiveMember requires dp_min_pu <= dp_max_pu"
+            );
+            if m.dp_min_pu.is_finite() {
+                lambda_min = lambda_min.min(m.dp_min_pu / m.alpha);
+            } else {
+                lambda_min = f64::NEG_INFINITY;
+            }
+            if m.dp_max_pu.is_finite() {
+                lambda_max = lambda_max.max(m.dp_max_pu / m.alpha);
+            } else {
+                lambda_max = f64::INFINITY;
+            }
+        }
+        match kind {
+            VppInterchangeKind::ExportCap => {
+                lambda_max = lambda_max.min(0.0);
+            }
+            VppInterchangeKind::ImportCap => {
+                lambda_min = lambda_min.max(0.0);
+            }
+            VppInterchangeKind::FixedSchedule => {}
+        }
+        let mut ic = Self {
+            enabled: true,
+            target,
+            kind,
+            gamma: 1.0,
+            lambda_min,
+            lambda_max,
+            lambda: 0.0,
+            mode: RemoteMode::Regulating,
+            active_tie: 0,
+            members,
+        };
+        ic.reset();
+        ic
+    }
+
+    /// One-sided total interface export cap: `sum_r P_export,r <= p_max_pu`.
+    pub fn export_cap(p_max_pu: f64, members: Vec<VppActiveMember>) -> Self {
+        Self::new(
+            VppInterchangeTarget::TotalInterface {
+                p_limit_pu: p_max_pu,
+            },
+            VppInterchangeKind::ExportCap,
+            members,
+        )
+    }
+
+    /// One-sided per-tie-line export cap: `P_export,r <= p_max_pu[r]` for every tie-line `r`.
+    pub fn per_line_export_cap(p_max_pu: Vec<f64>, members: Vec<VppActiveMember>) -> Self {
+        Self::new(
+            VppInterchangeTarget::PerLineMax { p_max_pu },
+            VppInterchangeKind::ExportCap,
+            members,
+        )
+    }
+
+    /// Fixed area interchange schedule: `sum_r P_export,r == p_sched_pu`.
+    pub fn fixed_schedule(p_sched_pu: f64, members: Vec<VppActiveMember>) -> Self {
+        Self::new(
+            VppInterchangeTarget::TotalInterface {
+                p_limit_pu: p_sched_pu,
+            },
+            VppInterchangeKind::FixedSchedule,
+            members,
+        )
+    }
+
+    pub fn reset(&mut self) {
+        self.lambda = 0.0_f64.clamp(self.lambda_min, self.lambda_max);
+        self.active_tie = 0;
+        self.mode = if self.lambda_min >= self.lambda_max {
+            RemoteMode::AtMax
+        } else {
+            match self.kind {
+                VppInterchangeKind::ExportCap => RemoteMode::AtMax,
+                VppInterchangeKind::ImportCap => RemoteMode::AtMin,
+                VppInterchangeKind::FixedSchedule => RemoteMode::Regulating,
+            }
+        };
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn mode(&self) -> RemoteMode {
+        self.mode
+    }
+
+    /// True when the interchange controller is actively regulating the interface/line limit.
+    #[inline]
+    pub fn is_regulating(&self) -> bool {
+        self.mode == RemoteMode::Regulating
+    }
+
+    /// True when the controller has saturated at its lower dispatch/curtailment bound (`lambda_min`).
+    #[inline]
+    pub fn is_at_min(&self) -> bool {
+        self.mode == RemoteMode::AtMin
+    }
+
+    /// True when the controller has saturated at its upper bound (`lambda_max`, e.g., unconstrained `0.0` for `ExportCap`).
+    #[inline]
+    pub fn is_at_max(&self) -> bool {
+        self.mode == RemoteMode::AtMax
+    }
+
+    #[inline]
+    pub fn active_tie(&self) -> usize {
+        self.active_tie
+    }
+
+    /// Total incremental active power currently injected by all members (p.u.; negative = curtailment).
+    pub fn total_dispatch_delta_pu(&self) -> f64 {
+        self.members.iter().map(|m| m.dp_at(self.lambda)).sum()
+    }
+
+    /// Evaluate `(p_measured, p_setpoint, active_tie_idx)` from current tie-line linearizations.
+    fn evaluate_measurement(&self, tie_lin: &[TwoPortLinearization]) -> (f64, f64, usize) {
+        match &self.target {
+            VppInterchangeTarget::TotalInterface { p_limit_pu } => {
+                let p_tot: f64 = tie_lin.iter().map(|l| -l.s_s.re).sum();
+                (p_tot, *p_limit_pu, 0)
+            }
+            VppInterchangeTarget::PerLineMax { p_max_pu } => {
+                debug_assert_eq!(p_max_pu.len(), tie_lin.len());
+                let mut best_r = 0usize;
+                let mut best_excess = f64::NEG_INFINITY;
+                for (r, (lin, &pmax)) in tie_lin.iter().zip(p_max_pu.iter()).enumerate() {
+                    let excess = (-lin.s_s.re) - pmax;
+                    if excess > best_excess {
+                        best_excess = excess;
+                        best_r = r;
+                    }
+                }
+                (-tie_lin[best_r].s_s.re, p_max_pu[best_r], best_r)
+            }
+        }
+    }
+
+    #[inline]
+    fn includes_tie(&self, tie_idx: usize) -> bool {
+        match self.target {
+            VppInterchangeTarget::TotalInterface { .. } => true,
+            VppInterchangeTarget::PerLineMax { .. } => tie_idx == self.active_tie,
+        }
+    }
+}
+
 /// Explicit deterministic commands targeting [`VirtualPowerPlantMesh`]es (zero `Changed<T>`).
 #[derive(Clone, Debug)]
 pub enum VppCommand {
@@ -248,6 +481,16 @@ pub enum VppCommand {
         vpp_name: String,
         cmd_idx: usize,
         v_set_pu: f64,
+    },
+    SetInterchangeEnabled {
+        vpp_name: String,
+        idx: usize,
+        enabled: bool,
+    },
+    SetInterchangeTarget {
+        vpp_name: String,
+        idx: usize,
+        target: VppInterchangeTarget,
     },
 }
 
@@ -264,6 +507,7 @@ pub struct VirtualPowerPlantMesh<S: Solve + Default + Send + Sync + 'static = De
     pub child: KronHost<S>,
     pub tie_lines: Vec<VppTieLine>,
     pub cyber_commands: Vec<VppCyberCommand>,
+    pub active_interchanges: Vec<VppActiveInterchange>,
     scratch: VppScratch,
 }
 
@@ -279,8 +523,25 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             child,
             tie_lines,
             cyber_commands,
+            active_interchanges: Vec::new(),
             scratch: VppScratch::default(),
         }
+    }
+
+    /// Attach an active-power area-interchange / tie-line transfer cap controller.
+    pub fn with_active_interchange(mut self, ic: VppActiveInterchange) -> Self {
+        self.active_interchanges.push(ic);
+        self
+    }
+
+    /// Receiving-end complex power delivered from child VPP into parent host on each tie-line (`-s_s`).
+    pub fn tie_export_flows_pu(&self) -> Vec<Complex64> {
+        self.scratch.tie_lin.iter().map(|l| -l.s_s).collect()
+    }
+
+    /// Total receiving-end active power exported from child VPP into parent host (p.u.).
+    pub fn total_export_p_pu(&self) -> f64 {
+        self.scratch.tie_lin.iter().map(|l| -l.s_s.re).sum()
     }
 
     pub fn reset_for_solve(&mut self) {
@@ -290,10 +551,19 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
         for cmd in &mut self.cyber_commands {
             cmd.reset();
         }
+        for ic in &mut self.active_interchanges {
+            ic.reset();
+        }
         self.scratch.cyber_handles.clear();
+        self.scratch.child_interchange_handles.clear();
     }
 
-    /// Condense this VPP wrt its physical tie-lines and cyber commands (zero hot-loop clones!).
+    /// Condense this VPP wrt its physical tie-lines and remote Q-cyber commands
+    /// (zero hot-loop clones!).
+    ///
+    /// Boundary-targeted [`VppActiveInterchange`] constraints are 100% localized inside the
+    /// child's own [`BorderTable`] and condensed out before touching the parent (`b = 1`
+    /// produces zero parent Schur ports).
     ///
     /// Returns `(child_max_mismatch, child_force_continue)`.
     pub fn condense_into_parent(
@@ -310,26 +580,30 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             return Ok((0.0, false));
         }
 
-        // 1. Classify cross-area cyber command modes against current parent target voltages.
-        self.classify_cyber_commands(parent_vm, gamma_scale);
-
-        // 2. Refresh child grid power and inject tie-line + cyber boundary terms into child Channel A.
+        // 1. Refresh child grid power and linearize all physical tie-lines against current voltages.
         self.child.prepare_iteration(parent_iter);
-        self.linearize_and_inject_boundary_into_child(parent_v, parent_vm, parent_inv_vm);
+        self.linearize_tie_lines(parent_v, parent_vm, parent_inv_vm);
 
-        // 3. Run child's own `SolverPre`, assemble residual, and factor `J_AA` ONCE in `Condense` mode.
+        // 2. Classify cross-area Q-cyber and localized P-interchange active sets, then stamp boundary terms into child.
+        self.classify_cyber_commands(parent_vm, gamma_scale);
+        let ic_flipped = self.classify_active_interchanges();
+        self.inject_boundary_into_child();
+
+        // 3. Run child's own `SolverPre`, emit localized P-interchange borders into child's `BorderTable`,
+        //    assemble residual, and factor `J_AA` ONCE in `Condense` mode.
         self.child.run_pre();
+        self.emit_child_interchange_borders();
         let child_mismatch = self.child.assemble_residual();
         self.child.world_mut().resource_mut::<HostState>().mode = SolveMode::Condense;
         self.child.run_update()?;
 
-        // 4. Solve `[d0 | L_gamma | L_cyber]` through child's bordered Jacobian with zero clones.
+        // 4. Solve `[d0 | L_gamma | L_cyber]` through child's bordered Jacobian (including localized P-interchange).
         self.solve_child_sensitivities(parent_opts)?;
 
         // 5. Project sensitivities onto parent tie ports (stamping diagonal blocks into Channel A).
         self.project_onto_parent_ports(parent_ports);
 
-        Ok((child_mismatch, self.child.state().force_continue))
+        Ok((child_mismatch, self.child.state().force_continue || ic_flipped))
     }
 
     /// Emit off-diagonal `b >= 2` tie-line coupling and cross-area cyber commands into parent Channel B.
@@ -393,11 +667,55 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                 RemoteMode::AtMin => cmd.lambda = cmd.lambda_min,
             }
         }
+        for (i, ic) in self.active_interchanges.iter_mut().enumerate() {
+            if !ic.enabled {
+                continue;
+            }
+            match ic.mode {
+                RemoteMode::Regulating => {
+                    if let Some(h) = self
+                        .scratch
+                        .child_interchange_handles
+                        .get(i)
+                        .copied()
+                        .flatten()
+                    {
+                        ic.lambda += damping * self.scratch.recovered_du[h.0];
+                    }
+                }
+                RemoteMode::AtMax => ic.lambda = ic.lambda_max,
+                RemoteMode::AtMin => ic.lambda = ic.lambda_min,
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
     // Focused internal steps (each reads as one clean mathematical operation)
     // ------------------------------------------------------------------------
+
+    fn linearize_tie_lines(
+        &mut self,
+        parent_v: &[Complex64],
+        parent_vm: &[f64],
+        parent_inv_vm: &[f64],
+    ) {
+        self.scratch.tie_lin.clear();
+        let tie_lines = &self.tie_lines;
+        let tie_lin = &mut self.scratch.tie_lin;
+        let child_state = self.child.state();
+        for tie in tie_lines {
+            let c = tie.child_perm_bus;
+            let p = tie.parent_perm_bus;
+            tie_lin.push(tie.cross_admittance().linearize(
+                child_state.v[c],
+                child_state.v_m[c],
+                child_state.inv_vmag[c],
+                parent_v[p],
+                parent_vm[p],
+                parent_inv_vm[p],
+            ));
+        }
+    }
 
     fn classify_cyber_commands(&mut self, parent_vm: &[f64], gamma_scale: f64) {
         for cmd in &mut self.cyber_commands {
@@ -418,53 +736,156 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
         }
     }
 
-    fn linearize_and_inject_boundary_into_child(
-        &mut self,
-        parent_v: &[Complex64],
-        parent_vm: &[f64],
-        parent_inv_vm: &[f64],
-    ) {
-        self.scratch.tie_lin.clear();
+    fn classify_active_interchanges(&mut self) -> bool {
+        let mut flipped = false;
+        let tie_lin = &self.scratch.tie_lin;
+        for ic in &mut self.active_interchanges {
+            if !ic.enabled {
+                continue;
+            }
+            let (p_meas, p_set, r_star) = ic.evaluate_measurement(tie_lin);
+            let prev_mode = ic.mode;
+            let prev_tie = ic.active_tie;
+            let (mode, _) = classify_scalar_rvc(
+                ic.lambda,
+                p_meas,
+                p_set,
+                ic.lambda_min,
+                ic.lambda_max,
+                ic.gamma,
+                ic.mode,
+                true,
+            );
+            ic.mode = mode;
+            ic.active_tie = r_star;
+            if mode != prev_mode || r_star != prev_tie {
+                flipped = true;
+            }
+        }
+        flipped
+    }
+
+    fn inject_boundary_into_child(&mut self) {
         let tie_lines = &self.tie_lines;
         let cyber_commands = &self.cyber_commands;
-        let tie_lin = &mut self.scratch.tie_lin;
+        let active_interchanges = &self.active_interchanges;
+        let tie_lin = &self.scratch.tie_lin;
 
-        self.child
-            .world_mut()
-            .resource_scope(|world, child_state: Mut<HostState>| {
-                let mut child_ports = world.resource_mut::<PortStampTable>();
-                for tie in tie_lines {
-                    let c = tie.child_perm_bus;
-                    let p = tie.parent_perm_bus;
-                    let lin = tie.cross_admittance().linearize(
-                        child_state.v[c],
-                        child_state.v_m[c],
-                        child_state.inv_vmag[c],
-                        parent_v[p],
-                        parent_vm[p],
-                        parent_inv_vm[p],
-                    );
-                    child_ports.accumulate(PortStampEntry {
-                        host_perm_s: c,
-                        s_port: lin.s_g,
-                        dj: lin.j_gg,
-                        ..Default::default()
-                    });
-                    tie_lin.push(lin);
-                }
-                for cmd in cyber_commands {
-                    if !cmd.enabled {
+        let mut child_ports = self.child.world_mut().resource_mut::<PortStampTable>();
+        for (tie, lin) in tie_lines.iter().zip(tie_lin.iter()) {
+            child_ports.accumulate(PortStampEntry {
+                host_perm_s: tie.child_perm_bus,
+                s_port: lin.s_g,
+                dj: lin.j_gg,
+                ..Default::default()
+            });
+        }
+        for cmd in cyber_commands {
+            if !cmd.enabled {
+                continue;
+            }
+            for mem in &cmd.members {
+                child_ports.accumulate(PortStampEntry {
+                    host_perm_s: mem.child_perm_bus,
+                    s_port: Complex64::new(0.0, -mem.q_at(cmd.lambda)),
+                    ..Default::default()
+                });
+            }
+        }
+        for ic in active_interchanges {
+            if !ic.enabled {
+                continue;
+            }
+            for mem in &ic.members {
+                child_ports.accumulate(PortStampEntry {
+                    host_perm_s: mem.child_perm_bus,
+                    s_port: Complex64::new(-mem.dp_at(ic.lambda), 0.0),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    /// Emit boundary-targeted [`VppActiveInterchange`] constraints directly into the child's own
+    /// `BorderTable` so they condense 100% locally with zero parent Schur ports.
+    fn emit_child_interchange_borders(&mut self) {
+        self.scratch.child_interchange_handles.clear();
+        if self.active_interchanges.is_empty() {
+            return;
+        }
+
+        let tie_lines = &self.tie_lines;
+        let tie_lin = &self.scratch.tie_lin;
+        let active_interchanges = &self.active_interchanges;
+        let handles_out = &mut self.scratch.child_interchange_handles;
+
+        self.child.world_mut().resource_scope(|world, grid: Mut<HostGrid>| {
+            let npq_a = grid.npq;
+            let n_active_a = grid.n_active();
+            let mut extra = 0.0_f64;
+
+            {
+                let mut child_border = world.resource_mut::<BorderTable>();
+                for ic in active_interchanges {
+                    if !ic.enabled {
+                        handles_out.push(None);
                         continue;
                     }
-                    for mem in &cmd.members {
-                        child_ports.accumulate(PortStampEntry {
-                            host_perm_s: mem.child_perm_bus,
-                            s_port: Complex64::new(0.0, -mem.q_at(cmd.lambda)),
-                            ..Default::default()
-                        });
+                    let (p_meas, p_set, _) = ic.evaluate_measurement(tie_lin);
+                    let (_, res) = classify_scalar_rvc(
+                        ic.lambda,
+                        p_meas,
+                        p_set,
+                        ic.lambda_min,
+                        ic.lambda_max,
+                        ic.gamma,
+                        ic.mode,
+                        true,
+                    );
+                    let handle = child_border.alloc_port(None);
+                    handles_out.push(Some(handle));
+
+                    let (port, perm_to_vm) = child_border.port_mut_with_vm_map(handle);
+                    port.u_col.clear();
+                    port.w_row.clear();
+                    port.c_row.clear();
+
+                    if ic.mode == RemoteMode::Regulating {
+                        extra = extra.max((p_meas - p_set).abs());
+                        stamp_active_interchange_u_col(ic, n_active_a, &mut port.u_col);
+                        for (r, tie) in tie_lines.iter().enumerate() {
+                            if !ic.includes_tie(r) {
+                                continue;
+                            }
+                            let c_bus = tie.child_perm_bus;
+                            if c_bus >= n_active_a {
+                                continue;
+                            }
+                            let j_sg = tie_lin[r].j_sg;
+                            let d_theta = -ic.gamma * j_sg[0][0];
+                            let d_vm = -ic.gamma * j_sg[0][1];
+                            if d_theta != 0.0 {
+                                port.w_row.push((c_bus, d_theta));
+                            }
+                            if d_vm != 0.0 {
+                                if c_bus < npq_a {
+                                    port.w_row.push((n_active_a + c_bus, d_vm));
+                                } else if perm_to_vm[c_bus] != usize::MAX {
+                                    port.c_row.push((perm_to_vm[c_bus], d_vm));
+                                }
+                            }
+                        }
+                        port.phi = ic.gamma * (p_meas - p_set);
+                    } else {
+                        port.c_row.push((handle.0, 1.0));
+                        port.phi = res;
                     }
                 }
-            });
+            }
+
+            let mut child_state = world.resource_mut::<HostState>();
+            child_state.extra_mismatch = child_state.extra_mismatch.max(extra);
+        });
     }
 
     fn solve_child_sensitivities(&mut self, parent_opts: &HostSolveOptions) -> Result<(), String> {
@@ -473,6 +894,8 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
 
         let tie_lines = &self.tie_lines;
         let cyber_commands = &self.cyber_commands;
+        let active_interchanges = &self.active_interchanges;
+        let child_ic_handles = &self.scratch.child_interchange_handles;
         let tie_lin = &self.scratch.tie_lin;
         let sol_x = &mut self.scratch.sol_x;
         let sol_u = &mut self.scratch.sol_u;
@@ -503,24 +926,40 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                         // Tie-line sensitivity columns `J_{A, Gamma}` & `W_{A, Gamma}`.
                         for (r, tie) in tie_lines.iter().enumerate() {
                             let c_bus = tie.child_perm_bus;
-                            if c_bus >= n_active {
-                                continue;
-                            }
                             let j_gs = tie_lin[r].j_gs;
-                            let kappa = child_ports.get_by_host(c_bus).map_or(0.0, |e| e.kappa);
+                            let j_ss_dir = tie_lin[r].j_ss_dir;
+                            let kappa = if c_bus < n_active {
+                                child_ports.get_by_host(c_bus).map_or(0.0, |e| e.kappa)
+                            } else {
+                                0.0
+                            };
                             for dof in 0..CondensationLayout::DOFS_PER_TIE {
                                 let col = layout.tie_dof_col(r, dof);
-                                let col_x = sol_x.col_mut(col);
-                                col_x[c_bus] += j_gs[0][dof] - kappa * j_gs[1][dof];
-                                if c_bus < npq {
-                                    col_x[n_active + c_bus] += j_gs[1][dof];
-                                } else if let Some(b_row) = child_border.vm_border_of(c_bus) {
-                                    sol_u.col_mut(col)[b_row] += j_gs[1][dof];
+                                if c_bus < n_active {
+                                    let col_x = sol_x.col_mut(col);
+                                    col_x[c_bus] += j_gs[0][dof] - kappa * j_gs[1][dof];
+                                    if c_bus < npq {
+                                        col_x[n_active + c_bus] += j_gs[1][dof];
+                                    } else if let Some(b_row) = child_border.vm_border_of(c_bus) {
+                                        sol_u.col_mut(col)[b_row] += j_gs[1][dof];
+                                    }
+                                }
+                                // Direct parent-voltage coupling into localized P-interchange border rows:
+                                // `W_{ic, Gamma}[r, dof] = -gamma * d(P_s[r]) / d(x_p[r, dof])`.
+                                for (i, ic) in active_interchanges.iter().enumerate() {
+                                    if ic.enabled
+                                        && ic.mode == RemoteMode::Regulating
+                                        && ic.includes_tie(r)
+                                    {
+                                        if let Some(h) = child_ic_handles[i] {
+                                            sol_u.col_mut(col)[h.0] += -ic.gamma * j_ss_dir[0][dof];
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        // Cyber-command sensitivity columns `U_{A, c}`.
+                        // Remote Q-cyber sensitivity columns `U_{A, c}`.
                         for (j, cmd) in cyber_commands.iter().enumerate() {
                             if !cmd.enabled || cmd.mode != RemoteMode::Regulating {
                                 continue;
@@ -635,7 +1074,7 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                 ..Default::default()
             });
 
-            // Projected cyber columns `U_tilde[r, j] = -J_{sg} * L_cyber[j]`.
+            // Projected Q-cyber columns `U_tilde[r, j] = -J_{sg} * L_cyber[j]`.
             for j in 0..m {
                 let l_c = extract_child_dof(
                     layout.cyber_col(j),
@@ -960,6 +1399,32 @@ fn stamp_cyber_command_column(
     }
 }
 
+fn stamp_active_interchange_u_col(
+    ic: &VppActiveInterchange,
+    n_active_a: usize,
+    u_col: &mut Vec<(usize, f64)>,
+) {
+    let mut any_unsat = false;
+    for mem in &ic.members {
+        if mem.is_unsaturated(ic.lambda, 1e-12) {
+            any_unsat = true;
+            if mem.child_perm_bus < n_active_a {
+                u_col.push((mem.child_perm_bus, -mem.alpha));
+            }
+        }
+    }
+    if !any_unsat {
+        for mem in &ic.members {
+            let raw = mem.alpha * ic.lambda;
+            if raw >= mem.dp_min_pu - 1e-9 && raw <= mem.dp_max_pu + 1e-9 {
+                if mem.child_perm_bus < n_active_a {
+                    u_col.push((mem.child_perm_bus, -mem.alpha));
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // VirtualPowerPlantPlugin systems (zero hot-loop clones via split borrows)
 // ============================================================================
@@ -1003,6 +1468,32 @@ fn vpp_flush_commands_system<S: Solve + Default + Send + Sync + 'static>(
                     if vpp.name == vpp_name {
                         if let Some(c) = vpp.cyber_commands.get_mut(cmd_idx) {
                             c.v_set_pu = v_set_pu;
+                        }
+                    }
+                }
+            }
+            VppCommand::SetInterchangeEnabled {
+                vpp_name,
+                idx,
+                enabled,
+            } => {
+                for mut vpp in &mut q {
+                    if vpp.name == vpp_name {
+                        if let Some(ic) = vpp.active_interchanges.get_mut(idx) {
+                            ic.enabled = enabled;
+                        }
+                    }
+                }
+            }
+            VppCommand::SetInterchangeTarget {
+                vpp_name,
+                idx,
+                target,
+            } => {
+                for mut vpp in &mut q {
+                    if vpp.name == vpp_name {
+                        if let Some(ic) = vpp.active_interchanges.get_mut(idx) {
+                            ic.target = target.clone();
                         }
                     }
                 }

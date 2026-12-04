@@ -51,6 +51,7 @@ pub use study::{
     prepare_augmented_for_entities, prepare_augmented_with,
 };
 pub use vpp::{
-    VirtualPowerPlantMesh, VirtualPowerPlantPlugin, VppCommand, VppCommandPipe, VppCyberCommand,
-    VppCyberMember, VppTieLine,
+    VirtualPowerPlantMesh, VirtualPowerPlantPlugin, VppActiveInterchange, VppActiveMember,
+    VppCommand, VppCommandPipe, VppCyberCommand, VppCyberMember, VppInterchangeKind,
+    VppInterchangeTarget, VppTieLine,
 };
