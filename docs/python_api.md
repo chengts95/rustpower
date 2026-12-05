@@ -252,16 +252,16 @@ study = grid.prepare_qlim(backend="global", initialization="source")
 rep = study.run(tol=1e-8, max_iter=50, enable_local_qlim=True, allow_pv_release=True)
 print(rep.converged, rep.iterations, rep.max_residual)
 print(rep.voltage)         # complex128, physical bus order
-print(rep.bus_status)      # "pq" | "pv" | "q_min" | "q_max" | "remote_gen" | "slack"
+print(rep.bus_status)      # "PQ" | "PV" | "QMin" | "QMax" | "RemoteControlledGen" | "Slack"
 study.apply()              # optional: write solved voltages back to `grid`
 
 # 2. Coordinated multi-generator Remote Voltage Control (RVC)
 rvc = rp.RemoteVoltageGroup(
-    target_bus=43,
-    v_set_pu=1.00,
+    target_bus=4,
+    v_set_pu=1.015,
     members=[
-        rp.RemoteVoltageMember(bus=42, alpha=0.7, q_min_mvar=-50.0, q_max_mvar=50.0),
-        rp.RemoteVoltageMember(bus=44, alpha=0.3, q_min_mvar=-50.0, q_max_mvar=50.0),
+        rp.RemoteVoltageMember(bus=3, alpha=0.6, q_min_mvar=-300.0, q_max_mvar=300.0, q0_mvar=0.0),
+        rp.RemoteVoltageMember(bus=5, alpha=0.4, q_min_mvar=-50.0, q_max_mvar=50.0, q0_mvar=0.0),
     ],
 )
 rvc_study = grid.prepare_qlim(remote_groups=[rvc], backend="global")
@@ -269,7 +269,7 @@ rep_rvc = rvc_study.run(tol=1e-8)
 print(rep_rvc.remote_groups[0].v_actual_pu, rep_rvc.remote_groups[0].status)
 
 # Update remote setpoint live without rebuilding symbolic sparsity
-rvc_study.set_remote_setpoint(0, 1.01)
+rvc_study.set_remote_setpoint(0, 1.02)
 rep_rvc2 = rvc_study.run(tol=1e-8)
 ```
 
@@ -328,7 +328,7 @@ cpf_rep = grid.run_cpf_qlim(
     backend="global",   # or "schur" (required for sigma_min_j0 / sigma_min_s)
 )
 
-print(cpf_rep.passed_nose, cpf_rep.lambda_max, cpf_rep.bifurcation, cpf_rep.trigger_buses)
+print(cpf_rep.passed_nose, cpf_rep.lambda_max, cpf_rep.bifurcation_type, cpf_rep.trigger_buses)
 print(cpf_rep.clamped_qmax)   # clamped Qmax count along the PV curve
 print(cpf_rep.t_lambda)       # tangent loading component along the curve
 ```

@@ -153,7 +153,7 @@ print(f"Box-MCP QLim converged={qrep.converged} in {qrep.iterations} iters")
 
 # 3. Unified Box-MCP Continuation Power Flow (SNB / LIB + lower branch)
 cpf = qlim.run_cpf(tol=1e-6, step0=0.15, step_max=0.4, trace_lower_branch_points=10)
-print(f"CPF passed_nose={cpf.passed_nose}, lambda_max={cpf.lambda_max:.4f}, bif={cpf.bifurcation}")
+print(f"CPF passed_nose={cpf.passed_nose}, lambda_max={cpf.lambda_max:.4f}, bif={cpf.bifurcation_type}")
 ```
 
 See the full [Python API Guide](docs/python_api.md) for transactional `grid.edit()`, `prepare_lmpf()`, `RemoteVoltageGroup`, `NewtonSolver`, and Arrow/Parquet archiving.
