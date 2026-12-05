@@ -8,11 +8,6 @@ mod klu;
 #[cfg(any(feature = "klu", feature = "klu_dyn"))]
 pub use klu::*;
 
-#[cfg(feature = "rslab")]
-mod rslab;
-#[cfg(feature = "rslab")]
-pub use rslab::*;
-
 #[cfg(feature = "qdldl")]
 mod qdldl;
 #[cfg(feature = "qdldl")]
@@ -22,14 +17,6 @@ pub use qdldl::*;
 pub type DefaultLmSolver = QDLDLSolver;
 #[cfg(not(feature = "qdldl"))]
 pub type DefaultLmSolver = DefaultSolver;
-
-#[cfg(all(
-    not(feature = "klu"),
-    not(feature = "klu_dyn"),
-    not(feature = "faer"),
-    feature = "rslab"
-))]
-pub type DefaultSolver = RslabLuSolver;
 
 #[cfg(any(feature = "klu", feature = "klu_dyn"))]
 pub type DefaultSolver = KLUSolver;

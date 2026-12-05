@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.6.1] - Unreleased
+## [0.6.1] - 2026-12-04
 
 ### Added
 
@@ -8,8 +8,8 @@
   - Add full Levenberg-Marquardt power flow (`LMPF`) module supporting both exact and Gauss-Newton formulations, trust-region step control, and reusable prepared studies in Rust and Python (`rustpower.pyi`, `docs/python_api.md`).
   - Reuse `Ybus`-derived sparse analyses and private numerical workspaces across LMPF runs; report convergence status, residual norm, iteration count, voltages, and elapsed time without mutating the source grid.
   - Add pure-Rust `QDLDL` solver backend as the default for symmetric-indefinite LMPF augmented systems.
-  - Add `RSLAB` auto/LU and LDLᵀ solver backends (`rslab-ldlt` option for LMPF), and adopt `RSLAB` auto/LU as the default ordinary power-flow backend (removing the legacy `RSparse` backend).
-  - Expose 64-bit `klu_l_tsolve` (`Solve::resolve_transpose`), multi-RHS solve interfaces, and optional wavefront-fused Schur hooks across KLU (`0.1.5`) and `faer` backends while keeping `kron_ecs` backend-agnostic (`RSLAB` default or `KLU`/`faer`).
+  - Adopt pure-Rust `Faer` LU as the default ordinary power-flow backend (removing the legacy `RSparse` backend) with native multi-RHS `resolve_multi` support.
+  - Expose 64-bit `klu_l_tsolve` (`Solve::resolve_transpose`), multi-RHS solve interfaces, and optional wavefront-fused Schur hooks in `rustpower-sol-klu 0.1.6` while keeping `kron_ecs` backend-agnostic (`Faer` default or `KLU`).
 - **Composable Dual-Channel ECS Dual-Kron Engine (`kron_ecs`)**
   - Add composable `KronHost` dual-channel engine (`PortStampTable` for zero-fill-in inward 1-port condensation and `BorderTable` for outward on-demand Schur borders), unified `GlobalAugmentedMatrixPlugin` backend, and `PreparedAugmented` / `AugmentedStudy` API (`AugmentedBackend::Global | Schur`) solving generator Q-limits and coordinated RVC in a single semismooth Newton loop without outer PV/PQ switching.
   - Add pluggable archetype and DER constraint plugins: `TerminalPlantPlugin`, `MeshedPvPlugin`, `PoiRvcStarPlugin`, `RemoteRvcPlugin`, `StoragePlugin` (inverter MVA circle, IEEE 1547 Volt-Var droop, SoC bounds), and composable multi-circle GFM/GFL `VscPlugin` (DC envelope, STATCOM clipping/recapture, slackless island stabilization, and configuration conflict validation).
@@ -23,7 +23,7 @@
 
 - Refactor `cpf` into an N-1-style `PreparedCpf` / `CpfStudy` plugin architecture with pluggable `CpfKernelRes`.
 - Consolidate all augmented Q-limit, RVC, and constrained CPF solvers into `kron_ecs` (`src/qlim` now retains only shared configuration, report, and Box-MCP kernel types).
-- Align KLU crates at `0.1.5`.
+- Bump `rustpower-sol-klu` to `0.1.6` (with `rustpower-klu-sys 0.1.5`) to publish 64-bit `klu_l_tsolve` and wavefront Schur hooks.
 
 ### Deprecated
 

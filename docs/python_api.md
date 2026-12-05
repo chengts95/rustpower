@@ -207,8 +207,7 @@ if solver.solve(max_iter=15, tol=1e-8):
 sparse structure and numerical workspaces. Each `run()` uses the prepared model
 and returns an independent report. The default `qdldl` backend is a pure-Rust
 quasi-definite LDLᵀ solver for the LMPF augmented system; `study.backend` reports
-the selected backend. Builds with the optional `rslab` feature also accept
-`grid.prepare_lmpf(backend="rslab-ldlt")` for the pure-Rust RSLAB LDLᵀ path.
+the selected backend.
 
 ```python
 study = grid.prepare_lmpf()
@@ -355,7 +354,7 @@ control the initial solve independently of the corrector.
 #### Solvers & Algorithms
 - `solve(v_init=None, max_iter=None, tol=None) -> SolveReport`: Run power flow analysis.
   - `v_init`: Optional complex array in **dense physical matrix order** (`matrix_index`) for custom warm-start.
-- `prepare_lmpf(*, backend="qdldl") -> LmpfStudy`: Build a reusable Levenberg-Marquardt power-flow study (`"qdldl"` or `"rslab-ldlt"`).
+- `prepare_lmpf(*, backend="qdldl") -> LmpfStudy`: Build a reusable Levenberg-Marquardt power-flow study (`"qdldl"`).
 - `prepare_qlim(remote_groups=None, *, backend="global", initialization="source") -> QlimStudy`: Build a reusable single-loop Box-MCP Q-limit & coordinated RVC study (`backend="global" | "schur"`, `initialization="source" | "base-ac"`). Supports `study.run()`, `study.run_cpf()`, `study.set_remote_setpoint()`, `study.reset()`, and `study.apply()`.
 - `run_cpf(..., enforce_q_lims=False, remote_groups=None, backend="global") -> CpfReport`: Trace an unconstrained or Box-MCP constrained PV curve.
 - `run_cpf_qlim(..., enable_local_qlim=True, remote_groups=None, backend="global") -> CpfQlimReport`: Trace a full Box-MCP Q-limit / RVC PV curve with SNB/LIB bifurcation classification, active-set traces, lower-branch tracking, and optional spectral diagnostics.
@@ -457,7 +456,7 @@ Low-level stateful Newton-Raphson solver designed for high-throughput iterations
 ### Module-Level Functions
 
 - `rustpower.version() -> str`: Returns the crate/package version (e.g. `"0.6.1"`).
-- `rustpower.features() -> list[str]`: Returns list of compiled features (`"rslab"`, `"qdldl"`, `"klu"`, `"faer"`, `"arrow"`, etc.).
+- `rustpower.features() -> list[str]`: Returns list of compiled features (`"faer"`, `"qdldl"`, `"klu"`, `"arrow"`, etc.).
 - `rustpower.load_csv_zip(path: str) -> Network`: Parse a pandapower CSV-ZIP archive into a `Network` data structure.
 
 ## Experimental N−1 studies

@@ -112,11 +112,9 @@ impl Study {
 pub fn prepare(grid: Py<PowerGrid>, py: Python<'_>, backend: &str) -> PyResult<Study> {
     let backend = match backend {
         "qdldl" => crate::lm::LmpfBackend::Qdldl,
-        #[cfg(feature = "rslab")]
-        "rslab-ldlt" => crate::lm::LmpfBackend::RslabLdlt,
         _ => {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "LMPF backend must be 'qdldl' or 'rslab-ldlt'",
+                "LMPF backend must be 'qdldl'",
             ));
         }
     };

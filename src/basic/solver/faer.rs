@@ -38,6 +38,9 @@ impl PoSolve for FaerSolver {
         b: &mut [f64],
         n: usize,
     ) -> Result<(), &'static str> {
+        if n == 0 {
+            return Ok(());
+        }
         let s = unsafe { SymbolicSparseColMatRef::new_unchecked(n, n, Ap, None, Ai) };
         let mat = SparseColMatRef::new(s, Ax);
         if self.symbolic.is_none() {

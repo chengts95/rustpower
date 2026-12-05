@@ -5,7 +5,7 @@
 [![CI](https://github.com/chengts95/rustpower/actions/workflows/rust.yml/badge.svg)](https://github.com/chengts95/rustpower/actions)
 [![arXiv](https://img.shields.io/badge/arXiv-2611.39214-b31b1b.svg)](https://arxiv.org/abs/2611.39214)
 
-A fast, modular power system simulation library in Rust with Python bindings—built on Bevy ECS and pure-Rust sparse solvers (`RSLAB`, `QDLDL`), with optional `KLU`, `Faer`, and Windows `CUDA` acceleration.
+A fast, modular power system simulation library in Rust with Python bindings—built on Bevy ECS and pure-Rust sparse solvers (`Faer`, `QDLDL`), with optional `KLU` and Windows `CUDA` acceleration.
 
 ## Beyond Legacy Solvers: Farewell to Outer-Loop PV/PQ Switching
 
@@ -25,7 +25,7 @@ Thanks to its flexible ECS architecture, RustPower unlocks modern numerical algo
 | **Remote Voltage Control** | External controller or binary-search loops | **Solved jointly in the same Newton step** with live setpoint updates |
 | **Continuation Power Flow** | Unconstrained, or stops at Q-limit corners | **Crosses SNB & LIB noses** and traces lower-branch clamp release |
 | **Speed & Memory** | High memory overhead on large grids | **11.4 ms / ~34 MB** on 9,241 buses; **70k-bus QLim + 565 RVC in ~1.1 s** |
-| **Installation** | Often tied to C/C++/SuiteSparse build chains | **Pure Rust by default** (`pip install rustpower`), optional `KLU` / `Faer` / `CUDA` |
+| **Installation** | Often tied to C/C++/SuiteSparse build chains | **Pure Rust by default** (`pip install rustpower`), optional `KLU` / `CUDA` |
 
 ---
 
@@ -34,9 +34,9 @@ Thanks to its flexible ECS architecture, RustPower unlocks modern numerical algo
 - **Single-Loop Box-MCP Q-Limits & Coordinated RVC (`kron_ecs` / `prepare_qlim`)**: Enforce generator reactive-power limits and multi-generator remote voltage control in a single semismooth Newton loop without outer PV/PQ switching, using selectable `global` (default) or `schur` sparse backends.
 - **High-Performance Newton-Raphson Core**: Single-pass $O(\text{nnz})$ `dSbus_dV` evaluation, pre-permuted branch-free symbolic Jacobian filling (`fill_jacobian_ultimate`), stateful `NewtonCache`, DCPF warm-start, and Iwamoto optimal multiplier.
 - **Unified Continuation Power Flow (`CPF`)**: Trace unconstrained or Box-MCP Q-limited / RVC-regulated PV curves (`run_cpf`, `run_cpf_qlim`, `QlimStudy.run_cpf`) with SNB/LIB bifurcation classification, lower-branch tracing, and optional spectral diagnostics—no optional Cargo features required.
-- **Levenberg-Marquardt Power Flow (`LMPF`)**: Exact and Gauss-Newton trust-region solver with reusable prepared studies (`prepare_lmpf`) and pure-Rust `QDLDL` (default) / `RSLAB` LDLᵀ backends for stressed or ill-conditioned networks.
+- **Levenberg-Marquardt Power Flow (`LMPF`)**: Exact and Gauss-Newton trust-region solver with reusable prepared studies (`prepare_lmpf`) and pure-Rust `QDLDL` backend for stressed or ill-conditioned networks.
 - **Composable ECS & Superelement Subdomain Plugins (Rust `kron_ecs`)**: Plug in `TerminalPlantPlugin`, `MeshedPvPlugin`, `PoiRvcStarPlugin`, `RemoteRvcPlugin`, `StoragePlugin` (MVA circle, IEEE 1547 Volt-Var droop, SoC bounds), multi-circle GFM/GFL `VscPlugin`, and recursive `VirtualPowerPlantMesh` subdomains with 100%-localized tie-line/interface transfer caps.
-- **Multiple Linear Solver Backends**: Pure-Rust `RSLAB` (default LU & LDLᵀ) and `QDLDL` (default LMPF), plus optional `Faer`, `SuiteSparse KLU`, and experimental Windows `CUDA/cuDSS` (for N−1).
+- **Multiple Linear Solver Backends**: Pure-Rust `Faer` (default LU) and `QDLDL` (default LMPF), plus optional `SuiteSparse KLU` (used in official PyPI wheels) and experimental Windows `CUDA/cuDSS` (for N−1).
 - **Pandapower & PSS/E Interoperability**: Drop-in `NewtonSolver` acceleration for pandapower `ppc`/`ppci` matrices (zero-copy NumPy input access and zero-allocation `extract_results()`), plus native ECS importers for pandapower networks, CSV-ZIP, JSON, PSS/E v33 `.raw`, and Apache Arrow/Parquet archives (`bevy_archive 0.5`).
 
 ---
@@ -55,7 +55,7 @@ With the sparse pattern prepared once, RustPower writes numerical values straigh
 
 - **Python**: `grid.prepare_qlim(remote_groups=..., backend="global" | "schur", initialization="source" | "base-ac")` builds a reusable `QlimStudy` supporting `run()`, `run_cpf()`, live `set_remote_setpoint()` updates without symbolic rebuilds, and `apply()`. See the [Python Box-MCP & CPF guide](docs/python_api.md#single-loop-box-mcp-q-limits--coordinated-rvc).
 - **Rust**: `kron_ecs::prepare_augmented` / `AugmentedStudy` exposes the same dual-backend engine (`AugmentedBackend::Global | Schur`), plus full `KronHost` composability for DERs (`StoragePlugin`, `VscPlugin`) and recursive `VirtualPowerPlantMesh` subdomains with localized active-power interchange caps (`VppActiveInterchange`).
-- **Backends**: Works out of the box on pure-Rust `RSLAB` as well as `KLU` and `Faer`.
+- **Backends**: Works out of the box on pure-Rust `Faer` as well as `KLU`.
 
 ### Continuation Power Flow (CPF)
 
@@ -63,7 +63,7 @@ Available in both Rust (`crate::cpf`, `kron_ecs::KronCpfKernel`) and Python (`gr
 
 ### Levenberg-Marquardt Power Flow (LMPF)
 
-`prepare_lmpf()` captures a fixed-topology model and its augmented sparse structure for exact or Gauss-Newton trust-region solves without mutating the source grid. Uses pure-Rust `QDLDL` by default, with optional `backend="rslab-ldlt"`. See the [Python LMPF guide](docs/python_api.md#levenberg-marquardt-power-flow).
+`prepare_lmpf()` captures a fixed-topology model and its augmented sparse structure for exact or Gauss-Newton trust-region solves without mutating the source grid. Uses pure-Rust `QDLDL` by default. See the [Python LMPF guide](docs/python_api.md#levenberg-marquardt-power-flow).
 
 ### Experimental N−1 Contingency Studies
 
@@ -111,10 +111,9 @@ rustpower = "0.6.1"
 ```
 
 Available Cargo features:
-- `rslab` *(default)*: Pure-Rust RSLAB auto/LU backend for ordinary power flow and LDLᵀ backend for LMPF (`prepare_lmpf(backend="rslab-ldlt")`).
+- `faer` *(default)*: Pure-Rust portable sparse LU backend for ordinary power flow, Box-MCP, and CPF.
 - `qdldl` *(default)*: Pure-Rust QDLDL backend for symmetric-indefinite LMPF augmented systems.
 - `arrow` *(default)*: Apache Arrow and Parquet snapshot persistence via `bevy_archive 0.5`.
-- `faer`: Pure-Rust portable sparse linear algebra backend.
 - `klu` / `klu_dyn`: SuiteSparse KLU direct sparse solver (static or dynamic linking).
 - `python`: PyO3 Python C-extension bindings.
 - `experimental_n1`: Fixed-partition N−1 contingency screening with parallel CPU workers.

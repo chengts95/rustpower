@@ -73,14 +73,10 @@ pub struct LmpfReport {
 pub enum LmpfBackend {
     #[default]
     Qdldl,
-    #[cfg(feature = "rslab")]
-    RslabLdlt,
 }
 
 enum LinearSolver {
     Default(DefaultLmSolver),
-    #[cfg(feature = "rslab")]
-    Rslab(crate::basic::solver::RslabLdltSolver),
 }
 
 impl Solve for LinearSolver {
@@ -94,24 +90,18 @@ impl Solve for LinearSolver {
     ) -> Result<(), &'static str> {
         match self {
             Self::Default(solver) => solver.solve(ap, ai, ax, b, n),
-            #[cfg(feature = "rslab")]
-            Self::Rslab(solver) => solver.solve(ap, ai, ax, b, n),
         }
     }
 
     fn resolve(&mut self, b: &mut [f64]) -> Result<(), &'static str> {
         match self {
             Self::Default(solver) => solver.resolve(b),
-            #[cfg(feature = "rslab")]
-            Self::Rslab(solver) => solver.resolve(b),
         }
     }
 
     fn reset(&mut self) {
         match self {
             Self::Default(solver) => solver.reset(),
-            #[cfg(feature = "rslab")]
-            Self::Rslab(solver) => solver.reset(),
         }
     }
 }
@@ -128,8 +118,6 @@ impl PreparedLmpf {
         match &self.solver {
             LinearSolver::Default(_) if cfg!(feature = "qdldl") => "qdldl",
             LinearSolver::Default(_) => "default",
-            #[cfg(feature = "rslab")]
-            LinearSolver::Rslab(_) => "rslab-ldlt",
         }
     }
 
@@ -146,10 +134,6 @@ impl PreparedLmpf {
         );
         let solver = match backend {
             LmpfBackend::Qdldl => LinearSolver::Default(DefaultLmSolver::default()),
-            #[cfg(feature = "rslab")]
-            LmpfBackend::RslabLdlt => {
-                LinearSolver::Rslab(crate::basic::solver::RslabLdltSolver::default())
-            }
         };
         Self {
             mat,
