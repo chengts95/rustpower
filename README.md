@@ -3,12 +3,13 @@
 [![Crates.io](https://img.shields.io/crates/v/rustpower.svg)](https://crates.io/crates/rustpower)
 [![Docs.rs](https://docs.rs/rustpower/badge.svg)](https://docs.rs/rustpower)
 [![CI](https://github.com/chengts95/rustpower/actions/workflows/rust.yml/badge.svg)](https://github.com/chengts95/rustpower/actions)
+[![arXiv](https://img.shields.io/badge/arXiv-2611.39214-b31b1b.svg)](https://arxiv.org/abs/2611.39214)
 
 A fast, modular power system simulation library in Rust with Python bindings—built on Bevy ECS and pure-Rust sparse solvers (`RSLAB`, `QDLDL`), with optional `KLU`, `Faer`, and Windows `CUDA` acceleration.
 
-## What's New: Farewell to Outer-Loop PV/PQ Switching
+## Beyond Legacy Solvers: Farewell to Outer-Loop PV/PQ Switching
 
-To our knowledge, RustPower is the first open-source power-flow engine to unify single-loop bidirectional **Box-MCP** Q-limits, coordinated multi-generator **RVC**, and full lower-branch **SNB/LIB Continuation Power Flow** on an invariant sparse factorization—eliminating outer PV→PQ rebuild loops and external voltage-control iterations all the way up to 70,000-bus grids.
+Thanks to its flexible ECS architecture, RustPower unlocks modern numerical algorithms that traditional monolithic power-flow software struggles to adopt. Using a single-loop [**semismooth Newton / Box-MCP**](https://arxiv.org/abs/2611.39214) formulation, it delivers uniquely reliable generator Q-limits, coordinated remote voltage control (RVC), and full-branch continuation power flow (CPF)—replacing decades-old outer PV/PQ switching loops, external voltage-control heuristics, and fragile limit-induced CPF restarts with one unified Newton framework.
 
 ![Unified Box-MCP Continuation Power Flow on IEEE 118 with Local Q-Limits and Coordinated RVC](docs/images/cpf-box-mcp-rvc.gif)
 
