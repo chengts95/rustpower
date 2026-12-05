@@ -1,7 +1,7 @@
 //! Entity-oriented N-1 orchestration over a borrowed, immutable prepared baseline.
 use super::{
-    BranchIdentity, BridgeCut, N1Config, N1EventBatch, N1Initialization, N1Reporting, N1Summary,
-    PreparedN1, execution::run_round,
+    BranchIdentity, BridgeCut, N1Config, N1EventBatch, N1Initialization, N1QlimBackend,
+    N1Reporting, N1Summary, PreparedN1, execution::run_round,
 };
 use crate::{
     basic::ecs::elements::{BusMatrixIndex, NodeAggRes, OutOfService, TargetBusMatrixIndex},
@@ -305,9 +305,31 @@ pub fn prepare_n1_qlim_for(
     remote_groups: Option<&[RemoteVoltageGroup]>,
     qlim_options: QlimOptions,
 ) -> Result<PreparedN1, N1StudyError> {
-    let mut prepared =
-        super::prepare_n1_with_qlim(world, remote_groups, qlim_options, N1Initialization::BaseAc)
-            .map_err(N1StudyError::Baseline)?;
+    prepare_n1_qlim_for_backend(
+        world,
+        faults,
+        remote_groups,
+        qlim_options,
+        N1QlimBackend::default(),
+    )
+}
+
+/// Prepare a Box-MCP Q-limit / RVC-enabled N-1 snapshot with an explicit [`N1QlimBackend`].
+pub fn prepare_n1_qlim_for_backend(
+    world: &mut World,
+    faults: N1FaultSet,
+    remote_groups: Option<&[RemoteVoltageGroup]>,
+    qlim_options: QlimOptions,
+    backend: N1QlimBackend,
+) -> Result<PreparedN1, N1StudyError> {
+    let mut prepared = super::prepare_n1_with_qlim_backend(
+        world,
+        remote_groups,
+        qlim_options,
+        N1Initialization::BaseAc,
+        backend,
+    )
+    .map_err(N1StudyError::Baseline)?;
     prepared.load_faults(faults)?;
     Ok(prepared)
 }

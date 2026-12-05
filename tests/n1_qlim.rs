@@ -524,6 +524,149 @@ fn unconstrained_and_qlim_allocation_stats_invariants() {
 }
 
 #[test]
+fn delta_schur_and_global_backends_agree_to_machine_precision() {
+    let base_net = load_network("cases/IEEE118/data.zip");
+    let rvc = ieee118_rvc_groups_index();
+    let opts = QlimOptions {
+        tol: 1e-11,
+        max_iter: 50,
+        gamma_scale: 0.05,
+        qlim_activation_tol: 1e-4,
+        ..Default::default()
+    };
+
+    let mut grid_d = init_grid(base_net.clone());
+    let prep_d = prepare_n1_with_qlim_backend(
+        grid_d.world_mut(),
+        Some(&rvc),
+        opts,
+        N1Initialization::BaseAc,
+        N1QlimBackend::DeltaSchur,
+    )
+    .expect("prepare DeltaSchur");
+    assert_eq!(
+        prep_d.base().baseline().qlim_backend(),
+        Some(N1QlimBackend::DeltaSchur)
+    );
+
+    let mut grid_g = init_grid(base_net.clone());
+    let prep_g = prepare_n1_with_qlim_backend(
+        grid_g.world_mut(),
+        Some(&rvc),
+        opts,
+        N1Initialization::BaseAc,
+        N1QlimBackend::Global,
+    )
+    .expect("prepare Global");
+    assert_eq!(
+        prep_g.base().baseline().qlim_backend(),
+        Some(N1QlimBackend::Global)
+    );
+
+    // 1. 4-worker StatusOnly full N-1 agreement (both BaseAc and DcPerCase).
+    for init in [N1Initialization::BaseAc, N1Initialization::DcPerCase] {
+        let mut ev_d = Vec::new();
+        let rep_d = prep_d
+            .study()
+            .unwrap()
+            .execute(
+                N1RunOptions {
+                    config: N1Config {
+                        workers: 4,
+                        batch_size: 8,
+                        max_iter: 50,
+                        tolerance: 1e-10,
+                        reporting: N1Reporting::StatusOnly,
+                        ..Default::default()
+                    },
+                    initialization: Some(init),
+                    emit_all: false,
+                },
+                |b| ev_d.extend(b.events),
+            )
+            .expect("DeltaSchur run");
+        let mut ev_g = Vec::new();
+        let rep_g = prep_g
+            .study()
+            .unwrap()
+            .execute(
+                N1RunOptions {
+                    config: N1Config {
+                        workers: 4,
+                        batch_size: 8,
+                        max_iter: 50,
+                        tolerance: 1e-10,
+                        reporting: N1Reporting::StatusOnly,
+                        ..Default::default()
+                    },
+                    initialization: Some(init),
+                    emit_all: false,
+                },
+                |b| ev_g.extend(b.events),
+            )
+            .expect("Global run");
+        assert_eq!(rep_d.processed(), rep_g.processed());
+        assert_eq!(rep_d.passed(), rep_g.passed());
+        assert_eq!(rep_d.violated(), rep_g.violated());
+        assert_eq!(rep_d.numerical_failed(), rep_g.numerical_failed());
+        assert_eq!(rep_d.islanded(), rep_g.islanded());
+        let rej_d: BTreeSet<_> = ev_d.iter().map(|e| e.outage).collect();
+        let rej_g: BTreeSet<_> = ev_g.iter().map(|e| e.outage).collect();
+        assert_eq!(rej_d, rej_g);
+    }
+
+    // 2. Machine-precision voltage parity (< 1e-10) on 10 non-islanded outages (lines + trafos).
+    let base_d = prep_d.base().baseline();
+    let cat_d = prep_d.base().catalog();
+    let base_g = prep_g.base().baseline();
+    let cat_g = prep_g.base().catalog();
+    let topo = prep_d.topology();
+    let mut w_d = N1Worker::new_ac(base_d);
+    let mut p_d = WorkerPatchState::default();
+    let mut w_g = N1Worker::new_ac(base_g);
+    let mut p_g = WorkerPatchState::default();
+
+    let mut checked = 0usize;
+    for idx_d in prep_d.active_branches() {
+        if topo
+            .bridge_cut(idx_d)
+            .is_some_and(|c| c.slackless_bus_count() > 0)
+        {
+            continue;
+        }
+        let id = cat_d.identities()[idx_d];
+        let idx_g = cat_g
+            .identities()
+            .iter()
+            .position(|&x| x == id)
+            .expect("matching branch id");
+        let t_d = OutageTask::for_ac_branch(base_d, cat_d, idx_d, checked).unwrap();
+        let t_g = OutageTask::for_ac_branch(base_g, cat_g, idx_g, checked).unwrap();
+        p_d.apply(&mut w_d, base_d, &t_d).unwrap();
+        p_g.apply(&mut w_g, base_g, &t_g).unwrap();
+        let sol_d = w_d.solve_ac_current(base_d, 50, 1e-11);
+        let sol_g = w_g.solve_ac_current(base_g, 50, 1e-11);
+        assert!(sol_d.converged, "DeltaSchur failed on {id:?}");
+        assert!(sol_g.converged, "Global failed on {id:?}");
+
+        let mut max_dv = 0.0_f64;
+        for (perm_d, &orig) in base_d.from_perm().iter().enumerate() {
+            let perm_g = base_g.to_perm()[orig];
+            max_dv = max_dv.max((sol_d.voltage[perm_d] - sol_g.voltage[perm_g]).norm());
+        }
+        assert!(
+            max_dv < 1e-10,
+            "DeltaSchur vs Global max|dV| = {max_dv:.3e} >= 1e-10 on {id:?}"
+        );
+        checked += 1;
+        if checked == 10 {
+            break;
+        }
+    }
+    assert_eq!(checked, 10);
+}
+
+#[test]
 #[ignore]
 fn bench_4workers_qlim_vs_unconstrained() {
     use std::time::Instant;

@@ -256,6 +256,7 @@ class PowerGrid:
                    line_loading_limit: Optional[float] = None,
                    enforce_q_lims: bool = False,
                    remote_groups: Optional[Sequence[RemoteVoltageGroup]] = None,
+                   qlim_backend: Literal["delta-schur", "global"] = "delta-schur",
                    allow_pv_release: bool = True,
                    gamma_scale: float = 0.05,
                    qlim_activation_tol: float = 1e-4) -> N1Study: ...
@@ -446,6 +447,8 @@ class N1Report:
 class N1Study:
     @property
     def has_qlim(self) -> bool: ...
+    @property
+    def qlim_backend(self) -> Optional[Literal["delta-schur", "global"]]: ...
     @property
     def faults(self) -> N1Faults: ...
     @property

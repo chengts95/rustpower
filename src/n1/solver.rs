@@ -5,11 +5,14 @@ use crate::{
     basic::{
         dcpf::DcpfModel,
         ecs::powerflow::systems::PowerFlowMat,
-        jacobian_cache::JacobianCache,
+        jacobian_cache::{JacobianCache, mirror_positions},
         newtonpf::{csc_matvec_and_scalc, fill_f_from_scalc},
     },
     kron_ecs::extract::ExtractedGridBundle,
-    qlim::model::{LocalPvSpec, PreparedRemoteGroup, PreparedRemoteMember, QlimOptions},
+    qlim::{
+        kernels::{LocalPvMode, RemoteMode},
+        model::{LocalPvSpec, PreparedRemoteGroup, PreparedRemoteMember, QlimOptions},
+    },
 };
 use nalgebra::DVector;
 use nalgebra_sparse::CscMatrix;
@@ -29,7 +32,7 @@ pub(super) struct SharedAnalysis {
     rows: Vec<i64>,
 }
 impl SharedAnalysis {
-    fn new(offsets: &[usize], rows: &[usize]) -> Result<Self, String> {
+    pub(super) fn new(offsets: &[usize], rows: &[usize]) -> Result<Self, String> {
         let offsets: Vec<i64> = offsets
             .iter()
             .map(|&x| i64::try_from(x))
@@ -64,12 +67,47 @@ impl SharedAnalysis {
     }
 }
 
+/// Linear-algebra backend for Box-MCP Q-limit and coordinated RVC enforcement inside N-1 workers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum N1QlimBackend {
+    /// Base-adapted Delta-Schur: absorbs base-clamped PV buses into `J_0` and solves only
+    /// active-set deltas `k = |ΔA| + n_rvc` via Wavefront Schur (fastest for N-1 screening).
+    #[default]
+    DeltaSchur,
+    /// Unified Global fixed-pattern (`npv = 0, npq = active` masked Jacobian + RVC border):
+    /// zero re-partitioning and single unified PV state machine (fallback for heavy `|ΔA|`).
+    Global,
+}
+
+impl N1QlimBackend {
+    pub fn parse(name: &str) -> Result<Self, String> {
+        match name {
+            "delta-schur" | "schur" => Ok(Self::DeltaSchur),
+            "global" => Ok(Self::Global),
+            _ => Err("qlim_backend must be 'delta-schur' or 'global'".into()),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DeltaSchur => "delta-schur",
+            Self::Global => "global",
+        }
+    }
+}
+
 /// Immutable Box-MCP Q-limit and coordinated RVC specification shared across all N-1 workers.
 pub(super) struct SharedQlimSpec {
+    pub(super) backend: N1QlimBackend,
     pub(super) pv_specs: Vec<LocalPvSpec>,
     pub(super) remote_groups: Vec<PreparedRemoteGroup>,
     pub(super) mirror: Vec<usize>,
     pub(super) options: QlimOptions,
+    /// Converged base-case active set used for warm starts on `BaseAc` contingencies.
+    pub(super) base_pv_modes: Vec<LocalPvMode>,
+    pub(super) base_rvc_modes: Vec<RemoteMode>,
+    pub(super) base_rvc_lambda: Vec<f64>,
+    pub(super) has_base_warm_start: bool,
 }
 
 impl SharedQlimSpec {
@@ -85,7 +123,40 @@ impl SharedQlimSpec {
                 .iter()
                 .map(|g| g.members.capacity() * std::mem::size_of::<PreparedRemoteMember>())
                 .sum::<usize>()
+            + self.base_pv_modes.capacity() * std::mem::size_of::<LocalPvMode>()
+            + self.base_rvc_modes.capacity() * std::mem::size_of::<RemoteMode>()
+            + self.base_rvc_lambda.capacity() * std::mem::size_of::<f64>()
     }
+}
+
+/// Permute a square CSC matrix under `new_index = old_to_new[old_index]`.
+fn permute_csc(
+    y: &CscMatrix<Complex64>,
+    new_to_old: &[usize],
+    old_to_new: &[usize],
+) -> CscMatrix<Complex64> {
+    let n = y.ncols();
+    let old_p = y.col_offsets();
+    let old_i = y.row_indices();
+    let old_v = y.values();
+    let mut new_p = Vec::with_capacity(n + 1);
+    let mut new_i = Vec::with_capacity(old_i.len());
+    let mut new_v = Vec::with_capacity(old_v.len());
+    let mut col_buf: Vec<(usize, Complex64)> = Vec::new();
+    new_p.push(0);
+    for &old_c in new_to_old {
+        col_buf.clear();
+        for pos in old_p[old_c]..old_p[old_c + 1] {
+            col_buf.push((old_to_new[old_i[pos]], old_v[pos]));
+        }
+        col_buf.sort_unstable_by_key(|&(r, _)| r);
+        for &(r, val) in &col_buf {
+            new_i.push(r);
+            new_v.push(val);
+        }
+        new_p.push(new_i.len());
+    }
+    CscMatrix::try_from_csc_data(n, n, new_p, new_i, new_v).expect("valid permuted CSC")
 }
 
 /// The main system owns this object until all worker calls have finished.
@@ -189,6 +260,7 @@ impl SharedBaseline {
         bundle: ExtractedGridBundle,
         p_shift_orig: &[f64],
         options: QlimOptions,
+        backend: N1QlimBackend,
     ) -> Result<Self, String> {
         options.validate()?;
         if !bundle.terminal_units.is_empty() || !bundle.poi_rvc_stars.is_empty() {
@@ -232,6 +304,15 @@ impl SharedBaseline {
         };
         let s_bus = DVector::from_vec(grid.s_base_pu);
         let v_init = DVector::from_vec(grid.v_init);
+        let j_pattern = match backend {
+            N1QlimBackend::DeltaSchur => grid.j_pat,
+            N1QlimBackend::Global => JacobianCache::build_from_permuted(
+                grid.y_host.col_offsets(),
+                grid.y_host.row_indices(),
+                0,
+                active,
+            ),
+        };
         let dc_model = DcpfModel::from_ybus(
             &grid.y_host,
             &v_init,
@@ -239,7 +320,7 @@ impl SharedBaseline {
             &grid.orig_to_host_perm,
             shift,
         );
-        let ac_analysis = SharedAnalysis::new(&grid.j_pat.j_col_ptrs, &grid.j_pat.j_row_indices)?;
+        let ac_analysis = SharedAnalysis::new(&j_pattern.j_col_ptrs, &j_pattern.j_row_indices)?;
         let dc_analysis = SharedAnalysis::new(&dc_model.col_ptrs, &dc_model.row_indices)?;
 
         let mut pv_specs: Vec<LocalPvSpec> =
@@ -248,6 +329,8 @@ impl SharedBaseline {
         let remote_groups: Vec<PreparedRemoteGroup> =
             bundle.remote_rvcs.into_iter().map(|s| s.group).collect();
 
+        let n_pv = pv_specs.len();
+        let n_rvc = remote_groups.len();
         Ok(Self {
             id: NEXT_BASELINE.fetch_add(1, Ordering::Relaxed),
             y_bus: grid.y_host,
@@ -258,17 +341,186 @@ impl SharedBaseline {
             npq: grid.npq,
             to_perm: grid.orig_to_host_perm,
             from_perm: grid.perm_to_orig,
-            j_pattern: grid.j_pat,
+            j_pattern,
             dc_model,
             ac_analysis,
             dc_analysis,
             qlim: Some(SharedQlimSpec {
+                backend,
                 pv_specs,
                 remote_groups,
                 mirror: grid.mirror,
                 options,
+                base_pv_modes: vec![LocalPvMode::Pv; n_pv],
+                base_rvc_modes: vec![RemoteMode::Regulating; n_rvc],
+                base_rvc_lambda: vec![0.0; n_rvc],
+                has_base_warm_start: false,
             }),
         })
+    }
+
+    /// Absorb base-case Q-clamped PV buses into `SharedBaseline`'s PQ partition (Base-Adapted
+    /// Delta-Schur) and cache the converged base active set for zero-waste contingency warm starts.
+    ///
+    /// Returns the base AC solution remapped into the adapted baseline's solver order.
+    pub(super) fn adapt_to_base_qlim(
+        &mut self,
+        p_shift_orig: &[f64],
+        max_iter: usize,
+        tol: f64,
+    ) -> Result<CaseSolution, String> {
+        let mut engine = N1Worker::new(self);
+        let mut solution = engine.solve_base(self, max_iter, tol);
+        if !solution.converged {
+            return Err(format!(
+                "N-1 Q-limit base AC solve failed at {:?}: {}",
+                solution.stage,
+                solution
+                    .error
+                    .as_deref()
+                    .unwrap_or("residual exceeds tolerance")
+            ));
+        }
+        let (base_pv_modes, base_rvc_modes, base_rvc_lambda) = engine
+            .snapshot_qlim_active_set()
+            .ok_or("worker missing Q-limit state after base solve")?;
+
+        // Global backend keeps the original fixed full-PQ CSC pattern with zero re-partitioning.
+        if self.qlim_backend() == Some(N1QlimBackend::Global) {
+            if let Some(spec) = self.qlim.as_mut() {
+                spec.base_pv_modes = base_pv_modes;
+                spec.base_rvc_modes = base_rvc_modes;
+                spec.base_rvc_lambda = base_rvc_lambda;
+                spec.has_base_warm_start = true;
+            }
+            self.set_ac_start(&solution.voltage)?;
+            return Ok(solution);
+        }
+
+        let n = self.v_init.len();
+        let old_npq = self.npq;
+        let active = self.npq + self.npv;
+
+        let mut is_clamped_old = vec![false; n];
+        let mut clamped_count = 0usize;
+        if let Some(spec) = self.qlim.as_ref() {
+            for (pv, &mode) in spec.pv_specs.iter().zip(base_pv_modes.iter()) {
+                if mode != LocalPvMode::Pv && pv.perm_bus >= old_npq && pv.perm_bus < active {
+                    is_clamped_old[pv.perm_bus] = true;
+                    clamped_count += 1;
+                }
+            }
+        }
+
+        if clamped_count == 0 {
+            if let Some(spec) = self.qlim.as_mut() {
+                spec.base_pv_modes = base_pv_modes;
+                spec.base_rvc_modes = base_rvc_modes;
+                spec.base_rvc_lambda = base_rvc_lambda;
+                spec.has_base_warm_start = true;
+            }
+            self.set_ac_start(&solution.voltage)?;
+            return Ok(solution);
+        }
+
+        // Re-partition active buses: [old_PQ | base_clamped_PV | base_unclamped_PV | Slack].
+        let mut new_to_old = Vec::with_capacity(n);
+        for k in 0..old_npq {
+            new_to_old.push(k);
+        }
+        for k in old_npq..active {
+            if is_clamped_old[k] {
+                new_to_old.push(k);
+            }
+        }
+        let new_npq = new_to_old.len();
+        for k in old_npq..active {
+            if !is_clamped_old[k] {
+                new_to_old.push(k);
+            }
+        }
+        let new_npv = new_to_old.len() - new_npq;
+        for k in active..n {
+            new_to_old.push(k);
+        }
+
+        let mut old_to_new = vec![0usize; n];
+        for (new_k, &old_k) in new_to_old.iter().enumerate() {
+            old_to_new[old_k] = new_k;
+        }
+
+        let new_y = permute_csc(&self.y_bus, &new_to_old, &old_to_new);
+        let new_mirror = mirror_positions(&new_y);
+        let new_j = JacobianCache::build_from_permuted(
+            new_y.col_offsets(),
+            new_y.row_indices(),
+            new_npv,
+            new_npq,
+        );
+        let new_s_bus = DVector::from_fn(n, |r, _| self.s_bus[new_to_old[r]]);
+        let new_v_init = DVector::from_fn(n, |r, _| self.v_init[new_to_old[r]]);
+        let new_from_perm: Vec<usize> = new_to_old.iter().map(|&ok| self.from_perm[ok]).collect();
+        let mut new_to_perm = vec![0usize; n];
+        for (perm, &orig) in new_from_perm.iter().enumerate() {
+            new_to_perm[orig] = perm;
+        }
+
+        let zero_shift;
+        let shift = if p_shift_orig.is_empty() {
+            zero_shift = vec![0.0; n];
+            &zero_shift[..]
+        } else {
+            p_shift_orig
+        };
+        let new_dc_model = DcpfModel::from_ybus(&new_y, &new_v_init, active, &new_to_perm, shift);
+        let new_ac_analysis = SharedAnalysis::new(&new_j.j_col_ptrs, &new_j.j_row_indices)?;
+        let new_dc_analysis =
+            SharedAnalysis::new(&new_dc_model.col_ptrs, &new_dc_model.row_indices)?;
+
+        let new_v_sol: Vec<Complex64> = new_to_old.iter().map(|&ok| solution.voltage[ok]).collect();
+        solution.voltage = new_v_sol;
+
+        if let Some(spec) = self.qlim.as_mut() {
+            let mut paired: Vec<(LocalPvSpec, LocalPvMode)> = spec
+                .pv_specs
+                .iter()
+                .copied()
+                .zip(base_pv_modes.into_iter())
+                .map(|(mut pv, mode)| {
+                    pv.perm_bus = old_to_new[pv.perm_bus];
+                    (pv, mode)
+                })
+                .collect();
+            paired.sort_unstable_by_key(|(pv, _)| pv.perm_bus);
+            spec.pv_specs = paired.iter().map(|(pv, _)| *pv).collect();
+            spec.base_pv_modes = paired.iter().map(|(_, m)| *m).collect();
+            for grp in &mut spec.remote_groups {
+                grp.target_perm_bus = old_to_new[grp.target_perm_bus];
+                for m in &mut grp.members {
+                    m.perm_bus = old_to_new[m.perm_bus];
+                }
+            }
+            spec.mirror = new_mirror;
+            spec.base_rvc_modes = base_rvc_modes;
+            spec.base_rvc_lambda = base_rvc_lambda;
+            spec.has_base_warm_start = true;
+        }
+
+        self.id = NEXT_BASELINE.fetch_add(1, Ordering::Relaxed);
+        self.y_bus = new_y;
+        self.s_bus = new_s_bus;
+        self.v_init = new_v_init;
+        self.npq = new_npq;
+        self.npv = new_npv;
+        self.to_perm = new_to_perm;
+        self.from_perm = new_from_perm;
+        self.j_pattern = new_j;
+        self.dc_model = new_dc_model;
+        self.ac_analysis = new_ac_analysis;
+        self.dc_analysis = new_dc_analysis;
+        self.ac_start = None;
+        self.set_ac_start(&solution.voltage)?;
+        Ok(solution)
     }
     /// Publish the main system's converged base AC voltage, in solver order.
     /// This changes the numerical initial guess only; patterns and symbolic
@@ -285,13 +537,15 @@ impl SharedBaseline {
             );
         }
         let active = self.npq + self.npv;
-        for k in self.npq..active {
-            if (voltage[k].norm() - self.v_init[k].norm()).abs()
-                > 1e-8 * self.v_init[k].norm().max(1.0)
-            {
-                return Err(format!(
-                    "base AC voltage changes the PV magnitude at solver bus {k}"
-                ));
+        if self.qlim_backend() != Some(N1QlimBackend::Global) {
+            for k in self.npq..active {
+                if (voltage[k].norm() - self.v_init[k].norm()).abs()
+                    > 1e-8 * self.v_init[k].norm().max(1.0)
+                {
+                    return Err(format!(
+                        "base AC voltage changes the PV magnitude at solver bus {k}"
+                    ));
+                }
             }
         }
         for k in active..voltage.len() {
@@ -387,6 +641,10 @@ impl SharedBaseline {
     pub fn has_qlim(&self) -> bool {
         self.qlim.is_some()
     }
+    /// Selected Box-MCP linear-algebra backend, or `None` for unconstrained N-1.
+    pub fn qlim_backend(&self) -> Option<N1QlimBackend> {
+        self.qlim.as_ref().map(|q| q.backend)
+    }
     pub(super) fn qlim(&self) -> Option<&SharedQlimSpec> {
         self.qlim.as_ref()
     }
@@ -426,10 +684,10 @@ impl LinearSolveStats {
 pub(super) struct NumericKlu {
     solver: KLUSolver,
     rhs_backup: Vec<f64>,
-    stats: LinearSolveStats,
+    pub(super) stats: LinearSolveStats,
 }
 impl NumericKlu {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             solver: KLUSolver::default(),
             rhs_backup: Vec::new(),
@@ -695,7 +953,7 @@ pub struct SharedAllocationStats {
     pub symbolic_bytes: usize,
 }
 impl NumericKlu {
-    fn allocation_stats(&self) -> KluAllocationStats {
+    pub(super) fn allocation_stats(&self) -> KluAllocationStats {
         unsafe {
             let common = &*self.solver.common;
             let mut stats = KluAllocationStats {
@@ -826,7 +1084,7 @@ impl N1Worker {
             va: vec![0.; n],
             ibus: vec![Complex64::new(0., 0.); n],
             s_calc: vec![Complex64::new(0., 0.); n],
-            mismatch: vec![0.; active + base.npq],
+            mismatch: vec![0.; base.j_pattern.j_col_ptrs.len().saturating_sub(1)],
             dc_numeric: with_dc.then(NumericKlu::new),
             ac_numeric: NumericKlu::new(),
             qlim: base
@@ -975,7 +1233,7 @@ impl N1Worker {
         for k in 0..active {
             self.v[k] = Complex64::from_polar(base.v_init[k].norm(), self.dc_rhs[k]);
         }
-        self.solve_newton(base, max_iter, tol)
+        self.solve_newton_mode(base, max_iter, tol, false)
     }
     /// AC-only N-1 solve from the main system's base AC voltage. Current private
     /// Ybus values must represent this scenario; no DCPF arrays or solve are used.
@@ -1020,11 +1278,17 @@ impl N1Worker {
         };
         self.ac_started = Some(Instant::now());
         self.v.copy_from_slice(start);
-        self.solve_newton(base, max_iter, tol)
+        self.solve_newton_mode(base, max_iter, tol, true)
     }
-    fn solve_newton(&mut self, base: &SharedBaseline, max_iter: usize, tol: f64) -> CaseStatus {
+    fn solve_newton_mode(
+        &mut self,
+        base: &SharedBaseline,
+        max_iter: usize,
+        tol: f64,
+        warm_active_set: bool,
+    ) -> CaseStatus {
         if base.qlim().is_some() {
-            return self.solve_newton_qlim(base, max_iter, tol);
+            return self.solve_newton_qlim(base, max_iter, tol, warm_active_set);
         }
         let active = base.npv + base.npq;
         for k in 0..self.v.len() {

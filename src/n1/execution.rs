@@ -1,8 +1,9 @@
 //! Streaming single-branch contingencies on worker-local Apps.
 use super::{
-    BranchIdentity, CaseSolution, LinearSolveStats, N1Topology, N1Worker, PreparedBase, SolveStage,
+    BranchIdentity, CaseSolution, LinearSolveStats, N1QlimBackend, N1Topology, N1Worker,
+    PreparedBase, SolveStage,
     outage::{OutageTask, WorkerPatchState},
-    runner::{prepare_base, prepare_base_with_qlim},
+    runner::{prepare_base, prepare_base_with_qlim_and_solution},
     solver::CaseStatus,
     watch::{WatchHits, WatchPlan},
 };
@@ -146,12 +147,28 @@ pub fn prepare_n1_with_qlim(
     qlim_options: QlimOptions,
     initialization: N1Initialization,
 ) -> Result<PreparedN1, String> {
-    let mut base = prepare_base_with_qlim(world, remote_groups, qlim_options)?;
+    prepare_n1_with_qlim_backend(
+        world,
+        remote_groups,
+        qlim_options,
+        initialization,
+        N1QlimBackend::default(),
+    )
+}
+
+/// Prepare a reusable Box-MCP Q-limit / RVC N-1 baseline with an explicit [`N1QlimBackend`].
+pub fn prepare_n1_with_qlim_backend(
+    world: &mut World,
+    remote_groups: Option<&[RemoteVoltageGroup]>,
+    qlim_options: QlimOptions,
+    initialization: N1Initialization,
+    backend: N1QlimBackend,
+) -> Result<PreparedN1, String> {
+    let (base, solved) =
+        prepare_base_with_qlim_and_solution(world, remote_groups, qlim_options, backend)?;
     let topology = N1Topology::from_baseline(base.baseline(), base.catalog())?;
     let base_solution = match initialization {
-        N1Initialization::BaseAc => Some(
-            base.initialize_ac_start(qlim_options.max_iter.max(50), qlim_options.tol.min(1e-10))?,
-        ),
+        N1Initialization::BaseAc => Some(solved),
         N1Initialization::DcPerCase => None,
     };
     let watch =
@@ -339,18 +356,89 @@ struct State {
 }
 #[derive(Message)]
 struct ExecuteGroup;
+/// Unconstrained fixed-partition N-1 worker plugin.
 struct N1WorkerPlugin;
 impl Plugin for N1WorkerPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ExecuteGroup>();
-        app.add_systems(Update, solve_group);
+        app.add_systems(Update, solve_group_unconstrained);
     }
 }
-fn solve_group(
+/// Base-Adapted Delta-Schur Box-MCP Q-limit / RVC worker plugin.
+struct N1DeltaSchurPlugin;
+impl Plugin for N1DeltaSchurPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_message::<ExecuteGroup>();
+        app.add_systems(Update, solve_group_delta_schur);
+    }
+}
+/// Unified Global fixed-pattern (`npv = 0, npq = active`) Box-MCP Q-limit / RVC worker plugin.
+struct N1GlobalQlimPlugin;
+impl Plugin for N1GlobalQlimPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_message::<ExecuteGroup>();
+        app.add_systems(Update, solve_group_global_qlim);
+    }
+}
+fn solve_group_unconstrained(
+    messages: MessageReader<ExecuteGroup>,
+    input: Res<Input>,
+    state: ResMut<State>,
+) {
+    solve_group_with(
+        messages,
+        input,
+        state,
+        |engine, base, init, max_iter, tol| match init {
+            N1Initialization::BaseAc => engine.solve_ac_current_status(base, max_iter, tol),
+            N1Initialization::DcPerCase => engine.solve_current_status(base, max_iter, tol),
+        },
+    );
+}
+fn solve_group_delta_schur(
+    messages: MessageReader<ExecuteGroup>,
+    input: Res<Input>,
+    state: ResMut<State>,
+) {
+    solve_group_with(
+        messages,
+        input,
+        state,
+        |engine, base, init, max_iter, tol| {
+            debug_assert_eq!(base.qlim_backend(), Some(N1QlimBackend::DeltaSchur));
+            match init {
+                N1Initialization::BaseAc => engine.solve_ac_current_status(base, max_iter, tol),
+                N1Initialization::DcPerCase => engine.solve_current_status(base, max_iter, tol),
+            }
+        },
+    );
+}
+fn solve_group_global_qlim(
+    messages: MessageReader<ExecuteGroup>,
+    input: Res<Input>,
+    state: ResMut<State>,
+) {
+    solve_group_with(
+        messages,
+        input,
+        state,
+        |engine, base, init, max_iter, tol| {
+            debug_assert_eq!(base.qlim_backend(), Some(N1QlimBackend::Global));
+            match init {
+                N1Initialization::BaseAc => engine.solve_ac_current_status(base, max_iter, tol),
+                N1Initialization::DcPerCase => engine.solve_current_status(base, max_iter, tol),
+            }
+        },
+    );
+}
+fn solve_group_with<F>(
     mut messages: MessageReader<ExecuteGroup>,
     input: Res<Input>,
     mut state: ResMut<State>,
-) {
+    mut solve_case: F,
+) where
+    F: FnMut(&mut N1Worker, &super::SharedBaseline, N1Initialization, usize, f64) -> CaseStatus,
+{
     if messages.is_empty() {
         return;
     }
@@ -367,18 +455,13 @@ fn solve_group(
         let patched = state.patches.apply(&mut state.engine, base, &task);
         state.summary.patch_time += patch_started.elapsed();
         let solution = match patched {
-            Ok(()) => match state.initialization {
-                N1Initialization::BaseAc => {
-                    state
-                        .engine
-                        .solve_ac_current_status(base, config.max_iter, config.tolerance)
-                }
-                N1Initialization::DcPerCase => {
-                    state
-                        .engine
-                        .solve_current_status(base, config.max_iter, config.tolerance)
-                }
-            },
+            Ok(()) => solve_case(
+                &mut state.engine,
+                base,
+                state.initialization,
+                config.max_iter,
+                config.tolerance,
+            ),
             Err(error) => CaseStatus {
                 converged: false,
                 stage: SolveStage::NewtonFailed,
@@ -513,7 +596,17 @@ fn worker_app(
             ..Default::default()
         },
     });
-    app.add_plugins(N1WorkerPlugin);
+    match prepared.base.baseline().qlim_backend() {
+        None => {
+            app.add_plugins(N1WorkerPlugin);
+        }
+        Some(N1QlimBackend::DeltaSchur) => {
+            app.add_plugins(N1DeltaSchurPlugin);
+        }
+        Some(N1QlimBackend::Global) => {
+            app.add_plugins(N1GlobalQlimPlugin);
+        }
+    }
     app
 }
 fn execute_worker_group(

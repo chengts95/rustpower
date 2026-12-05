@@ -1,4 +1,4 @@
-//! Worker-private Box-MCP Q-limit, coordinated RVC, and Wavefront Schur solver
+//! Worker-private Box-MCP Q-limit, coordinated RVC, and Base-Adapted Delta-Schur solver
 //! operating directly on `N1Worker`'s patched buffers and borrowed `SharedBaseline`.
 
 use std::time::Instant;
@@ -15,20 +15,32 @@ use crate::{
 };
 
 use super::{
-    numeric::fill_jacobian,
-    solver::{CaseStatus, N1Worker, SharedBaseline, SharedQlimSpec, SolveStage},
+    numeric::{fill_jacobian, fill_jacobian_global_masked},
+    solver::{CaseStatus, N1QlimBackend, N1Worker, SharedBaseline, SharedQlimSpec, SolveStage},
 };
 
 #[derive(Clone, Copy)]
 enum BorderPortKind {
-    LocalPv { perm_bus: usize },
-    RemoteRvc { grp_idx: usize },
+    /// Base-unclamped PV bus (`perm_bus >= npq`) currently clamped at `QMin`/`QMax`.
+    LocalPvClamped {
+        perm_bus: usize,
+    },
+    /// Base-clamped PV bus (`perm_bus < npq`, absorbed into PQ) released back to `Pv`.
+    BaseClampedReleased {
+        pv_idx: usize,
+        perm_bus: usize,
+    },
+    RemoteRvc {
+        grp_idx: usize,
+    },
 }
 
 /// Reusable worker-private workspace for Box-MCP Q-limits and coordinated RVC.
 /// Absent (`None`) on unconstrained N-1 workers (0 extra bytes).
 pub(super) struct WorkerQlimState {
     pv_modes: Vec<LocalPvMode>,
+    released_q: Vec<f64>,
+    q_row_active: Vec<bool>,
     rvc_modes: Vec<RemoteMode>,
     rvc_lambda: Vec<f64>,
     perm_to_vm: Vec<usize>,
@@ -48,8 +60,15 @@ impl WorkerQlimState {
     pub(super) fn new(n_bus: usize, spec: &SharedQlimSpec) -> Self {
         let n_pv = spec.pv_specs.len();
         let n_rvc = spec.remote_groups.len();
+        let q_row_active = if spec.backend == N1QlimBackend::Global {
+            vec![true; n_bus]
+        } else {
+            Vec::new()
+        };
         Self {
             pv_modes: vec![LocalPvMode::Pv; n_pv],
+            released_q: vec![0.0; n_pv],
+            q_row_active,
             rvc_modes: vec![RemoteMode::Regulating; n_rvc],
             rvc_lambda: vec![0.0; n_rvc],
             perm_to_vm: vec![usize::MAX; n_bus],
@@ -69,12 +88,14 @@ impl WorkerQlimState {
     pub(super) fn allocated_bytes(&self) -> usize {
         self.pv_modes.capacity() * std::mem::size_of::<LocalPvMode>()
             + self.rvc_modes.capacity() * std::mem::size_of::<RemoteMode>()
-            + (self.rvc_lambda.capacity()
+            + (self.released_q.capacity()
+                + self.rvc_lambda.capacity()
                 + self.phi.capacity()
                 + self.schur_z_buf.capacity()
                 + self.inv_vm.capacity())
                 * std::mem::size_of::<f64>()
             + self.perm_to_vm.capacity() * std::mem::size_of::<usize>()
+            + self.q_row_active.capacity() * std::mem::size_of::<bool>()
             + self.active_ports.capacity() * std::mem::size_of::<BorderPortKind>()
             + self.col_slot.capacity() * std::mem::size_of::<Option<usize>>()
             + (self.s_calc_total.capacity() + self.start_v_backup.capacity())
@@ -90,7 +111,7 @@ impl WorkerQlimState {
     #[inline]
     fn clear_active_ports(&mut self) {
         for port in self.active_ports.drain(..) {
-            if let BorderPortKind::LocalPv { perm_bus, .. } = port {
+            if let BorderPortKind::LocalPvClamped { perm_bus } = port {
                 self.perm_to_vm[perm_bus] = usize::MAX;
             }
         }
@@ -112,7 +133,7 @@ impl WorkerQlimState {
     }
 }
 
-/// Emit sparse `(U_g, W_g, C_g)` for a saturated host PV bus `g_perm` directly from
+/// Emit sparse `(U_g, W_g, C_g)` for a saturated host PV bus `g_perm` (`>= npq`) directly from
 /// worker-patched `y_values` and shared `SharedBaseline` structure (zero allocation).
 #[allow(clippy::too_many_arguments)]
 fn emit_pv_border(
@@ -194,15 +215,51 @@ fn emit_pv_border(
 }
 
 impl N1Worker {
-    /// Single-loop Box-MCP Q-limit + coordinated RVC + Wavefront Schur Newton solve.
-    ///
-    /// Automatically retries once with a fresh `klu_l_factor` if warm-refactored pivots
-    /// from an earlier contingency fail to converge (zero symbolic rebuilds).
+    /// Snapshot the last solved Box-MCP active set (used once during base adaptation).
+    pub(super) fn snapshot_qlim_active_set(
+        &self,
+    ) -> Option<(Vec<LocalPvMode>, Vec<RemoteMode>, Vec<f64>)> {
+        self.qlim.as_ref().map(|q| {
+            (
+                q.pv_modes.clone(),
+                q.rvc_modes.clone(),
+                q.rvc_lambda.clone(),
+            )
+        })
+    }
+
+    /// Single-loop Box-MCP Q-limit + coordinated RVC Newton solve dispatching
+    /// according to the prepared [`N1QlimBackend`] (`DeltaSchur` or `Global`).
     pub(super) fn solve_newton_qlim(
         &mut self,
         base: &SharedBaseline,
         max_iter: usize,
         tol: f64,
+        warm_active_set: bool,
+    ) -> CaseStatus {
+        match base.qlim_backend() {
+            Some(N1QlimBackend::Global) => {
+                self.solve_newton_global_qlim(base, max_iter, tol, warm_active_set)
+            }
+            Some(N1QlimBackend::DeltaSchur) => {
+                self.solve_newton_delta_schur(base, max_iter, tol, warm_active_set)
+            }
+            None => self.failed(
+                SolveStage::NewtonFailed,
+                0,
+                f64::INFINITY,
+                "Q-limit solver invoked on unconstrained baseline".into(),
+            ),
+        }
+    }
+
+    /// Base-Adapted Delta-Schur Box-MCP Newton solve with single fresh-factor retry.
+    pub(super) fn solve_newton_delta_schur(
+        &mut self,
+        base: &SharedBaseline,
+        max_iter: usize,
+        tol: f64,
+        warm_active_set: bool,
     ) -> CaseStatus {
         let had_prior_numeric = self.ac_numeric.has_numeric();
         if had_prior_numeric {
@@ -210,16 +267,41 @@ impl N1Worker {
                 q.start_v_backup.copy_from_slice(&self.v);
             }
         }
-        let first = self.solve_newton_qlim_attempt(base, max_iter, tol);
+        let first = self.solve_newton_qlim_attempt(base, max_iter, tol, warm_active_set, false);
         if first.converged || !had_prior_numeric {
             return first;
         }
-        // Retry once with fresh numerical pivots while keeping shared symbolic analysis intact.
         if let Some(q) = self.qlim.as_ref() {
             self.v.copy_from_slice(&q.start_v_backup);
         }
         self.ac_numeric.reset_numeric();
-        self.solve_newton_qlim_attempt(base, max_iter, tol)
+        self.solve_newton_qlim_attempt(base, max_iter, tol, warm_active_set, false)
+    }
+
+    /// Unified Global fixed-pattern (`npv = 0, npq = active`) Box-MCP Newton solve with
+    /// single fresh-factor retry and full coordinated RVC support.
+    pub(super) fn solve_newton_global_qlim(
+        &mut self,
+        base: &SharedBaseline,
+        max_iter: usize,
+        tol: f64,
+        warm_active_set: bool,
+    ) -> CaseStatus {
+        let had_prior_numeric = self.ac_numeric.has_numeric();
+        if had_prior_numeric {
+            if let Some(q) = self.qlim.as_mut() {
+                q.start_v_backup.copy_from_slice(&self.v);
+            }
+        }
+        let first = self.solve_newton_qlim_attempt(base, max_iter, tol, warm_active_set, true);
+        if first.converged || !had_prior_numeric {
+            return first;
+        }
+        if let Some(q) = self.qlim.as_ref() {
+            self.v.copy_from_slice(&q.start_v_backup);
+        }
+        self.ac_numeric.reset_numeric();
+        self.solve_newton_qlim_attempt(base, max_iter, tol, warm_active_set, true)
     }
 
     fn solve_newton_qlim_attempt(
@@ -227,6 +309,8 @@ impl N1Worker {
         base: &SharedBaseline,
         max_iter: usize,
         tol: f64,
+        warm_active_set: bool,
+        use_global: bool,
     ) -> CaseStatus {
         let Some(spec) = base.qlim() else {
             return self.failed(
@@ -236,8 +320,6 @@ impl N1Worker {
                 "Q-limit solver invoked on unconstrained baseline".into(),
             );
         };
-        // Temporarily take `qlim` workspace out of `self` so we can borrow `self` buffers
-        // and `qlim` buffers simultaneously with zero cloning.
         let Some(mut qlim) = self.qlim.take() else {
             return self.failed(
                 SolveStage::NewtonFailed,
@@ -247,7 +329,11 @@ impl N1Worker {
             );
         };
 
-        let result = self.run_qlim_loop(base, spec, &mut qlim, max_iter, tol);
+        let result = if use_global {
+            self.run_qlim_global_loop(base, spec, &mut qlim, max_iter, tol)
+        } else {
+            self.run_qlim_loop(base, spec, &mut qlim, max_iter, tol, warm_active_set)
+        };
         qlim.clear_active_ports();
         self.qlim = Some(qlim);
 
@@ -266,19 +352,31 @@ impl N1Worker {
         qlim: &mut WorkerQlimState,
         max_iter: usize,
         tol: f64,
+        warm_active_set: bool,
     ) -> Result<(usize, f64), (usize, f64, String)> {
         let n_bus = self.v.len();
         let active = base.npv + base.npq;
         let n_state = active + base.npq;
         let opts = spec.options;
 
-        // Reset active set & RVC scalars for this independent contingency.
+        // Initialize active set & RVC scalars:
+        // - BaseAc warm start: inherit converged base active set (`k = |ΔA| = 0` on iter 0!),
+        //   keeping it fixed until post-outage mismatch settles below `qlim_activation_tol`
+        //   (on mild outages, iter 1 already crosses and converges in 2-3 total steps).
         let mut qlim_active = false;
-        qlim.pv_modes.fill(LocalPvMode::Pv);
-        for (g_idx, grp) in spec.remote_groups.iter().enumerate() {
-            qlim.rvc_modes[g_idx] = RemoteMode::Regulating;
-            qlim.rvc_lambda[g_idx] = 0.0_f64.clamp(grp.lambda_min, grp.lambda_max);
+        let _ = warm_active_set;
+        if spec.has_base_warm_start {
+            qlim.pv_modes.copy_from_slice(&spec.base_pv_modes);
+            qlim.rvc_modes.copy_from_slice(&spec.base_rvc_modes);
+            qlim.rvc_lambda.copy_from_slice(&spec.base_rvc_lambda);
+        } else {
+            qlim.pv_modes.fill(LocalPvMode::Pv);
+            for (g_idx, grp) in spec.remote_groups.iter().enumerate() {
+                qlim.rvc_modes[g_idx] = RemoteMode::Regulating;
+                qlim.rvc_lambda[g_idx] = 0.0_f64.clamp(grp.lambda_min, grp.lambda_max);
+            }
         }
+        qlim.released_q.fill(0.0);
         qlim.clear_active_ports();
 
         for k in 0..n_bus {
@@ -297,13 +395,13 @@ impl N1Worker {
         for it in 0..=max_iter {
             qlim.clear_active_ports();
 
-            // 1. Evaluate grid injections + RVC member reactive injections.
+            // 1. Evaluate grid injections + base-clamped PV Q + RVC member Q injections.
             let mut f0_inf = self.eval_grid_and_rvc(base, spec, qlim);
             if !f0_inf.is_finite() {
                 return Err((it, f0_inf, "non-finite AC mismatch".into()));
             }
 
-            // 2. Q-limit activation latch (matches KronHost `PreSet::ActivateQlim`).
+            // 2. Q-limit active-set switching latch (prevents spurious flips on iter-0 outage shock).
             let mut force_continue = false;
             if opts.enable_local_qlim && !qlim_active {
                 if f0_inf >= opts.qlim_activation_tol {
@@ -313,72 +411,163 @@ impl N1Worker {
                 }
             }
 
-            // 3. Classify local PV Box-MCP modes and snap released PV buses back to `v_set_pu`.
+            // 3. Classify local PV Box-MCP modes for both base-clamped (`< npq`) and base-unclamped (`>= npq`).
             if opts.enable_local_qlim && qlim_active {
-                let mut any_snapped = false;
+                let mut any_voltage_snapped = false;
+                let mut any_base_clamped_changed = false;
                 for (pv_idx, pv) in spec.pv_specs.iter().enumerate() {
                     let s = pv.perm_bus;
-                    let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
                     let prev = qlim.pv_modes[pv_idx];
-                    let new_mode = classify_local_pv(
-                        q_gen,
-                        self.vm[s],
-                        pv,
-                        opts.gamma_scale * pv.b_scale,
-                        prev,
-                        opts.allow_pv_release,
-                    );
-                    if new_mode == LocalPvMode::Pv && prev != LocalPvMode::Pv {
-                        self.vm[s] = pv.v_set_pu;
-                        self.v[s] = self.v_norm[s] * self.vm[s];
-                        qlim.inv_vm[s] = 1.0 / self.vm[s];
-                        any_snapped = true;
+                    if s < base.npq {
+                        // Primal Box-MCP transition for a base-clamped (`< npq`) bus:
+                        // - From `QMax`: stay if `|V| <= v_set`, else release smoothly to `Pv`
+                        //   (never jump directly `QMax -> QMin` on large `gamma_scale`).
+                        // - From `QMin`: stay if `|V| >= v_set`, else release smoothly to `Pv`.
+                        // - From `Pv`: classify using the solved free scalar `released_q`.
+                        let new_mode = match prev {
+                            LocalPvMode::QMax => {
+                                if opts.allow_pv_release && self.vm[s] > pv.v_set_pu {
+                                    LocalPvMode::Pv
+                                } else {
+                                    LocalPvMode::QMax
+                                }
+                            }
+                            LocalPvMode::QMin => {
+                                if opts.allow_pv_release && self.vm[s] < pv.v_set_pu {
+                                    LocalPvMode::Pv
+                                } else {
+                                    LocalPvMode::QMin
+                                }
+                            }
+                            LocalPvMode::Pv => classify_local_pv(
+                                qlim.released_q[pv_idx],
+                                self.vm[s],
+                                pv,
+                                opts.gamma_scale * pv.b_scale,
+                                prev,
+                                opts.allow_pv_release,
+                            ),
+                        };
+                        if new_mode != prev {
+                            if new_mode == LocalPvMode::Pv {
+                                // Continuous handoff from the exact active bound (zero F_Q jump).
+                                qlim.released_q[pv_idx] = match prev {
+                                    LocalPvMode::QMax => pv.q_max_pu,
+                                    LocalPvMode::QMin => pv.q_min_pu,
+                                    LocalPvMode::Pv => qlim.released_q[pv_idx],
+                                };
+                            }
+                            qlim.pv_modes[pv_idx] = new_mode;
+                            any_base_clamped_changed = true;
+                        }
+                    } else {
+                        let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
+                        let new_mode = classify_local_pv(
+                            q_gen,
+                            self.vm[s],
+                            pv,
+                            opts.gamma_scale * pv.b_scale,
+                            prev,
+                            opts.allow_pv_release,
+                        );
+                        if new_mode == LocalPvMode::Pv && prev != LocalPvMode::Pv {
+                            self.vm[s] = pv.v_set_pu;
+                            self.v[s] = self.v_norm[s] * self.vm[s];
+                            qlim.inv_vm[s] = 1.0 / self.vm[s];
+                            any_voltage_snapped = true;
+                        }
+                        qlim.pv_modes[pv_idx] = new_mode;
                     }
-                    qlim.pv_modes[pv_idx] = new_mode;
                 }
-                if any_snapped {
+                if any_voltage_snapped {
                     f0_inf = self.eval_grid_and_rvc(base, spec, qlim);
                     if !f0_inf.is_finite() {
                         return Err((it, f0_inf, "non-finite AC mismatch after PV release".into()));
                     }
+                } else if any_base_clamped_changed {
+                    f0_inf = self.refresh_s_calc_total_and_f0(base, spec, qlim);
+                    if !f0_inf.is_finite() {
+                        return Err((
+                            it,
+                            f0_inf,
+                            "non-finite AC mismatch after mode switch".into(),
+                        ));
+                    }
                 }
             }
 
-            // 4. Register active border ports and evaluate complementarity residuals.
+            // 4. Register delta border ports (`k = |ΔA| + n_rvc`) and evaluate complementarity residuals.
             let mut extra_mismatch = 0.0_f64;
             if opts.enable_local_qlim && qlim_active {
                 for (pv_idx, pv) in spec.pv_specs.iter().enumerate() {
                     let s = pv.perm_bus;
-                    let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
-                    match qlim.pv_modes[pv_idx] {
-                        LocalPvMode::Pv => {
-                            extra_mismatch = extra_mismatch
-                                .max(q_gen - pv.q_max_pu)
-                                .max(pv.q_min_pu - q_gen);
-                        }
-                        LocalPvMode::QMax => {
-                            let phi = q_gen - pv.q_max_pu;
-                            extra_mismatch = extra_mismatch.max(phi.abs());
-                            let port_idx = qlim.active_ports.len();
-                            qlim.perm_to_vm[s] = port_idx;
-                            qlim.active_ports
-                                .push(BorderPortKind::LocalPv { perm_bus: s });
-                            if qlim.phi.len() <= port_idx {
-                                qlim.phi.resize(port_idx + 1, 0.0);
+                    if s < base.npq {
+                        match qlim.pv_modes[pv_idx] {
+                            LocalPvMode::QMax => {
+                                if opts.allow_pv_release {
+                                    extra_mismatch =
+                                        extra_mismatch.max((self.vm[s] - pv.v_set_pu).max(0.0));
+                                }
                             }
-                            qlim.phi[port_idx] = phi;
-                        }
-                        LocalPvMode::QMin => {
-                            let phi = q_gen - pv.q_min_pu;
-                            extra_mismatch = extra_mismatch.max(phi.abs());
-                            let port_idx = qlim.active_ports.len();
-                            qlim.perm_to_vm[s] = port_idx;
-                            qlim.active_ports
-                                .push(BorderPortKind::LocalPv { perm_bus: s });
-                            if qlim.phi.len() <= port_idx {
-                                qlim.phi.resize(port_idx + 1, 0.0);
+                            LocalPvMode::QMin => {
+                                if opts.allow_pv_release {
+                                    extra_mismatch =
+                                        extra_mismatch.max((pv.v_set_pu - self.vm[s]).max(0.0));
+                                }
                             }
-                            qlim.phi[port_idx] = phi;
+                            LocalPvMode::Pv => {
+                                let gamma = opts.gamma_scale * pv.b_scale;
+                                let v_err = self.vm[s] - pv.v_set_pu;
+                                let phi = gamma * v_err;
+                                let rq = qlim.released_q[pv_idx];
+                                extra_mismatch = extra_mismatch
+                                    .max(v_err.abs())
+                                    .max(phi.abs())
+                                    .max(rq - pv.q_max_pu)
+                                    .max(pv.q_min_pu - rq);
+                                let port_idx = qlim.active_ports.len();
+                                qlim.active_ports.push(BorderPortKind::BaseClampedReleased {
+                                    pv_idx,
+                                    perm_bus: s,
+                                });
+                                if qlim.phi.len() <= port_idx {
+                                    qlim.phi.resize(port_idx + 1, 0.0);
+                                }
+                                qlim.phi[port_idx] = phi;
+                            }
+                        }
+                    } else {
+                        let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
+                        match qlim.pv_modes[pv_idx] {
+                            LocalPvMode::Pv => {
+                                extra_mismatch = extra_mismatch
+                                    .max(q_gen - pv.q_max_pu)
+                                    .max(pv.q_min_pu - q_gen);
+                            }
+                            LocalPvMode::QMax => {
+                                let phi = q_gen - pv.q_max_pu;
+                                extra_mismatch = extra_mismatch.max(phi.abs());
+                                let port_idx = qlim.active_ports.len();
+                                qlim.perm_to_vm[s] = port_idx;
+                                qlim.active_ports
+                                    .push(BorderPortKind::LocalPvClamped { perm_bus: s });
+                                if qlim.phi.len() <= port_idx {
+                                    qlim.phi.resize(port_idx + 1, 0.0);
+                                }
+                                qlim.phi[port_idx] = phi;
+                            }
+                            LocalPvMode::QMin => {
+                                let phi = q_gen - pv.q_min_pu;
+                                extra_mismatch = extra_mismatch.max(phi.abs());
+                                let port_idx = qlim.active_ports.len();
+                                qlim.perm_to_vm[s] = port_idx;
+                                qlim.active_ports
+                                    .push(BorderPortKind::LocalPvClamped { perm_bus: s });
+                                if qlim.phi.len() <= port_idx {
+                                    qlim.phi.resize(port_idx + 1, 0.0);
+                                }
+                                qlim.phi[port_idx] = phi;
+                            }
                         }
                     }
                 }
@@ -453,14 +642,14 @@ impl N1Worker {
                 return Err((it, residual, e));
             }
 
-            // 6. Solve bordered Schur complement if any PV limit or RVC port is active.
+            // 6. Solve delta bordered Schur complement only for `k = |ΔA| + n_rvc` active ports.
             let k = qlim.active_ports.len();
             let mut du_vec = DVector::<f64>::zeros(k);
             if k > 0 {
                 qlim.ensure_port_buffers(k);
                 for port_idx in 0..k {
                     match qlim.active_ports[port_idx] {
-                        BorderPortKind::LocalPv { perm_bus, .. } => {
+                        BorderPortKind::LocalPvClamped { perm_bus } => {
                             emit_pv_border(
                                 base,
                                 &spec.mirror,
@@ -474,6 +663,18 @@ impl N1Worker {
                                 &mut qlim.w_rows[port_idx],
                                 &mut qlim.c_rows[port_idx],
                             );
+                        }
+                        BorderPortKind::BaseClampedReleased { pv_idx, perm_bus } => {
+                            let pv = &spec.pv_specs[pv_idx];
+                            let gamma = opts.gamma_scale * pv.b_scale;
+                            let u_col = &mut qlim.u_cols[port_idx];
+                            let w_row = &mut qlim.w_rows[port_idx];
+                            let c_row = &mut qlim.c_rows[port_idx];
+                            u_col.clear();
+                            w_row.clear();
+                            c_row.clear();
+                            u_col.push((active + perm_bus, -1.0));
+                            w_row.push((active + perm_bus, gamma));
                         }
                         BorderPortKind::RemoteRvc { grp_idx } => {
                             let grp = &spec.remote_groups[grp_idx];
@@ -543,7 +744,6 @@ impl N1Worker {
                     );
                     du_vec = du;
                 } else {
-                    // Exact blocked multi-RHS Schur fallback (all n_state and k >= 1).
                     let needed = n_state * k;
                     if qlim.schur_z_buf.len() < needed {
                         qlim.schur_z_buf.resize(needed, 0.0);
@@ -625,12 +825,12 @@ impl N1Worker {
                 damp = tighten_vm_damping(damp, self.vm[i], self.mismatch[active + i], 0.1, None);
             }
             for (port_idx, &kind) in qlim.active_ports.iter().enumerate() {
-                if let BorderPortKind::LocalPv { perm_bus, .. } = kind {
+                if let BorderPortKind::LocalPvClamped { perm_bus } = kind {
                     damp = tighten_vm_damping(damp, self.vm[perm_bus], du_vec[port_idx], 0.1, None);
                 }
             }
 
-            // 8. Apply Newton step to host angles, PQ/saturated-PV magnitudes, and RVC scalars.
+            // 8. Apply Newton step to host angles, PQ/saturated-PV magnitudes, released Q, and RVC scalars.
             for idx in 0..active {
                 self.va[idx] += damp * self.mismatch[idx];
             }
@@ -639,8 +839,11 @@ impl N1Worker {
             }
             for (port_idx, &kind) in qlim.active_ports.iter().enumerate() {
                 match kind {
-                    BorderPortKind::LocalPv { perm_bus, .. } => {
+                    BorderPortKind::LocalPvClamped { perm_bus } => {
                         self.vm[perm_bus] += damp * du_vec[port_idx];
+                    }
+                    BorderPortKind::BaseClampedReleased { pv_idx, .. } => {
+                        qlim.released_q[pv_idx] += damp * du_vec[port_idx];
                     }
                     BorderPortKind::RemoteRvc { grp_idx } => {
                         let grp = &spec.remote_groups[grp_idx];
@@ -692,7 +895,27 @@ impl N1Worker {
         {
             return f64::INFINITY;
         }
+        self.refresh_s_calc_total_and_f0(base, spec, qlim)
+    }
+
+    fn refresh_s_calc_total_and_f0(
+        &mut self,
+        base: &SharedBaseline,
+        spec: &SharedQlimSpec,
+        qlim: &mut WorkerQlimState,
+    ) -> f64 {
         qlim.s_calc_total.copy_from_slice(&self.s_calc);
+        for (pv_idx, pv) in spec.pv_specs.iter().enumerate() {
+            if pv.perm_bus >= base.npq {
+                break;
+            }
+            let q_inj = match qlim.pv_modes[pv_idx] {
+                LocalPvMode::QMax => pv.q_max_pu,
+                LocalPvMode::QMin => pv.q_min_pu,
+                LocalPvMode::Pv => qlim.released_q[pv_idx],
+            };
+            qlim.s_calc_total[pv.perm_bus].im -= q_inj;
+        }
         for (g_idx, grp) in spec.remote_groups.iter().enumerate() {
             let lam = qlim.rvc_lambda[g_idx];
             for m in &grp.members {
@@ -706,5 +929,391 @@ impl N1Worker {
             base.npv + base.npq,
             &mut self.mismatch,
         )
+    }
+
+    /// Unified Global full-PQ masked Box-MCP loop (`n_state = 2 * active`, zero PV Schur,
+    /// optional tiny `k = n_rvc` Schur border for coordinated remote voltage control).
+    fn run_qlim_global_loop(
+        &mut self,
+        base: &SharedBaseline,
+        spec: &SharedQlimSpec,
+        qlim: &mut WorkerQlimState,
+        max_iter: usize,
+        tol: f64,
+    ) -> Result<(usize, f64), (usize, f64, String)> {
+        let n_bus = self.v.len();
+        let active = base.npv + base.npq;
+        let n_state = 2 * active;
+        let opts = spec.options;
+
+        let mut qlim_active = false;
+        if spec.has_base_warm_start {
+            qlim.pv_modes.copy_from_slice(&spec.base_pv_modes);
+            qlim.rvc_modes.copy_from_slice(&spec.base_rvc_modes);
+            qlim.rvc_lambda.copy_from_slice(&spec.base_rvc_lambda);
+        } else {
+            qlim.pv_modes.fill(LocalPvMode::Pv);
+            for (g_idx, grp) in spec.remote_groups.iter().enumerate() {
+                qlim.rvc_modes[g_idx] = RemoteMode::Regulating;
+                qlim.rvc_lambda[g_idx] = 0.0_f64.clamp(grp.lambda_min, grp.lambda_max);
+            }
+        }
+        qlim.q_row_active.resize(active, true);
+        qlim.q_row_active[..active].fill(true);
+
+        for k in 0..n_bus {
+            let vm_k = self.v[k].norm();
+            let va_k = self.v[k].arg();
+            self.vm[k] = vm_k;
+            self.va[k] = va_k;
+            self.v_norm[k] = Complex64::from_polar(1.0, va_k);
+        }
+
+        let j = &base.j_pattern;
+        let y_offsets = base.y_bus.col_offsets();
+        let y_rows = base.y_bus.row_indices();
+        let n_rvc = spec.remote_groups.len();
+        if n_rvc > 0 {
+            qlim.ensure_port_buffers(n_rvc);
+        }
+
+        for it in 0..=max_iter {
+            csc_matvec_and_scalc(
+                y_offsets,
+                y_rows,
+                &self.y_values,
+                &self.v,
+                &mut self.ibus,
+                &mut self.s_calc,
+            );
+            if self
+                .s_calc
+                .iter()
+                .any(|z| !z.re.is_finite() || !z.im.is_finite())
+            {
+                return Err((it, f64::INFINITY, "non-finite AC power calculation".into()));
+            }
+            qlim.s_calc_total.copy_from_slice(&self.s_calc);
+            for (g_idx, grp) in spec.remote_groups.iter().enumerate() {
+                let lam = qlim.rvc_lambda[g_idx];
+                for m in &grp.members {
+                    qlim.s_calc_total[m.perm_bus].im -= m.q_at(lam);
+                }
+            }
+
+            let mut f_inf = 0.0_f64;
+            for k in 0..active {
+                let dp = qlim.s_calc_total[k].re - base.s_bus[k].re;
+                self.mismatch[k] = -dp;
+                f_inf = f_inf.max(dp.abs());
+            }
+            for k in 0..base.npq {
+                let dq = qlim.s_calc_total[k].im - base.s_bus[k].im;
+                self.mismatch[active + k] = -dq;
+                f_inf = f_inf.max(dq.abs());
+            }
+            for (pv_idx, pv) in spec.pv_specs.iter().enumerate() {
+                let s = pv.perm_bus;
+                let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
+                match qlim.pv_modes[pv_idx] {
+                    LocalPvMode::Pv => {
+                        self.mismatch[active + s] = 0.0;
+                        qlim.q_row_active[s] = false;
+                    }
+                    LocalPvMode::QMax => {
+                        let dq = q_gen - pv.q_max_pu;
+                        self.mismatch[active + s] = -dq;
+                        qlim.q_row_active[s] = true;
+                        f_inf = f_inf.max(dq.abs());
+                    }
+                    LocalPvMode::QMin => {
+                        let dq = q_gen - pv.q_min_pu;
+                        self.mismatch[active + s] = -dq;
+                        qlim.q_row_active[s] = true;
+                        f_inf = f_inf.max(dq.abs());
+                    }
+                }
+            }
+
+            let mut force_continue = false;
+            if opts.enable_local_qlim && !qlim_active {
+                if f_inf >= opts.qlim_activation_tol {
+                    force_continue = true;
+                } else {
+                    qlim_active = true;
+                }
+            }
+
+            let mut extra = 0.0_f64;
+            if opts.enable_local_qlim && qlim_active {
+                let mut snapped = false;
+                for (pv_idx, pv) in spec.pv_specs.iter().enumerate() {
+                    let s = pv.perm_bus;
+                    let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
+                    let prev = qlim.pv_modes[pv_idx];
+                    let nm = classify_local_pv(
+                        q_gen,
+                        self.vm[s],
+                        pv,
+                        opts.gamma_scale * pv.b_scale,
+                        prev,
+                        opts.allow_pv_release,
+                    );
+                    if nm == LocalPvMode::Pv && prev != LocalPvMode::Pv {
+                        self.vm[s] = pv.v_set_pu;
+                        self.v[s] = self.v_norm[s] * self.vm[s];
+                        snapped = true;
+                    }
+                    qlim.pv_modes[pv_idx] = nm;
+                }
+                if snapped {
+                    csc_matvec_and_scalc(
+                        y_offsets,
+                        y_rows,
+                        &self.y_values,
+                        &self.v,
+                        &mut self.ibus,
+                        &mut self.s_calc,
+                    );
+                    if self
+                        .s_calc
+                        .iter()
+                        .any(|z| !z.re.is_finite() || !z.im.is_finite())
+                    {
+                        return Err((
+                            it,
+                            f64::INFINITY,
+                            "non-finite AC mismatch after PV release".into(),
+                        ));
+                    }
+                    qlim.s_calc_total.copy_from_slice(&self.s_calc);
+                    for (g_idx, grp) in spec.remote_groups.iter().enumerate() {
+                        let lam = qlim.rvc_lambda[g_idx];
+                        for m in &grp.members {
+                            qlim.s_calc_total[m.perm_bus].im -= m.q_at(lam);
+                        }
+                    }
+                }
+                f_inf = 0.0;
+                for k in 0..active {
+                    let dp = qlim.s_calc_total[k].re - base.s_bus[k].re;
+                    self.mismatch[k] = -dp;
+                    f_inf = f_inf.max(dp.abs());
+                }
+                for k in 0..base.npq {
+                    let dq = qlim.s_calc_total[k].im - base.s_bus[k].im;
+                    self.mismatch[active + k] = -dq;
+                    f_inf = f_inf.max(dq.abs());
+                }
+                for (pv_idx, pv) in spec.pv_specs.iter().enumerate() {
+                    let s = pv.perm_bus;
+                    let q_gen = qlim.s_calc_total[s].im - pv.q_fixed_pu;
+                    match qlim.pv_modes[pv_idx] {
+                        LocalPvMode::Pv => {
+                            self.mismatch[active + s] = 0.0;
+                            qlim.q_row_active[s] = false;
+                            extra = extra.max(q_gen - pv.q_max_pu).max(pv.q_min_pu - q_gen);
+                        }
+                        LocalPvMode::QMax => {
+                            let dq = q_gen - pv.q_max_pu;
+                            self.mismatch[active + s] = -dq;
+                            qlim.q_row_active[s] = true;
+                            f_inf = f_inf.max(dq.abs());
+                        }
+                        LocalPvMode::QMin => {
+                            let dq = q_gen - pv.q_min_pu;
+                            self.mismatch[active + s] = -dq;
+                            qlim.q_row_active[s] = true;
+                            f_inf = f_inf.max(dq.abs());
+                        }
+                    }
+                }
+            }
+
+            for (grp_idx, grp) in spec.remote_groups.iter().enumerate() {
+                let v_t = self.vm[grp.target_perm_bus];
+                let gamma = opts.gamma_scale * grp.b_scale;
+                let (mode, res) = classify_scalar_rvc(
+                    qlim.rvc_lambda[grp_idx],
+                    v_t,
+                    grp.v_set_pu,
+                    grp.lambda_min,
+                    grp.lambda_max,
+                    gamma,
+                    qlim.rvc_modes[grp_idx],
+                    true,
+                );
+                qlim.rvc_modes[grp_idx] = mode;
+                let err = match mode {
+                    RemoteMode::Regulating => (v_t - grp.v_set_pu).abs().max(res.abs()),
+                    RemoteMode::AtMin | RemoteMode::AtMax => res.abs(),
+                };
+                extra = extra.max(err);
+                qlim.phi[grp_idx] = res;
+            }
+
+            let residual = f_inf.max(extra);
+            if !residual.is_finite() {
+                return Err((it, residual, "non-finite Box-MCP residual".into()));
+            }
+            if !force_continue && residual < tol {
+                return Ok((it, residual));
+            }
+            if it == max_iter {
+                return Err((max_iter, residual, "Newton iteration limit reached".into()));
+            }
+
+            let iteration_started = Instant::now();
+            self.timings.attempted_iterations += 1;
+
+            fill_jacobian_global_masked(
+                y_offsets,
+                y_rows,
+                &self.y_values,
+                &self.v,
+                &self.v_norm,
+                &self.s_calc,
+                &j.j_col_ptrs,
+                &j.active_ends,
+                &j.diag_ptrs,
+                active,
+                &qlim.q_row_active[..active],
+                &mut self.j_values,
+            );
+            if let Err(e) =
+                self.ac_numeric
+                    .solve(&base.ac_analysis, &mut self.j_values, &mut self.mismatch)
+            {
+                self.timings.ac_iterations += iteration_started.elapsed();
+                return Err((it, residual, e));
+            }
+
+            // Optional tiny `k = n_rvc` Schur complement for coordinated RVC groups.
+            let mut du_rvc = DVector::<f64>::zeros(n_rvc);
+            if n_rvc > 0 {
+                let mut c_mat = DMatrix::<f64>::zeros(n_rvc, n_rvc);
+                let mut schur_rhs = DVector::<f64>::zeros(n_rvc);
+                for (grp_idx, grp) in spec.remote_groups.iter().enumerate() {
+                    let mode = qlim.rvc_modes[grp_idx];
+                    let lam = qlim.rvc_lambda[grp_idx];
+                    let gamma = opts.gamma_scale * grp.b_scale;
+                    qlim.u_cols[grp_idx].clear();
+                    qlim.w_rows[grp_idx].clear();
+                    fill_remote_u_col_sparse(grp, mode, lam, active, &mut qlim.u_cols[grp_idx]);
+                    match mode {
+                        RemoteMode::Regulating => {
+                            qlim.w_rows[grp_idx].push((active + grp.target_perm_bus, gamma));
+                        }
+                        RemoteMode::AtMin | RemoteMode::AtMax => {
+                            c_mat[(grp_idx, grp_idx)] = 1.0;
+                        }
+                    }
+                    let w_dot_d0: f64 = qlim.w_rows[grp_idx]
+                        .iter()
+                        .map(|&(col, val)| val * self.mismatch[col])
+                        .sum();
+                    schur_rhs[grp_idx] = -qlim.phi[grp_idx] - w_dot_d0;
+                }
+
+                let needed = n_state * n_rvc;
+                if qlim.schur_z_buf.len() < needed {
+                    qlim.schur_z_buf.resize(needed, 0.0);
+                }
+                qlim.col_slot.clear();
+                qlim.col_slot.resize(n_rvc, None);
+                let mut n_nz_cols = 0usize;
+                for j_col in 0..n_rvc {
+                    if qlim.u_cols[j_col].is_empty() {
+                        continue;
+                    }
+                    let off = n_nz_cols * n_state;
+                    let col_slice = &mut qlim.schur_z_buf[off..off + n_state];
+                    col_slice.fill(0.0);
+                    for &(row, val) in &qlim.u_cols[j_col] {
+                        col_slice[row] += val;
+                    }
+                    qlim.col_slot[j_col] = Some(n_nz_cols);
+                    n_nz_cols += 1;
+                }
+                if n_nz_cols > 0 {
+                    let strip_b = if opts.use_multi_rhs {
+                        opts.strip_width(n_state)
+                    } else {
+                        1
+                    };
+                    let batch = &mut qlim.schur_z_buf[..n_state * n_nz_cols];
+                    for chunk in batch.chunks_mut(n_state * strip_b) {
+                        let cols = chunk.len() / n_state;
+                        if let Err(e) =
+                            self.ac_numeric
+                                .resolve_multi(&base.ac_analysis, chunk, cols)
+                        {
+                            self.timings.ac_iterations += iteration_started.elapsed();
+                            return Err((it, residual, e));
+                        }
+                    }
+                }
+                for i in 0..n_rvc {
+                    for j_col in 0..n_rvc {
+                        if let Some(s_idx) = qlim.col_slot[j_col] {
+                            let z_col = &qlim.schur_z_buf[s_idx * n_state..(s_idx + 1) * n_state];
+                            let w_dot_z: f64 = qlim.w_rows[i]
+                                .iter()
+                                .map(|&(col, val)| val * z_col[col])
+                                .sum();
+                            c_mat[(i, j_col)] -= w_dot_z;
+                        }
+                    }
+                }
+                let Some((du, _)) = solve_dense_schur(&c_mat, &schur_rhs, opts.schur_damping)
+                else {
+                    self.timings.ac_iterations += iteration_started.elapsed();
+                    return Err((it, residual, "Global RVC Schur solve failed".into()));
+                };
+                for j_col in 0..n_rvc {
+                    let du_j = du[j_col];
+                    if du_j == 0.0 {
+                        continue;
+                    }
+                    if let Some(s_idx) = qlim.col_slot[j_col] {
+                        let z_col = &qlim.schur_z_buf[s_idx * n_state..(s_idx + 1) * n_state];
+                        for r in 0..n_state {
+                            self.mismatch[r] -= du_j * z_col[r];
+                        }
+                    }
+                }
+                du_rvc = du;
+            }
+
+            let mut damp = 1.0_f64;
+            for k in 0..active {
+                if qlim.q_row_active[k] {
+                    damp =
+                        tighten_vm_damping(damp, self.vm[k], self.mismatch[active + k], 0.1, None);
+                }
+            }
+            for k in 0..active {
+                self.va[k] += damp * self.mismatch[k];
+                if qlim.q_row_active[k] {
+                    self.vm[k] += damp * self.mismatch[active + k];
+                }
+            }
+            for (grp_idx, grp) in spec.remote_groups.iter().enumerate() {
+                qlim.rvc_lambda[grp_idx] = (qlim.rvc_lambda[grp_idx] + damp * du_rvc[grp_idx])
+                    .clamp(grp.lambda_min, grp.lambda_max);
+                match qlim.rvc_modes[grp_idx] {
+                    RemoteMode::AtMin => qlim.rvc_lambda[grp_idx] = grp.lambda_min,
+                    RemoteMode::AtMax => qlim.rvc_lambda[grp_idx] = grp.lambda_max,
+                    RemoteMode::Regulating => {}
+                }
+            }
+            for k in 0..n_bus {
+                self.v_norm[k] = Complex64::from_polar(1.0, self.va[k]);
+                self.v[k] = self.v_norm[k] * self.vm[k];
+            }
+            self.timings.ac_iterations += iteration_started.elapsed();
+        }
+
+        unreachable!("loop returns at it == max_iter")
     }
 }

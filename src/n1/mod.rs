@@ -32,10 +32,11 @@ pub use crate::basic::branch::BranchFlowResult;
 pub use postprocess::{BranchCatalog, BranchIdentity, BranchKind};
 pub use runner::{
     BaseBatch, BaseResult, BaseTask, PreparedBase, RunSummary, prepare_base,
-    prepare_base_with_qlim, run_base_batches,
+    prepare_base_with_qlim, prepare_base_with_qlim_backend, run_base_batches,
 };
 pub use solver::{
-    CaseSolution, LinearSolveStats, N1Worker, SharedBaseline, SolveStage, SolveTimings,
+    CaseSolution, LinearSolveStats, N1QlimBackend, N1Worker, SharedBaseline, SolveStage,
+    SolveTimings,
 };
 
 #[cfg(feature = "experimental_n1_cuda")]
@@ -47,12 +48,12 @@ pub mod topology;
 pub mod watch;
 pub use execution::{
     N1Config, N1Event, N1EventBatch, N1Initialization, N1Outcome, N1Reporting, N1Summary,
-    PreparedN1, prepare_n1, prepare_n1_with_initialization, prepare_n1_with_qlim, run_n1,
-    run_n1_with_initialization,
+    PreparedN1, prepare_n1, prepare_n1_with_initialization, prepare_n1_with_qlim,
+    prepare_n1_with_qlim_backend, run_n1, run_n1_with_initialization,
 };
 pub use study::{
     N1FaultSet, N1Island, N1RunOptions, N1Study, N1StudyError, N1StudyReport, prepare_n1_for,
-    prepare_n1_qlim_for, prepare_n1_qlim_for_entities,
+    prepare_n1_qlim_for, prepare_n1_qlim_for_backend, prepare_n1_qlim_for_entities,
 };
 pub use topology::{BridgeCut, N1Topology};
 pub use watch::{N1Watch, WatchCondition, WatchHit, WatchHits, WatchPlan, WatchRule, WatchTarget};

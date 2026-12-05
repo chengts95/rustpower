@@ -308,6 +308,14 @@ impl Study {
     fn has_qlim(&self) -> bool {
         self.prepared.base().baseline().has_qlim()
     }
+    #[getter]
+    fn qlim_backend(&self) -> Option<&'static str> {
+        self.prepared
+            .base()
+            .baseline()
+            .qlim_backend()
+            .map(N1QlimBackend::as_str)
+    }
     #[pyo3(signature = (faults=None, *, workers=1, batch_size=8, initialization=None, max_iter=30, tolerance=1e-10, backend="auto", cuda_batch_size=64, cuda_streams=1, cuda_queue_batches=2))]
     fn run(
         &self,
@@ -646,6 +654,7 @@ pub fn prepare(
     line_loading_limit: Option<f64>,
     enforce_q_lims: bool,
     remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+    qlim_backend: &str,
     allow_pv_release: bool,
     gamma_scale: f64,
     qlim_activation_tol: f64,
@@ -670,6 +679,7 @@ pub fn prepare(
     }
     let has_remote = remote_groups.as_ref().is_some_and(|g| !g.is_empty());
     let use_qlim = enforce_q_lims || has_remote;
+    let qlim_backend = N1QlimBackend::parse(qlim_backend).map_err(value_error)?;
     let qlim_options = QlimOptions {
         enable_local_qlim: enforce_q_lims,
         allow_pv_release,
@@ -734,7 +744,13 @@ pub fn prepare(
         restore.push((entity, old));
     }
     let prepared = if use_qlim {
-        prepare_n1_with_qlim(world, Some(&native_groups), qlim_options, initialization)
+        prepare_n1_with_qlim_backend(
+            world,
+            Some(&native_groups),
+            qlim_options,
+            initialization,
+            qlim_backend,
+        )
     } else {
         prepare_n1_with_initialization(world, initialization)
     };

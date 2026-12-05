@@ -3,7 +3,7 @@
 //! Most callers should use [`crate::n1::N1Study`] instead. This module exposes
 //! the worker/queue foundation for custom repeated-base computations and owns
 //! construction of the numerical baseline and branch catalog used by N-1.
-use super::{BranchCatalog, CaseSolution, N1Worker, SharedBaseline};
+use super::{BranchCatalog, CaseSolution, N1QlimBackend, N1Worker, SharedBaseline};
 use crate::basic::branch::BranchFlowResult;
 use crate::basic::ecs::{elements::*, powerflow::systems::PowerFlowMat};
 use crate::kron_ecs::extract::ExtractedGridBundle;
@@ -11,7 +11,6 @@ use crate::qlim::model::{QlimOptions, RemoteVoltageGroup};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use crossbeam_channel::{TryRecvError, bounded};
-use num_complex::Complex64;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -94,19 +93,7 @@ impl PreparedBase {
                     .unwrap_or("residual exceeds tolerance")
             ));
         }
-        if self.baseline.has_qlim() {
-            // Retain converged PQ magnitudes/angles and PV angles, while pinning PV
-            // magnitudes to `v_set_pu` (`v_init.norm()`) so each contingency starts
-            // cleanly with all PV buses in `LocalPvMode::Pv` before Box-MCP classification.
-            let active = self.baseline.npq() + self.baseline.npv();
-            let mut start = solution.voltage.clone();
-            for k in self.baseline.npq()..active {
-                start[k] = Complex64::from_polar(self.baseline.v_init()[k].norm(), start[k].arg());
-            }
-            self.baseline.set_ac_start(&start)?;
-        } else {
-            self.baseline.set_ac_start(&solution.voltage)?;
-        }
+        self.baseline.set_ac_start(&solution.voltage)?;
         Ok(solution)
     }
 }
@@ -149,17 +136,40 @@ pub fn prepare_base(world: &mut World) -> Result<PreparedBase, String> {
     Ok(PreparedBase { baseline, catalog })
 }
 
-/// Prepare one shared Q-limit / RVC-enabled baseline and branch catalog from an initialized World.
+/// Prepare one shared Q-limit / RVC-enabled baseline (Base-Adapted Delta-Schur) and branch catalog.
 pub fn prepare_base_with_qlim(
     world: &mut World,
     remote_groups: Option<&[RemoteVoltageGroup]>,
     options: QlimOptions,
 ) -> Result<PreparedBase, String> {
+    prepare_base_with_qlim_backend(world, remote_groups, options, N1QlimBackend::default())
+}
+
+/// Prepare one shared Q-limit / RVC-enabled baseline with an explicit [`N1QlimBackend`].
+pub fn prepare_base_with_qlim_backend(
+    world: &mut World,
+    remote_groups: Option<&[RemoteVoltageGroup]>,
+    options: QlimOptions,
+    backend: N1QlimBackend,
+) -> Result<PreparedBase, String> {
+    let (prepared, _) =
+        prepare_base_with_qlim_and_solution(world, remote_groups, options, backend)?;
+    Ok(prepared)
+}
+
+pub(super) fn prepare_base_with_qlim_and_solution(
+    world: &mut World,
+    remote_groups: Option<&[RemoteVoltageGroup]>,
+    options: QlimOptions,
+    backend: N1QlimBackend,
+) -> Result<(PreparedBase, CaseSolution), String> {
     let bundle = ExtractedGridBundle::from_world(world, remote_groups, None, false)?;
     let shift = collect_phase_shift(world)?;
-    let baseline = SharedBaseline::from_extracted_qlim(bundle, &shift, options)?;
+    let mut baseline = SharedBaseline::from_extracted_qlim(bundle, &shift, options, backend)?;
+    let base_solution =
+        baseline.adapt_to_base_qlim(&shift, options.max_iter.max(50), options.tol.min(1e-10))?;
     let catalog = BranchCatalog::from_world_with_perm(world, Some(baseline.to_perm()))?;
-    Ok(PreparedBase { baseline, catalog })
+    Ok((PreparedBase { baseline, catalog }, base_solution))
 }
 
 // Scoped runner is the sole constructor of this resource. Pointees remain alive

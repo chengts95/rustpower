@@ -188,3 +188,85 @@ pub(super) fn fill_jacobian<const FLAT: bool>(
         }
     }
 }
+
+/// Unified Global full-PQ masked Jacobian fill (`npv = 0, npq = n_active`).
+///
+/// Every active bus has `(theta, |V|)` in the fixed CSC pattern; buses with
+/// `q_row_active[i] == false` (unclamped PV) emit `0.0` off-diagonals and `1.0`
+/// on the `|V_i|` diagonal so `d|V_i| = 0` without changing sparsity.
+#[allow(non_snake_case, clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn fill_jacobian_global_masked(
+    y_col_offsets: &[usize],
+    y_row_indices: &[usize],
+    y_vals: &[Complex64],
+    v: &[Complex64],
+    Vnorm: &[Complex64],
+    scalc: &[Complex64],
+    j_col_ptrs: &[usize],
+    active_ends: &[usize],
+    diag_ptrs: &[usize],
+    n_active: usize,
+    q_row_active: &[bool],
+    j_values: &mut [f64],
+) {
+    let j_ptr = j_values.as_mut_ptr();
+    for k in 0..n_active {
+        let y_start = y_col_offsets[k];
+        let active_end = active_ends[k];
+
+        let ek = v[k].re;
+        let fk = v[k].im;
+        let enk = Vnorm[k].re;
+        let fnk = Vnorm[k].im;
+        let pk = scalc[k].re;
+        let qk = scalc[k].im;
+        let vmag = ek * enk + fk * fnk;
+        let inv_vmag = 1.0 / vmag;
+        let diag_offset = diag_ptrs[k] - y_start;
+
+        let j11_col = j_col_ptrs[k];
+        let j21_col = j11_col + active_end;
+        let j12_col = j_col_ptrs[n_active + k];
+        let j22_col = j12_col + active_end;
+
+        let out_j11 = jslice!(j_ptr, j11_col, active_end);
+        let out_j21 = jslice!(j_ptr, j21_col, active_end);
+        let out_j12 = jslice!(j_ptr, j12_col, active_end);
+        let out_j22 = jslice!(j_ptr, j22_col, active_end);
+
+        for offset in 0..active_end {
+            let y_ptr = y_start + offset;
+            let i = y_row_indices[y_ptr];
+            let Y_ik = y_vals[y_ptr];
+
+            let Va_re = Y_ik.re * ek - Y_ik.im * fk;
+            let Va_im = Y_ik.re * fk + Y_ik.im * ek;
+            let ei = v[i].re;
+            let fi = v[i].im;
+            let Vm_re = Y_ik.re * enk - Y_ik.im * fnk;
+            let Vm_im = Y_ik.re * fnk + Y_ik.im * enk;
+
+            out_j11[offset] = fi * Va_re - ei * Va_im;
+            out_j12[offset] = ei * Vm_re + fi * Vm_im;
+            if q_row_active[i] {
+                out_j21[offset] = -(ei * Va_re + fi * Va_im);
+                out_j22[offset] = fi * Vm_re - ei * Vm_im;
+            } else {
+                out_j21[offset] = 0.0;
+                out_j22[offset] = 0.0;
+            }
+        }
+
+        unsafe {
+            slot!(j_values, j11_col + diag_offset) += -qk;
+            slot!(j_values, j12_col + diag_offset) += pk * inv_vmag;
+            if q_row_active[k] {
+                slot!(j_values, j21_col + diag_offset) += pk;
+                slot!(j_values, j22_col + diag_offset) += qk * inv_vmag;
+            } else {
+                slot!(j_values, j22_col + diag_offset) = 1.0;
+            }
+        }
+    }
+}

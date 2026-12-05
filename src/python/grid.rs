@@ -654,6 +654,7 @@ impl PowerGrid {
         line_loading_limit=None,
         enforce_q_lims=false,
         remote_groups=None,
+        qlim_backend="delta-schur",
         allow_pv_release=true,
         gamma_scale=0.05,
         qlim_activation_tol=1e-4
@@ -668,6 +669,7 @@ impl PowerGrid {
         line_loading_limit: Option<f64>,
         enforce_q_lims: bool,
         remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+        qlim_backend: &str,
         allow_pv_release: bool,
         gamma_scale: f64,
         qlim_activation_tol: f64,
@@ -681,6 +683,7 @@ impl PowerGrid {
             line_loading_limit,
             enforce_q_lims,
             remote_groups,
+            qlim_backend,
             allow_pv_release,
             gamma_scale,
             qlim_activation_tol,
