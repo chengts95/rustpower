@@ -4,24 +4,27 @@
 [![Docs.rs](https://docs.rs/rustpower/badge.svg)](https://docs.rs/rustpower)
 [![CI](https://github.com/chengts95/rustpower/actions/workflows/rust.yml/badge.svg)](https://github.com/chengts95/rustpower/actions)
 
-> ### New features: Farewell, Outer-Loop PV/PQ Switching.
-> Single-loop bidirectional **Box-MCP** Q-limits, coordinated multi-generator **RVC**, full lower-branch **SNB/LIB Continuation Power Flow**, trust-region **LMPF**, and fixed-partition **N−1** — in pure Rust with Python bindings.
+A fast, modular power system simulation library in Rust with Python bindings—built on Bevy ECS and pure-Rust sparse solvers (`RSLAB`, `QDLDL`), with optional `KLU`, `Faer`, and Windows `CUDA` acceleration.
+
+## What's New: Farewell to Outer-Loop PV/PQ Switching
+
+To our knowledge, RustPower is the first open-source power-flow engine to unify single-loop bidirectional **Box-MCP** Q-limits, coordinated multi-generator **RVC**, and full lower-branch **SNB/LIB Continuation Power Flow** on an invariant sparse factorization—eliminating outer PV→PQ rebuild loops and external voltage-control iterations all the way up to 70,000-bus grids.
 
 ![Unified Box-MCP Continuation Power Flow on IEEE 118 with Local Q-Limits and Coordinated RVC](docs/images/cpf-box-mcp-rvc.gif)
 
-*IEEE 118 traced in a single semismooth Newton loop (`run_cpf_qlim`): coordinated RVC holds remote Bus 43 flat at `1.000 p.u.` until `Qmax` saturation (`λ = 1.618`), crosses the Limit-Induced Bifurcation (LIB) nose (`λ = 2.092`, 31 generators clamped), and follows the unstable lower branch down to `λ = 0.090` — releasing `Qmax` clamps, activating `Qmin`, and hysteresis-relocking Bus 43 back to `1.000 p.u.` without a single outer PV/PQ loop.*
+*IEEE 118 traced in one Newton loop (`run_cpf_qlim`): coordinated RVC holds Bus 43 at `1.000 p.u.` until `Qmax` saturation (`λ = 1.618`), crosses the limit-induced nose (`λ = 2.092`, 31 buses clamped), and traces the lower branch down to `λ = 0.090`—releasing `Qmax` clamps, activating `Qmin`, and re-locking Bus 43 back to `1.000 p.u.`.*
 
 ---
 
 ## Why RustPower?
 
-| Capability | Conventional Open-Source Power Flow | **RustPower (`kron_ecs`)** |
+| | Traditional Outer-Loop Tools | **RustPower** |
 | :--- | :--- | :--- |
-| **Generator Q-Limits** | Outer PV→PQ switching loops that repeatedly rebuild partitions (slow, often one-way) | **Single-loop bidirectional Box-MCP** on an invariant sparse symbolic factorization |
-| **Coordinated Multi-Gen RVC** | External controller / binary-search loops around AC PF | **Native inside the same Newton step** with exact KKT reactive sharing & live setpoint updates |
-| **Constrained CPF** | Unconstrained only, or stalls / stops at Q-limit corners | **Unified SNB + LIB nose crossing & lower-branch tracing** with bidirectional release & RVC re-lock |
-| **Scale, Speed & Memory** | High memory footprint; outer loops degrade on large grids | **11.4 ms & ~34 MB** on PEGASE 9241; **70,000-bus QLim + 565 RVC in ~1.1 s** (`2.0×–2.9×` vs. C++ `lightsim2grid`) |
-| **Deployment & Backends** | Often tied to external C/C++/SuiteSparse toolchains | **Pure-Rust `RSLAB` + `QDLDL` by default** (`pip install rustpower`), plus optional `KLU`, `Faer`, & Windows `CUDA` |
+| **Generator Q-Limits** | Outer PV→PQ switching loops that repeatedly rebuild partitions | **Single-loop bidirectional Box-MCP** with invariant symbolic LU |
+| **Remote Voltage Control** | External controller or binary-search loops | **Solved jointly in the same Newton step** with live setpoint updates |
+| **Continuation Power Flow** | Unconstrained, or stops at Q-limit corners | **Crosses SNB & LIB noses** and traces lower-branch clamp release |
+| **Speed & Memory** | High memory overhead on large grids | **11.4 ms / ~34 MB** on 9,241 buses; **70k-bus QLim + 565 RVC in ~1.1 s** |
+| **Installation** | Often tied to C/C++/SuiteSparse build chains | **Pure Rust by default** (`pip install rustpower`), optional `KLU` / `Faer` / `CUDA` |
 
 ---
 
