@@ -31,9 +31,9 @@ pub mod io;
 pub mod kron_ecs;
 pub mod lm;
 pub mod native;
-pub mod qlim;
 #[cfg(feature = "python")]
 pub mod python;
+pub mod qlim;
 pub mod testcases;
 pub mod timeseries;
 

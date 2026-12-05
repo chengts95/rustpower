@@ -83,7 +83,11 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
 
     /// Factor `J_host` (building symbolic analysis exactly once across workspace lifetime)
     /// and simultaneously solve `J_host * rhs_and_out = rhs_and_out` in-place.
-    pub fn factor_and_solve(&mut self, n_state: usize, rhs_and_out: &mut [f64]) -> Result<(), String> {
+    pub fn factor_and_solve(
+        &mut self,
+        n_state: usize,
+        rhs_and_out: &mut [f64],
+    ) -> Result<(), String> {
         let t_fac = Instant::now();
         self.solver
             .solve(
@@ -196,11 +200,7 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
                 let t_sch = Instant::now();
                 let mut schur_rhs = DVector::<f64>::zeros(k);
                 for (i, port) in ports.iter().enumerate() {
-                    let w_dot_d0: f64 = port
-                        .w_row
-                        .iter()
-                        .map(|&(col, val)| val * dx_0[col])
-                        .sum();
+                    let w_dot_d0: f64 = port.w_row.iter().map(|&(col, val)| val * dx_0[col]).sum();
                     schur_rhs[i] = rhs_u[i] - w_dot_d0;
                 }
                 let Some((du, used_fallback)) =
@@ -209,7 +209,8 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
                     self.timings.schur += t_sch.elapsed();
                     return Err("BorderTable fused Schur complement solve failed".into());
                 };
-                self.solver.backsolve_schur_fused(n_state, du.as_slice(), dx_0);
+                self.solver
+                    .backsolve_schur_fused(n_state, du.as_slice(), dx_0);
                 self.timings.schur += t_sch.elapsed();
                 return Ok((du.iter().copied().collect(), used_fallback));
             }
@@ -252,20 +253,12 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
         let t_sch = Instant::now();
         let mut schur_rhs = DVector::<f64>::zeros(k);
         for (i, port) in ports.iter().enumerate() {
-            let w_dot_d0: f64 = port
-                .w_row
-                .iter()
-                .map(|&(col, val)| val * dx_0[col])
-                .sum();
+            let w_dot_d0: f64 = port.w_row.iter().map(|&(col, val)| val * dx_0[col]).sum();
             schur_rhs[i] = rhs_u[i] - w_dot_d0;
             for (j, slot) in col_slot.iter().enumerate() {
                 if let Some(s_idx) = *slot {
                     let z_col = &self.schur_z_buf[s_idx * n_state..(s_idx + 1) * n_state];
-                    let w_dot_z: f64 = port
-                        .w_row
-                        .iter()
-                        .map(|&(col, val)| val * z_col[col])
-                        .sum();
+                    let w_dot_z: f64 = port.w_row.iter().map(|&(col, val)| val * z_col[col]).sum();
                     c_mat[(i, j)] -= w_dot_z;
                 }
             }
@@ -535,8 +528,7 @@ pub(crate) fn assemble_host_jacobian_into(
             let (j11, j21) = row_q_pair(y_val[q], ek, fk, state.v[j]);
             let t_in_j = q - y_cp[j];
             j_values[block.start(j) + t_in_j] -= kappa * j21;
-            j_values[block.start(n_active + j) + t_in_j] -=
-                kappa * (j11 * state.inv_vmag[j]);
+            j_values[block.start(n_active + j) + t_in_j] -= kappa * (j11 * state.inv_vmag[j]);
         }
         for t in pq_s..active_s {
             let p = start + t;

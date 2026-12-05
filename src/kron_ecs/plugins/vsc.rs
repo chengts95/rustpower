@@ -18,7 +18,6 @@ use num_complex::Complex64;
 use crate::qlim::kernels::RemoteMode;
 
 use super::{
-    PiecewiseDroop, host_bus_increment,
     super::{
         contract::{
             BorderHandle, BorderTable, HostGrid, HostState, PortStamp, PostSet, PowerPort, PreSet,
@@ -26,6 +25,7 @@ use super::{
         },
         math::classify_scalar_rvc,
     },
+    PiecewiseDroop, host_bus_increment,
 };
 
 const MAX_LOC_DIM: usize = 5;
@@ -223,7 +223,8 @@ impl VscDcEnvelope {
         let mut p_max = p_discharge_max_pu.max(0.0);
         if dt_hours > 0.0 && max_e_mwh > 0.0 && sbase_mva > 0.0 {
             let e_pu_h = max_e_mwh / sbase_mva;
-            let max_ch_soc = ((soc_max - soc).max(0.0) * e_pu_h) / (dt_hours * eta_charge.max(1e-6));
+            let max_ch_soc =
+                ((soc_max - soc).max(0.0) * e_pu_h) / (dt_hours * eta_charge.max(1e-6));
             let max_dis_soc =
                 ((soc - soc_min).max(0.0) * e_pu_h * eta_discharge.clamp(0.0, 1.0)) / dt_hours;
             p_min = p_min.max(-max_ch_soc);
@@ -317,10 +318,21 @@ impl Default for VscState {
 /// Deterministic pre-solve structural conflict diagnostics for VSC entities on a [`HostGrid`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VscConflictError {
-    ZeroCouplingImpedance { entity: Entity },
-    InvalidDcWindow { entity: Entity },
-    PccVoltageOnStiffHostBus { entity: Entity, bus: usize },
-    ConflictingPccVoltageLock { bus: usize, first: Entity, second: Entity },
+    ZeroCouplingImpedance {
+        entity: Entity,
+    },
+    InvalidDcWindow {
+        entity: Entity,
+    },
+    PccVoltageOnStiffHostBus {
+        entity: Entity,
+        bus: usize,
+    },
+    ConflictingPccVoltageLock {
+        bus: usize,
+        first: Entity,
+        second: Entity,
+    },
     IslandMissingAngleReference,
 }
 
@@ -924,7 +936,13 @@ fn probe_reactive_capability(
     (lo.q_ac_inj_pu, hi.q_ac_inj_pu.max(lo.q_ac_inj_pu))
 }
 
-fn sync_observable_state(conv: &VscConverter, theta_s: f64, vm_s: f64, z: &[f64; MAX_LOC_DIM], st: &mut VscState) {
+fn sync_observable_state(
+    conv: &VscConverter,
+    theta_s: f64,
+    vm_s: f64,
+    z: &[f64; MAX_LOC_DIM],
+    st: &mut VscState,
+) {
     let ip = z[0];
     let iq = z[1];
     let vs = vm_s.max(1e-4);
@@ -986,15 +1004,8 @@ fn vsc_eval_system(
         let mut z = [st.i_p_pu, st.i_q_pu, st.mu[0], st.mu[1], st.mu[2]];
         let effective_reactive = match ctrl.reactive {
             VscReactiveControl::PccVoltage { v_set_pu } => {
-                let (q_min_eff, q_max_eff) = probe_reactive_capability(
-                    conv,
-                    ctrl.active,
-                    valve,
-                    dc_env,
-                    theta_s,
-                    vm_s,
-                    &z,
-                );
+                let (q_min_eff, q_max_eff) =
+                    probe_reactive_capability(conv, ctrl.active, valve, dc_env, theta_s, vm_s, &z);
                 if !freeze {
                     let (new_mode, _) = classify_scalar_rvc(
                         st.lambda_q,
@@ -1262,9 +1273,10 @@ mod tests {
         );
 
         for mode in [VscCondenseMode::LocalSsn, VscCondenseMode::NewtonSchur] {
-            let mut b = KronHost::<DefaultSolver>::builder(grid3.clone(), HostEntityCatalog::default())
-                .add_plugin(VscPlugin::new(mode))
-                .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default());
+            let mut b =
+                KronHost::<DefaultSolver>::builder(grid3.clone(), HostEntityCatalog::default())
+                    .add_plugin(VscPlugin::new(mode))
+                    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default());
             let vsc_e = b
                 .world_mut()
                 .spawn((
@@ -1298,7 +1310,11 @@ mod tests {
                 ..Default::default()
             });
             assert!(rep.converged, "{mode:?} failed: {:?}", rep.error);
-            assert!(rep.iterations <= 6, "expected <= 6 pure NR steps, got {}", rep.iterations);
+            assert!(
+                rep.iterations <= 6,
+                "expected <= 6 pure NR steps, got {}",
+                rep.iterations
+            );
 
             // Verify exact physical KCL across coupling impedance `z_vsc` between `v_c` and `V_pcc`!
             let st = *host.world().entity(vsc_e).get::<VscState>().unwrap();
@@ -1334,14 +1350,21 @@ mod tests {
         });
         assert!(r_unsat.converged);
         assert!((r_unsat.v_host[1].norm() - 1.01).abs() < 1e-11);
-        assert_eq!(r_unsat.k_max, 1, "Unsaturated PccVoltage uses 1 Channel-B port");
+        assert_eq!(
+            r_unsat.k_max, 1,
+            "Unsaturated PccVoltage uses 1 Channel-B port"
+        );
 
         // Dynamically attach tight `VscValveLimits` so reactive current hits `I_max = 0.48 p.u.` ->
         // PCC voltage clamp automatically releases and `symbolic_builds` stays 1!
         host_vm
             .world_mut()
             .entity_mut(vsc_e)
-            .insert(VscValveLimits::new(0.48, f64::INFINITY, VscPriority::ActiveFirst));
+            .insert(VscValveLimits::new(
+                0.48,
+                f64::INFINITY,
+                VscPriority::ActiveFirst,
+            ));
         let r_sat = host_vm.solve(&HostSolveOptions {
             tol: 1e-12,
             ..Default::default()
@@ -1404,7 +1427,10 @@ mod tests {
         let r_statcom = host.solve(&opts);
         assert!(r_statcom.converged);
         let st1 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
-        assert!(st1.p_dc_in_pu.abs() < 1e-12, "STATCOM must have zero net DC power");
+        assert!(
+            st1.p_dc_in_pu.abs() < 1e-12,
+            "STATCOM must have zero net DC power"
+        );
         assert!(
             (st1.p_ac_inj_pu + st1.p_loss_pu).abs() < 1e-12,
             "STATCOM must draw exact bridge + reactor losses from AC grid"
@@ -1412,27 +1438,37 @@ mod tests {
 
         // 2. Attach DC-coupled 1.3 p.u. PV + Battery (`SoC = 50%`, `p_ch_max = 0.5 p.u.`):
         //    PV produces 1.30 p.u., AC valve caps at `I_max = 1.0 p.u.` -> surplus charges battery!
-        let bess_50 = VscDcEnvelope::battery_soc(0.50, 0.50, 0.50, 0.10, 0.90, 200.0, 100.0, 0.25, 0.95, 0.95);
+        let bess_50 = VscDcEnvelope::battery_soc(
+            0.50, 0.50, 0.50, 0.10, 0.90, 200.0, 100.0, 0.25, 0.95, 0.95,
+        );
         let hybrid_50 = VscDcEnvelope::hybrid_renewable_battery(1.30, bess_50);
         {
             let mut em = host.world_mut().entity_mut(vsc_e);
             em.insert(hybrid_50);
-            em.get_mut::<VscControl>().unwrap().active = VscActiveControl::DcPower { p_dc_in_pu: 1.30 };
+            em.get_mut::<VscControl>().unwrap().active =
+                VscActiveControl::DcPower { p_dc_in_pu: 1.30 };
             em.get_mut::<VscValveLimits>().unwrap().priority = VscPriority::ActiveFirst;
         }
         let r_hybrid_mid = host.solve(&opts);
         assert!(r_hybrid_mid.converged);
         let st2 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
-        assert!(st2.limits.current_circle, "AC bridge must cap on I_max = 1.0 circle");
+        assert!(
+            st2.limits.current_circle,
+            "AC bridge must cap on I_max = 1.0 circle"
+        );
         assert!(!st2.limits.dc_power_max);
         let p_bess_charge_mw = (1.30 - st2.p_dc_in_pu) * 100.0;
-        assert!(p_bess_charge_mw > 25.0, "Surplus solar (>25 MW) recaptured into DC battery");
+        assert!(
+            p_bess_charge_mw > 25.0,
+            "Surplus solar (>25 MW) recaptured into DC battery"
+        );
 
         // 3. Battery reaches `SoC = 90%` (full -> `p_ch_max_soc = 0`), while `I_max` raised to 1.5 ->
         //    DC envelope caps `P_dc_in` at `1.30 p.u.` MPPT ceiling; then if MPPT drops to `0.35 p.u.`
         //    at `SoC = 10%` (empty), DC upper bound clamps output cleanly!
-        let bess_empty =
-            VscDcEnvelope::battery_soc(0.50, 0.50, 0.10, 0.10, 0.90, 200.0, 100.0, 0.25, 0.95, 0.95);
+        let bess_empty = VscDcEnvelope::battery_soc(
+            0.50, 0.50, 0.10, 0.10, 0.90, 200.0, 100.0, 0.25, 0.95, 0.95,
+        );
         let hybrid_empty = VscDcEnvelope::hybrid_renewable_battery(0.35, bess_empty);
         host.world_mut().entity_mut(vsc_e).insert(hybrid_empty);
         let r_empty = host.solve(&opts);
@@ -1446,10 +1482,15 @@ mod tests {
         let r_removed = host.solve(&opts);
         assert!(r_removed.converged);
         let st4 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
-        assert_eq!(st4.ns_dim, 4, "Removing VscDcEnvelope shrinks local system from 5x5 to 4x4");
+        assert_eq!(
+            st4.ns_dim, 4,
+            "Removing VscDcEnvelope shrinks local system from 5x5 to 4x4"
+        );
         assert!(!st4.limits.dc_power_max);
         assert_eq!(
-            host.world().resource::<MatrixWorkspace<DefaultSolver>>().symbolic_builds,
+            host.world()
+                .resource::<MatrixWorkspace<DefaultSolver>>()
+                .symbolic_builds,
             1,
             "Global KLU symbolic factorization never rebuilt across any VSC component mutation!"
         );
@@ -1468,9 +1509,10 @@ mod tests {
         );
 
         let solve_with = |mode: VscCondenseMode| -> (usize, Complex64, VscState) {
-            let mut b = KronHost::<DefaultSolver>::builder(grid.clone(), HostEntityCatalog::default())
-                .add_plugin(VscPlugin::new(mode))
-                .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default());
+            let mut b =
+                KronHost::<DefaultSolver>::builder(grid.clone(), HostEntityCatalog::default())
+                    .add_plugin(VscPlugin::new(mode))
+                    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default());
             let e = b
                 .world_mut()
                 .spawn((
@@ -1492,7 +1534,11 @@ mod tests {
                 max_iter: 20,
                 ..Default::default()
             });
-            assert!(rep.converged, "{mode:?} failed at dual-circle corner: {:?}", rep.error);
+            assert!(
+                rep.converged,
+                "{mode:?} failed at dual-circle corner: {:?}",
+                rep.error
+            );
             let st = *host.world().entity(e).get::<VscState>().unwrap();
             (rep.iterations, rep.v_host[0], st)
         };
@@ -1504,8 +1550,14 @@ mod tests {
         assert!(st_ns.limits.current_circle && st_ns.limits.modulation_ceiling);
         assert!((st_ssn.i_mag_pu - 1.00).abs() < 1e-11);
         assert!((st_ssn.v_c.norm() - 1.12).abs() < 1e-11);
-        assert!((v_ssn - v_ns).norm() < 1e-11, "LocalSsn and NewtonSchur must reach identical fixed point");
-        assert!(it_ssn <= 6, "LocalSsn consistent tangent should converge in <= 6 steps (got {it_ssn}, NS={it_ns})");
+        assert!(
+            (v_ssn - v_ns).norm() < 1e-11,
+            "LocalSsn and NewtonSchur must reach identical fixed point"
+        );
+        assert!(
+            it_ssn <= 6,
+            "LocalSsn consistent tangent should converge in <= 6 steps (got {it_ssn}, NS={it_ns})"
+        );
     }
 
     #[test]
@@ -1516,8 +1568,8 @@ mod tests {
             2,
             &[(0, 1, Complex64::new(0.02, 0.08))],
             vec![
-                Complex64::new(0.0, 0.0),      // Bus 0: VSC bus
-                Complex64::new(-0.45, -0.20),  // Bus 1: Island PQ load
+                Complex64::new(0.0, 0.0),     // Bus 0: VSC bus
+                Complex64::new(-0.45, -0.20), // Bus 1: Island PQ load
             ],
             vec![Complex64::new(1.0, 0.0), Complex64::new(0.98, -0.05)],
         );
@@ -1566,8 +1618,15 @@ mod tests {
             max_iter: 15,
             ..Default::default()
         });
-        assert!(rep.converged, "Slackless GFM island failed: {:?}", rep.error);
-        assert_eq!(rep.k_max, 0, "GFM behind coupling impedance condenses 100% into 2x2 PortStamp!");
+        assert!(
+            rep.converged,
+            "Slackless GFM island failed: {:?}",
+            rep.error
+        );
+        assert_eq!(
+            rep.k_max, 0,
+            "GFM behind coupling impedance condenses 100% into 2x2 PortStamp!"
+        );
         assert!(rep.iterations <= 6);
 
         // Also verify duplicate stiff `PccVoltage` on the same bus is rejected deterministically.

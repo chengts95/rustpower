@@ -71,14 +71,8 @@ impl TwoPortAdmittance {
                 [-c_gs.im, (s_g.re + c_gg.re) * inv_vg],
                 [c_gs.re, (s_g.im + c_gg.im) * inv_vg],
             ],
-            j_gs: [
-                [c_gs.im, c_gs.re * inv_vs],
-                [-c_gs.re, c_gs.im * inv_vs],
-            ],
-            j_sg: [
-                [c_sg.im, c_sg.re * inv_vg],
-                [-c_sg.re, c_sg.im * inv_vg],
-            ],
+            j_gs: [[c_gs.im, c_gs.re * inv_vs], [-c_gs.re, c_gs.im * inv_vs]],
+            j_sg: [[c_sg.im, c_sg.re * inv_vg], [-c_sg.re, c_sg.im * inv_vg]],
             j_ss_dir: [
                 [-c_sg.im, (s_s.re + c_ss.re) * inv_vs],
                 [c_sg.re, (s_s.im + c_ss.im) * inv_vs],
@@ -171,7 +165,13 @@ pub(crate) fn classify_scalar_rvc(
 
 /// Guard a bus voltage magnitude step `vm + damp * dvm >= min_vm` (with optional max step magnitude).
 #[inline]
-pub fn tighten_vm_damping(mut damp: f64, vm: f64, dvm: f64, min_vm: f64, max_step: Option<f64>) -> f64 {
+pub fn tighten_vm_damping(
+    mut damp: f64,
+    vm: f64,
+    dvm: f64,
+    min_vm: f64,
+    max_step: Option<f64>,
+) -> f64 {
     if let Some(cap) = max_step {
         let abs_d = dvm.abs();
         if damp * abs_d > cap {

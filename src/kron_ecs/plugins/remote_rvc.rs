@@ -13,7 +13,6 @@ use crate::qlim::{
 };
 
 use super::{
-    ConstraintSchedulePlugin, QlimControlConfig,
     super::{
         contract::{
             BorderHandle, BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable,
@@ -21,6 +20,7 @@ use super::{
         },
         math::classify_scalar_rvc,
     },
+    ConstraintSchedulePlugin, QlimControlConfig,
 };
 
 /// Explicit deterministic commands for dynamic remote control (zero `Changed<T>`).

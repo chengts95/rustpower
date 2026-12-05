@@ -10,7 +10,6 @@ use num_complex::Complex64;
 use crate::qlim::kernels::LocalPvMode;
 
 use super::{
-    ConstraintSchedulePlugin, QlimControlConfig, host_bus_increment,
     super::{
         contract::{
             BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable, PostSet, PreSet,
@@ -21,6 +20,7 @@ use super::{
             tighten_vm_damping,
         },
     },
+    ConstraintSchedulePlugin, QlimControlConfig, host_bus_increment,
 };
 
 /// Immutable spec for one `d = 1` terminal-controlled GSU generator bar.

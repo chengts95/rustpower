@@ -361,11 +361,7 @@ impl KLUSolver {
             for &(orig_row, val) in u_col {
                 if val != 0.0 {
                     let r = *pinv_ptr.add(orig_row) as usize;
-                    let scaled = if do_scale {
-                        val / *rs_ptr.add(r)
-                    } else {
-                        val
-                    };
+                    let scaled = if do_scale { val / *rs_ptr.add(r) } else { val };
                     ws.add_seed(false, r, port, scaled);
                 }
             }
@@ -667,7 +663,10 @@ fn extract_matches_klu_solve_exact() {
     let mut klu = KLUSolver::default();
     unsafe {
         assert_eq!(klu.solve_sym(ap.as_mut_ptr(), ai.as_mut_ptr(), 4), 0);
-        assert_eq!(klu.factor(ap.as_mut_ptr(), ai.as_mut_ptr(), ax.as_mut_ptr()), 0);
+        assert_eq!(
+            klu.factor(ap.as_mut_ptr(), ai.as_mut_ptr(), ax.as_mut_ptr()),
+            0
+        );
         assert_eq!(klu.solve(b_ref.as_mut_ptr(), 4, 1), 0);
 
         let (mut lp, mut li, mut lx) = (Vec::new(), Vec::new(), Vec::new());
@@ -747,8 +746,16 @@ fn extract_matches_klu_solve_exact() {
 
         let x_orig = solve_with(true);
         let x_perm = solve_with(false);
-        let err_orig: f64 = x_orig.iter().zip(&b_ref).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
-        let err_perm: f64 = x_perm.iter().zip(&b_ref).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        let err_orig: f64 = x_orig
+            .iter()
+            .zip(&b_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
+        let err_perm: f64 = x_perm
+            .iter()
+            .zip(&b_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0, f64::max);
         println!("err_orig={err_orig:.3e}, err_perm={err_perm:.3e}");
         assert!(err_orig.min(err_perm) < 1e-14);
 
@@ -814,7 +821,10 @@ fn extract_matches_klu_solve_exact() {
             1.4, 7.1, -2.3, // col 2
             -0.9, 1.7, 11.2, // col 3
         ];
-        assert_eq!(klu.refactor(ap.as_mut_ptr(), ai.as_mut_ptr(), ax2.as_mut_ptr(), 4), 0);
+        assert_eq!(
+            klu.refactor(ap.as_mut_ptr(), ai.as_mut_ptr(), ax2.as_mut_ptr(), 4),
+            0
+        );
         let mut s_fused2 = vec![1.75f64; k * k];
         let mut s_ref2 = s_fused2.clone();
         let mut z_dense2 = vec![0.0f64; 4 * k];
@@ -839,7 +849,9 @@ fn extract_matches_klu_solve_exact() {
             .zip(&s_ref2)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0, f64::max);
-        println!("70-port multi-strip (warm refactor, zero-copy) max|S_fused - S_ref| = {max_ds2:.3e}");
+        println!(
+            "70-port multi-strip (warm refactor, zero-copy) max|S_fused - S_ref| = {max_ds2:.3e}"
+        );
         assert!(max_ds2 < 1e-13);
     }
 }

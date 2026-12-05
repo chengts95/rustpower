@@ -618,11 +618,6 @@ pub struct HostTimings {
 
 impl HostTimings {
     pub fn total(&self) -> Duration {
-        self.pre_update
-            + self.assemble
-            + self.factor
-            + self.resolve
-            + self.schur
-            + self.post_update
+        self.pre_update + self.assemble + self.factor + self.resolve + self.schur + self.post_update
     }
 }

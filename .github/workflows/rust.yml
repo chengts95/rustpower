@@ -91,13 +91,13 @@ jobs:
         run: cargo fmt --check
 
       - name: Check workspace
-        run: cargo check --verbose
+        run: cargo check --release --verbose
 
       - name: Run default tests
-        run: cargo test --verbose
+        run: cargo test --release --verbose
 
       - name: Run tests with klu_dyn
-        run: cargo test --verbose --features klu_dyn
+        run: cargo test --release --verbose --features klu_dyn
 
       - name: Run experimental N-1 tests
-        run: cargo test --verbose --features experimental_n1
+        run: cargo test --release --verbose --features experimental_n1

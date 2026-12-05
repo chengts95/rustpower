@@ -78,7 +78,9 @@ impl HostGrid {
         }
         let n_active = mat.npq + mat.npv;
         if n_active >= n_host || (mat.npv + 2 * mat.npq) == 0 {
-            return Err("HostGrid: invalid bus partition (missing slack or empty active set)".into());
+            return Err(
+                "HostGrid: invalid bus partition (missing slack or empty active set)".into(),
+            );
         }
 
         let mirror = mirror_positions(&mat.y_bus);
@@ -306,7 +308,10 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         let t = Instant::now();
         self.world.run_schedule(SolverPre);
         let dt = t.elapsed();
-        self.world.resource_mut::<MatrixWorkspace<S>>().timings.pre_update += dt;
+        self.world
+            .resource_mut::<MatrixWorkspace<S>>()
+            .timings
+            .pre_update += dt;
     }
 
     /// Assemble total host + border mismatch from `s_calc_grid`, `PortStampTable`, and `BorderTable`.
@@ -337,7 +342,10 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         let t = Instant::now();
         self.world.run_schedule(SolverPost);
         let dt = t.elapsed();
-        self.world.resource_mut::<MatrixWorkspace<S>>().timings.post_update += dt;
+        self.world
+            .resource_mut::<MatrixWorkspace<S>>()
+            .timings
+            .post_update += dt;
     }
 
     /// Execute a full explicit Newton-Raphson power-flow solve.

@@ -271,7 +271,10 @@ pub fn collect_full_voltages(world: &mut World) -> nalgebra::DVector<Complex64> 
 pub fn collect_bus_status(world: &mut World) -> Vec<BusQStatus> {
     let (n_orig, slack_origs) = {
         let grid = world.resource::<HostGrid>();
-        (grid.n_orig_buses, grid.perm_to_orig[grid.n_active()..].to_vec())
+        (
+            grid.n_orig_buses,
+            grid.perm_to_orig[grid.n_active()..].to_vec(),
+        )
     };
     let mut status = vec![BusQStatus::Pq; n_orig];
     for orig in slack_origs {

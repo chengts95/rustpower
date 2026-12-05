@@ -15,12 +15,10 @@ use pyo3::{
 use crate::basic::ecs::elements::PFCommonData;
 use crate::basic::ecs::network::DataOps;
 use crate::cpf::CpfOptions;
-use crate::kron_ecs::{
-    AugmentedBackend, AugmentedInit, AugmentedStudy, prepare_augmented_with,
-};
+use crate::kron_ecs::{AugmentedBackend, AugmentedInit, AugmentedStudy, prepare_augmented_with};
 use crate::qlim::{
-    BifurcationType, BusQStatus, CpfQlimOptions, CpfQlimReport as NativeCpfQlimReport,
-    QlimOptions, RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
+    BifurcationType, BusQStatus, CpfQlimOptions, CpfQlimReport as NativeCpfQlimReport, QlimOptions,
+    RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
 };
 
 use super::grid::PowerGrid;
@@ -29,9 +27,7 @@ pub(crate) fn parse_augmented_backend(value: &str) -> PyResult<AugmentedBackend>
     match value {
         "global" => Ok(AugmentedBackend::Global),
         "schur" => Ok(AugmentedBackend::Schur),
-        _ => Err(PyValueError::new_err(
-            "backend must be 'global' or 'schur'",
-        )),
+        _ => Err(PyValueError::new_err("backend must be 'global' or 'schur'")),
     }
 }
 
@@ -139,7 +135,9 @@ impl PyRemoteVoltageGroup {
         members: Vec<PyRemoteVoltageMember>,
     ) -> PyResult<Self> {
         if !v_set_pu.is_finite() || v_set_pu <= 0.0 {
-            return Err(PyValueError::new_err("v_set_pu must be finite and positive"));
+            return Err(PyValueError::new_err(
+                "v_set_pu must be finite and positive",
+            ));
         }
         if members.is_empty() {
             return Err(PyValueError::new_err(
@@ -487,7 +485,9 @@ impl Study {
             )));
         }
         if !v_set_pu.is_finite() || v_set_pu <= 0.0 {
-            return Err(PyValueError::new_err("v_set_pu must be finite and positive"));
+            return Err(PyValueError::new_err(
+                "v_set_pu must be finite and positive",
+            ));
         }
         self.study.set_remote_setpoint(group_idx, v_set_pu);
         Ok(())

@@ -278,7 +278,13 @@ pub trait CpfKernel: Send + Sync {
         factorizations: &mut usize,
         resolves: &mut usize,
     ) -> Option<LibCornerOutput> {
-        let _ = (pre_tangent, probe_step, track_spectral, factorizations, resolves);
+        let _ = (
+            pre_tangent,
+            probe_step,
+            track_spectral,
+            factorizations,
+            resolves,
+        );
         None
     }
 

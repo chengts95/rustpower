@@ -62,11 +62,7 @@ impl CpfBaseline {
         let original_to_merged = world
             .get_resource::<NodeAggRes>()
             .map(|a| a.original_to_merged.clone());
-        let merged_index = |i: usize| {
-            original_to_merged
-                .as_ref()
-                .map_or(i, |map| map[i])
-        };
+        let merged_index = |i: usize| original_to_merged.as_ref().map_or(i, |map| map[i]);
         let n_bus = mat.v_bus_init.len();
         let n_active = mat.npq + mat.npv;
         if n_active >= n_bus || (mat.npv + 2 * mat.npq) == 0 {
@@ -117,9 +113,7 @@ impl CpfBaseline {
 
     #[inline]
     pub fn merged_index(&self, i: usize) -> usize {
-        self.original_to_merged
-            .as_ref()
-            .map_or(i, |map| map[i])
+        self.original_to_merged.as_ref().map_or(i, |map| map[i])
     }
 }
 

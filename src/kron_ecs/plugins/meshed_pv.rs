@@ -12,8 +12,6 @@ use crate::qlim::{
 };
 
 use super::{
-    ConstraintSchedulePlugin, QlimControlConfig, TerminalUnitSpec, TerminalUnitState,
-    condense_terminal_unit, stamp_delta,
     super::{
         contract::{
             BorderHandle, BorderTable, HostGrid, HostState, PortStampTable, PreSet, SolverPre,
@@ -22,6 +20,8 @@ use super::{
         kernel::compute_grid_power_and_inv_vmag,
         math::row_q_pair,
     },
+    ConstraintSchedulePlugin, QlimControlConfig, TerminalUnitSpec, TerminalUnitState,
+    condense_terminal_unit, stamp_delta,
 };
 
 /// Immutable spec component for one meshed host PV bus (`perm_bus in npq..n_active`).
@@ -256,7 +256,15 @@ fn meshed_pv_emit_border_system(
         };
         let df1 = ports.get_by_host(s).map_or(0.0, |e| e.df[1]);
         extra = extra.max(phys_res.abs());
-        emit_host_pv_border_pure(&grid, &ports, &mut border, &state, s, handle, phys_res + df1);
+        emit_host_pv_border_pure(
+            &grid,
+            &ports,
+            &mut border,
+            &state,
+            s,
+            handle,
+            phys_res + df1,
+        );
     }
     state.extra_mismatch = state.extra_mismatch.max(extra);
 }

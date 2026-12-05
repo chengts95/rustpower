@@ -113,11 +113,7 @@ impl ExtractedGridBundle {
         let original_to_merged = world
             .get_resource::<NodeAggRes>()
             .map(|a| a.original_to_merged.clone());
-        let merged_index = |i: usize| {
-            original_to_merged
-                .as_ref()
-                .map_or(i, |map| map[i])
-        };
+        let merged_index = |i: usize| original_to_merged.as_ref().map_or(i, |map| map[i]);
 
         let n_bus = world.resource::<PowerFlowMat>().v_bus_init.len();
         if n_bus == 0 {
@@ -299,9 +295,7 @@ impl ExtractedGridBundle {
             if enable_plant_condensation && !is_plant_internal[s] {
                 let all_star = grp.members.iter().all(|m| {
                     let g = m.bus_index;
-                    g != s
-                        && !is_plant_internal[g]
-                        && leaf_coupling[g].is_some_and(|c| c.nbr == s)
+                    g != s && !is_plant_internal[g] && leaf_coupling[g].is_some_and(|c| c.nbr == s)
                 });
                 if all_star {
                     let alpha_sum: f64 = grp.members.iter().map(|m| m.alpha).sum();

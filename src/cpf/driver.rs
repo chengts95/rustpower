@@ -8,9 +8,7 @@ use std::time::Instant;
 
 use crate::cpf::{CpfNose, CpfStats, CpfTermination};
 
-use super::kernel::{
-    BifurcationType, CpfKernel, CpfPointRecord, CpfRunOptions, CpfStudyReport,
-};
+use super::kernel::{BifurcationType, CpfKernel, CpfPointRecord, CpfRunOptions, CpfStudyReport};
 
 /// Execute a full continuation trace on any installed [`CpfKernel`].
 pub fn run_continuation_driver(

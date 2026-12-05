@@ -222,10 +222,9 @@ pub fn prepare_augmented_with(
             ..Default::default()
         });
         if !rep.converged {
-            return Err(AugmentedStudyError::Baseline(
-                rep.error
-                    .unwrap_or_else(|| "base AC initialization did not converge".into()),
-            ));
+            return Err(AugmentedStudyError::Baseline(rep.error.unwrap_or_else(
+                || "base AC initialization did not converge".into(),
+            )));
         }
         bundle.grid.v_init = rep.v_host;
         for (spec, st) in warm_host
@@ -367,7 +366,10 @@ impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
 
     /// Reset cached numeric LU factorizations while retaining the prepared baseline.
     pub fn reset_solver(&mut self) {
-        self.host.as_mut().expect("study host present").reset_solver();
+        self.host
+            .as_mut()
+            .expect("study host present")
+            .reset_solver();
     }
 
     /// Execute one Augmented Power Flow solve (`Global` or `Schur`), reusing symbolic analysis.

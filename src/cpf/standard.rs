@@ -152,12 +152,14 @@ impl<S: Solve> StandardCpfKernel<S> {
         let ai = unsafe { std::slice::from_raw_parts_mut(ai_ptr, self.pat.j_row_indices.len()) };
         if rhs_is_z {
             self.zbuf.copy_from_slice(&self.b_dir);
-            self.solver.solve(ap, ai, &mut self.j_values, &mut self.zbuf, n_state)
+            self.solver
+                .solve(ap, ai, &mut self.j_values, &mut self.zbuf, n_state)
         } else {
             for x in &mut self.fbuf {
                 *x = -*x;
             }
-            self.solver.solve(ap, ai, &mut self.j_values, &mut self.fbuf, n_state)
+            self.solver
+                .solve(ap, ai, &mut self.j_values, &mut self.fbuf, n_state)
         }
     }
 

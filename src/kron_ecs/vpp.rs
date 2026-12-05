@@ -313,7 +313,10 @@ impl VppActiveInterchange {
         mut members: Vec<VppActiveMember>,
     ) -> Self {
         let alpha_sum: f64 = members.iter().map(|m| m.alpha).sum();
-        assert!(alpha_sum > 0.0, "VppActiveInterchange requires positive total alpha");
+        assert!(
+            alpha_sum > 0.0,
+            "VppActiveInterchange requires positive total alpha"
+        );
         let mut lambda_min = f64::INFINITY;
         let mut lambda_max = f64::NEG_INFINITY;
         for m in &mut members {
@@ -603,7 +606,10 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
         // 5. Project sensitivities onto parent tie ports (stamping diagonal blocks into Channel A).
         self.project_onto_parent_ports(parent_ports);
 
-        Ok((child_mismatch, self.child.state().force_continue || ic_flipped))
+        Ok((
+            child_mismatch,
+            self.child.state().force_continue || ic_flipped,
+        ))
     }
 
     /// Emit off-diagonal `b >= 2` tie-line coupling and cross-area cyber commands into parent Channel B.
@@ -819,73 +825,75 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
         let active_interchanges = &self.active_interchanges;
         let handles_out = &mut self.scratch.child_interchange_handles;
 
-        self.child.world_mut().resource_scope(|world, grid: Mut<HostGrid>| {
-            let npq_a = grid.npq;
-            let n_active_a = grid.n_active();
-            let mut extra = 0.0_f64;
+        self.child
+            .world_mut()
+            .resource_scope(|world, grid: Mut<HostGrid>| {
+                let npq_a = grid.npq;
+                let n_active_a = grid.n_active();
+                let mut extra = 0.0_f64;
 
-            {
-                let mut child_border = world.resource_mut::<BorderTable>();
-                for ic in active_interchanges {
-                    if !ic.enabled {
-                        handles_out.push(None);
-                        continue;
-                    }
-                    let (p_meas, p_set, _) = ic.evaluate_measurement(tie_lin);
-                    let (_, res) = classify_scalar_rvc(
-                        ic.lambda,
-                        p_meas,
-                        p_set,
-                        ic.lambda_min,
-                        ic.lambda_max,
-                        ic.gamma,
-                        ic.mode,
-                        true,
-                    );
-                    let handle = child_border.alloc_port(None);
-                    handles_out.push(Some(handle));
+                {
+                    let mut child_border = world.resource_mut::<BorderTable>();
+                    for ic in active_interchanges {
+                        if !ic.enabled {
+                            handles_out.push(None);
+                            continue;
+                        }
+                        let (p_meas, p_set, _) = ic.evaluate_measurement(tie_lin);
+                        let (_, res) = classify_scalar_rvc(
+                            ic.lambda,
+                            p_meas,
+                            p_set,
+                            ic.lambda_min,
+                            ic.lambda_max,
+                            ic.gamma,
+                            ic.mode,
+                            true,
+                        );
+                        let handle = child_border.alloc_port(None);
+                        handles_out.push(Some(handle));
 
-                    let (port, perm_to_vm) = child_border.port_mut_with_vm_map(handle);
-                    port.u_col.clear();
-                    port.w_row.clear();
-                    port.c_row.clear();
+                        let (port, perm_to_vm) = child_border.port_mut_with_vm_map(handle);
+                        port.u_col.clear();
+                        port.w_row.clear();
+                        port.c_row.clear();
 
-                    if ic.mode == RemoteMode::Regulating {
-                        extra = extra.max((p_meas - p_set).abs());
-                        stamp_active_interchange_u_col(ic, n_active_a, &mut port.u_col);
-                        for (r, tie) in tie_lines.iter().enumerate() {
-                            if !ic.includes_tie(r) {
-                                continue;
-                            }
-                            let c_bus = tie.child_perm_bus;
-                            if c_bus >= n_active_a {
-                                continue;
-                            }
-                            let j_sg = tie_lin[r].j_sg;
-                            let d_theta = -ic.gamma * j_sg[0][0];
-                            let d_vm = -ic.gamma * j_sg[0][1];
-                            if d_theta != 0.0 {
-                                port.w_row.push((c_bus, d_theta));
-                            }
-                            if d_vm != 0.0 {
-                                if c_bus < npq_a {
-                                    port.w_row.push((n_active_a + c_bus, d_vm));
-                                } else if perm_to_vm[c_bus] != usize::MAX {
-                                    port.c_row.push((perm_to_vm[c_bus], d_vm));
+                        if ic.mode == RemoteMode::Regulating {
+                            extra = extra.max((p_meas - p_set).abs());
+                            stamp_active_interchange_u_col(ic, n_active_a, &mut port.u_col);
+                            for (r, tie) in tie_lines.iter().enumerate() {
+                                if !ic.includes_tie(r) {
+                                    continue;
+                                }
+                                let c_bus = tie.child_perm_bus;
+                                if c_bus >= n_active_a {
+                                    continue;
+                                }
+                                let j_sg = tie_lin[r].j_sg;
+                                let d_theta = -ic.gamma * j_sg[0][0];
+                                let d_vm = -ic.gamma * j_sg[0][1];
+                                if d_theta != 0.0 {
+                                    port.w_row.push((c_bus, d_theta));
+                                }
+                                if d_vm != 0.0 {
+                                    if c_bus < npq_a {
+                                        port.w_row.push((n_active_a + c_bus, d_vm));
+                                    } else if perm_to_vm[c_bus] != usize::MAX {
+                                        port.c_row.push((perm_to_vm[c_bus], d_vm));
+                                    }
                                 }
                             }
+                            port.phi = ic.gamma * (p_meas - p_set);
+                        } else {
+                            port.c_row.push((handle.0, 1.0));
+                            port.phi = res;
                         }
-                        port.phi = ic.gamma * (p_meas - p_set);
-                    } else {
-                        port.c_row.push((handle.0, 1.0));
-                        port.phi = res;
                     }
                 }
-            }
 
-            let mut child_state = world.resource_mut::<HostState>();
-            child_state.extra_mismatch = child_state.extra_mismatch.max(extra);
-        });
+                let mut child_state = world.resource_mut::<HostState>();
+                child_state.extra_mismatch = child_state.extra_mismatch.max(extra);
+            });
     }
 
     fn solve_child_sensitivities(&mut self, parent_opts: &HostSolveOptions) -> Result<(), String> {
@@ -902,95 +910,99 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
         let mut solve_err: Option<String> = None;
 
         // Zero-clone scoped borrow of child's immutable grid, channels, state, and linear workspace.
-        self.child.world_mut().resource_scope(|world, grid: Mut<HostGrid>| {
-            world.resource_scope(|world, child_ports: Mut<PortStampTable>| {
-                world.resource_scope(|world, child_border: Mut<BorderTable>| {
-                    world.resource_scope(|world, child_state: Mut<HostState>| {
-                        let n_state = grid.n_state();
-                        let n_active = grid.n_active();
-                        let npq = grid.npq;
-                        let k_child = child_border.len();
+        self.child
+            .world_mut()
+            .resource_scope(|world, grid: Mut<HostGrid>| {
+                world.resource_scope(|world, child_ports: Mut<PortStampTable>| {
+                    world.resource_scope(|world, child_border: Mut<BorderTable>| {
+                        world.resource_scope(|world, child_state: Mut<HostState>| {
+                            let n_state = grid.n_state();
+                            let n_active = grid.n_active();
+                            let npq = grid.npq;
+                            let k_child = child_border.len();
 
-                        sol_x.resize_zero(n_state, layout.total_cols());
-                        sol_u.resize_zero(k_child, layout.total_cols());
+                            sol_x.resize_zero(n_state, layout.total_cols());
+                            sol_u.resize_zero(k_child, layout.total_cols());
 
-                        // Residual column: `sol_x[:, 0]` already holds `-J_AA^{-1} F_A` from `Condense` update.
-                        sol_x
-                            .col_mut(CondensationLayout::RESIDUAL_COL)
-                            .copy_from_slice(&child_state.dx_0);
-                        let res_u = sol_u.col_mut(CondensationLayout::RESIDUAL_COL);
-                        for (i, port) in child_border.ports().iter().enumerate() {
-                            res_u[i] = -port.phi;
-                        }
+                            // Residual column: `sol_x[:, 0]` already holds `-J_AA^{-1} F_A` from `Condense` update.
+                            sol_x
+                                .col_mut(CondensationLayout::RESIDUAL_COL)
+                                .copy_from_slice(&child_state.dx_0);
+                            let res_u = sol_u.col_mut(CondensationLayout::RESIDUAL_COL);
+                            for (i, port) in child_border.ports().iter().enumerate() {
+                                res_u[i] = -port.phi;
+                            }
 
-                        // Tie-line sensitivity columns `J_{A, Gamma}` & `W_{A, Gamma}`.
-                        for (r, tie) in tie_lines.iter().enumerate() {
-                            let c_bus = tie.child_perm_bus;
-                            let j_gs = tie_lin[r].j_gs;
-                            let j_ss_dir = tie_lin[r].j_ss_dir;
-                            let kappa = if c_bus < n_active {
-                                child_ports.get_by_host(c_bus).map_or(0.0, |e| e.kappa)
-                            } else {
-                                0.0
-                            };
-                            for dof in 0..CondensationLayout::DOFS_PER_TIE {
-                                let col = layout.tie_dof_col(r, dof);
-                                if c_bus < n_active {
-                                    let col_x = sol_x.col_mut(col);
-                                    col_x[c_bus] += j_gs[0][dof] - kappa * j_gs[1][dof];
-                                    if c_bus < npq {
-                                        col_x[n_active + c_bus] += j_gs[1][dof];
-                                    } else if let Some(b_row) = child_border.vm_border_of(c_bus) {
-                                        sol_u.col_mut(col)[b_row] += j_gs[1][dof];
+                            // Tie-line sensitivity columns `J_{A, Gamma}` & `W_{A, Gamma}`.
+                            for (r, tie) in tie_lines.iter().enumerate() {
+                                let c_bus = tie.child_perm_bus;
+                                let j_gs = tie_lin[r].j_gs;
+                                let j_ss_dir = tie_lin[r].j_ss_dir;
+                                let kappa = if c_bus < n_active {
+                                    child_ports.get_by_host(c_bus).map_or(0.0, |e| e.kappa)
+                                } else {
+                                    0.0
+                                };
+                                for dof in 0..CondensationLayout::DOFS_PER_TIE {
+                                    let col = layout.tie_dof_col(r, dof);
+                                    if c_bus < n_active {
+                                        let col_x = sol_x.col_mut(col);
+                                        col_x[c_bus] += j_gs[0][dof] - kappa * j_gs[1][dof];
+                                        if c_bus < npq {
+                                            col_x[n_active + c_bus] += j_gs[1][dof];
+                                        } else if let Some(b_row) = child_border.vm_border_of(c_bus)
+                                        {
+                                            sol_u.col_mut(col)[b_row] += j_gs[1][dof];
+                                        }
                                     }
-                                }
-                                // Direct parent-voltage coupling into localized P-interchange border rows:
-                                // `W_{ic, Gamma}[r, dof] = -gamma * d(P_s[r]) / d(x_p[r, dof])`.
-                                for (i, ic) in active_interchanges.iter().enumerate() {
-                                    if ic.enabled
-                                        && ic.mode == RemoteMode::Regulating
-                                        && ic.includes_tie(r)
-                                    {
-                                        if let Some(h) = child_ic_handles[i] {
-                                            sol_u.col_mut(col)[h.0] += -ic.gamma * j_ss_dir[0][dof];
+                                    // Direct parent-voltage coupling into localized P-interchange border rows:
+                                    // `W_{ic, Gamma}[r, dof] = -gamma * d(P_s[r]) / d(x_p[r, dof])`.
+                                    for (i, ic) in active_interchanges.iter().enumerate() {
+                                        if ic.enabled
+                                            && ic.mode == RemoteMode::Regulating
+                                            && ic.includes_tie(r)
+                                        {
+                                            if let Some(h) = child_ic_handles[i] {
+                                                sol_u.col_mut(col)[h.0] +=
+                                                    -ic.gamma * j_ss_dir[0][dof];
+                                            }
                                         }
                                     }
                                 }
                             }
-                        }
 
-                        // Remote Q-cyber sensitivity columns `U_{A, c}`.
-                        for (j, cmd) in cyber_commands.iter().enumerate() {
-                            if !cmd.enabled || cmd.mode != RemoteMode::Regulating {
-                                continue;
+                            // Remote Q-cyber sensitivity columns `U_{A, c}`.
+                            for (j, cmd) in cyber_commands.iter().enumerate() {
+                                if !cmd.enabled || cmd.mode != RemoteMode::Regulating {
+                                    continue;
+                                }
+                                let col = layout.cyber_col(j);
+                                stamp_cyber_command_column(
+                                    cmd,
+                                    npq,
+                                    n_active,
+                                    &child_ports,
+                                    &child_border,
+                                    sol_x.col_mut(col),
+                                    sol_u.col_mut(col),
+                                );
                             }
-                            let col = layout.cyber_col(j);
-                            stamp_cyber_command_column(
-                                cmd,
-                                npq,
-                                n_active,
-                                &child_ports,
-                                &child_border,
-                                sol_x.col_mut(col),
-                                sol_u.col_mut(col),
-                            );
-                        }
 
-                        let mut ws = world.resource_mut::<MatrixWorkspace<S>>();
-                        if let Err(err) = ws.solve_bordered_multi_rhs(
-                            n_state,
-                            &child_border,
-                            parent_opts,
-                            true,
-                            sol_x,
-                            sol_u,
-                        ) {
-                            solve_err = Some(err);
-                        }
+                            let mut ws = world.resource_mut::<MatrixWorkspace<S>>();
+                            if let Err(err) = ws.solve_bordered_multi_rhs(
+                                n_state,
+                                &child_border,
+                                parent_opts,
+                                true,
+                                sol_x,
+                                sol_u,
+                            ) {
+                                solve_err = Some(err);
+                            }
+                        });
                     });
                 });
             });
-        });
 
         if let Some(err) = solve_err {
             return Err(format!("VPP '{}' condensation failed: {err}", self.name));
@@ -1011,23 +1023,24 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             .resource::<BorderTable>()
             .perm_to_vm_border();
 
-        let extract_child_dof = |col_idx: usize, c_bus: usize, sol_x: &DenseCols, sol_u: &DenseCols| -> [f64; 2] {
-            if c_bus >= n_active_a {
-                return [0.0, 0.0];
-            }
-            let x = sol_x.col(col_idx);
-            let d_vm = if c_bus < npq_a {
-                x[n_active_a + c_bus]
-            } else {
-                let b_idx = perm_to_vm_a[c_bus];
-                if b_idx != usize::MAX {
-                    sol_u.col(col_idx)[b_idx]
-                } else {
-                    0.0
+        let extract_child_dof =
+            |col_idx: usize, c_bus: usize, sol_x: &DenseCols, sol_u: &DenseCols| -> [f64; 2] {
+                if c_bus >= n_active_a {
+                    return [0.0, 0.0];
                 }
+                let x = sol_x.col(col_idx);
+                let d_vm = if c_bus < npq_a {
+                    x[n_active_a + c_bus]
+                } else {
+                    let b_idx = perm_to_vm_a[c_bus];
+                    if b_idx != usize::MAX {
+                        sol_u.col(col_idx)[b_idx]
+                    } else {
+                        0.0
+                    }
+                };
+                [x[c_bus], d_vm]
             };
-            [x[c_bus], d_vm]
-        };
 
         self.scratch.dj_ties.resize_zero(b);
         self.scratch.u_cyber_ties.resize(b * m, [0.0; 2]);
@@ -1125,7 +1138,10 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                 let h_q = parent_border.alloc_port(None);
                 self.fill_tie_aux_port(parent_border, h_q, r, 1, npq, n_active, u_q);
                 if let Some(pb) = p_vm_border {
-                    parent_border.port_mut(BorderHandle(pb)).c_row.push((h_q.0, 1.0));
+                    parent_border
+                        .port_mut(BorderHandle(pb))
+                        .c_row
+                        .push((h_q.0, 1.0));
                 }
             }
         }
@@ -1256,7 +1272,10 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             port.phi = res;
 
             for (pb, val) in pv_c_injections {
-                parent_border.port_mut(BorderHandle(pb)).c_row.push((handle.0, val));
+                parent_border
+                    .port_mut(BorderHandle(pb))
+                    .c_row
+                    .push((handle.0, val));
             }
         }
         parent_state.extra_mismatch = parent_state.extra_mismatch.max(extra);
@@ -1282,16 +1301,28 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             .copy_from_slice(self.scratch.sol_u.col(CondensationLayout::RESIDUAL_COL));
 
         for (r, tie) in self.tie_lines.iter().enumerate() {
-            let (dva_p, dvm_p) =
-                host_bus_increment(parent_grid, parent_border, parent_state, tie.parent_perm_bus);
+            let (dva_p, dvm_p) = host_bus_increment(
+                parent_grid,
+                parent_border,
+                parent_state,
+                tie.parent_perm_bus,
+            );
             let inc = [dva_p, dvm_p];
             for (dof, &delta) in inc.iter().enumerate() {
                 if delta == 0.0 {
                     continue;
                 }
                 let col = layout.tie_dof_col(r, dof);
-                axpy_sub(&mut self.scratch.recovered_dx, self.scratch.sol_x.col(col), delta);
-                axpy_sub(&mut self.scratch.recovered_du, self.scratch.sol_u.col(col), delta);
+                axpy_sub(
+                    &mut self.scratch.recovered_dx,
+                    self.scratch.sol_x.col(col),
+                    delta,
+                );
+                axpy_sub(
+                    &mut self.scratch.recovered_du,
+                    self.scratch.sol_u.col(col),
+                    delta,
+                );
             }
         }
 
@@ -1304,8 +1335,16 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                 self.scratch.recovered_d_cyber[j] = d_lam;
                 if d_lam != 0.0 {
                     let col = layout.cyber_col(j);
-                    axpy_sub(&mut self.scratch.recovered_dx, self.scratch.sol_x.col(col), d_lam);
-                    axpy_sub(&mut self.scratch.recovered_du, self.scratch.sol_u.col(col), d_lam);
+                    axpy_sub(
+                        &mut self.scratch.recovered_dx,
+                        self.scratch.sol_x.col(col),
+                        d_lam,
+                    );
+                    axpy_sub(
+                        &mut self.scratch.recovered_du,
+                        self.scratch.sol_u.col(col),
+                        d_lam,
+                    );
                 }
             }
         }

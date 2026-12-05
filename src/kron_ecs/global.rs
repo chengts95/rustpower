@@ -450,9 +450,7 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
     }
     {
         let MatrixWorkspace {
-            col_ptrs,
-            j_values,
-            ..
+            col_ptrs, j_values, ..
         } = ws.as_mut();
         let block = JacobianBlock {
             column_starts: col_ptrs,
@@ -837,7 +835,9 @@ mod tests_70k {
         let candidates = [
             env::var("RUSTPOWER_70K_ARROW").ok(),
             Some(format!("{dir}/cases/activsg70k_arrow.zip")),
-            Some(format!("{dir}/paper/qlim_rvc/benchmarks/cases/activsg70k_arrow.zip")),
+            Some(format!(
+                "{dir}/paper/qlim_rvc/benchmarks/cases/activsg70k_arrow.zip"
+            )),
         ];
         let Some(path) = candidates
             .into_iter()
@@ -915,6 +915,7 @@ mod tests_70k {
     }
 
     #[test]
+    #[ignore = "ACTIVSg70k large-scale test; run with --release -- --ignored"]
     fn global_augmented_pf_activsg70k_0rvc_and_565rvc() {
         let Some((mut app, v_init, all_rvc)) = load_70k() else {
             return;
@@ -1051,4 +1052,3 @@ mod tests_70k {
         );
     }
 }
-

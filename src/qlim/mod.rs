@@ -11,5 +11,5 @@ pub mod model;
 pub use cpf::{BifurcationType, CpfQlimOptions, CpfQlimPoint, CpfQlimReport};
 pub use model::{
     BusQLimits, BusQStatus, QlimOptions, QlimReport, QlimTimings, RemoteGroupResult,
-    RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember, RemoteVoltageGroups,
+    RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageGroups, RemoteVoltageMember,
 };

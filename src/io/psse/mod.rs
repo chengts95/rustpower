@@ -16,6 +16,7 @@ use bevy_ecs::prelude::*;
 use nalgebra::{Complex, DVector, Matrix2};
 use num_complex::Complex64;
 
+use crate::basic::ecs::elements::PFCommonData;
 use crate::basic::ecs::elements::bus::*;
 use crate::basic::ecs::elements::generator::*;
 use crate::basic::ecs::elements::line::{FromBus, ToBus};
@@ -23,11 +24,10 @@ use crate::basic::ecs::elements::load::*;
 use crate::basic::ecs::elements::shunt::*;
 use crate::basic::ecs::elements::trans::Port4MatPatch;
 use crate::basic::ecs::elements::units::{KV, Pair};
-use crate::basic::ecs::elements::PFCommonData;
 use crate::basic::ecs::network::{DataOps, PowerGrid};
 use crate::bevy_cmdbuffer::buffer::HarvardCommandBuffer;
-use crate::qlim::{RemoteVoltageGroup, RemoteVoltageMember};
 use crate::qlim::model::RemoteVoltageGroups;
+use crate::qlim::{RemoteVoltageGroup, RemoteVoltageMember};
 
 /// Parsed PSS/E v33 bus record.
 #[derive(Debug, Clone)]
@@ -210,7 +210,13 @@ fn split_psse_fields(line: &str) -> Vec<String> {
 fn pf(fields: &[String], idx: usize, default: f64) -> f64 {
     fields
         .get(idx)
-        .and_then(|s| if s.is_empty() { None } else { s.parse::<f64>().ok() })
+        .and_then(|s| {
+            if s.is_empty() {
+                None
+            } else {
+                s.parse::<f64>().ok()
+            }
+        })
         .unwrap_or(default)
 }
 
@@ -218,7 +224,13 @@ fn pf(fields: &[String], idx: usize, default: f64) -> f64 {
 fn pi(fields: &[String], idx: usize, default: i32) -> i32 {
     fields
         .get(idx)
-        .and_then(|s| if s.is_empty() { None } else { s.parse::<i32>().ok() })
+        .and_then(|s| {
+            if s.is_empty() {
+                None
+            } else {
+                s.parse::<i32>().ok()
+            }
+        })
         .unwrap_or(default)
 }
 
@@ -226,7 +238,13 @@ fn pi(fields: &[String], idx: usize, default: i32) -> i32 {
 fn pi64(fields: &[String], idx: usize, default: i64) -> i64 {
     fields
         .get(idx)
-        .and_then(|s| if s.is_empty() { None } else { s.parse::<i64>().ok() })
+        .and_then(|s| {
+            if s.is_empty() {
+                None
+            } else {
+                s.parse::<i64>().ok()
+            }
+        })
         .unwrap_or(default)
 }
 
@@ -466,10 +484,18 @@ impl PsseRawCase {
                 sbase12: pf(&f2, 2, sbase_mva),
                 r23: if is_3w { pf(&f2, 3, 0.0) } else { 0.0 },
                 x23: if is_3w { pf(&f2, 4, 0.0) } else { 0.0 },
-                sbase23: if is_3w { pf(&f2, 5, sbase_mva) } else { sbase_mva },
+                sbase23: if is_3w {
+                    pf(&f2, 5, sbase_mva)
+                } else {
+                    sbase_mva
+                },
                 r31: if is_3w { pf(&f2, 6, 0.0) } else { 0.0 },
                 x31: if is_3w { pf(&f2, 7, 0.0) } else { 0.0 },
-                sbase31: if is_3w { pf(&f2, 8, sbase_mva) } else { sbase_mva },
+                sbase31: if is_3w {
+                    pf(&f2, 8, sbase_mva)
+                } else {
+                    sbase_mva
+                },
                 vmstar: if is_3w { pf(&f2, 9, 1.0) } else { 1.0 },
                 anstar: if is_3w { pf(&f2, 10, 0.0) } else { 0.0 },
                 windv1: pf(&f3, 0, 1.0),
@@ -490,7 +516,10 @@ impl PsseRawCase {
         while cursor < lines.len() {
             let line = lines[cursor];
             cursor += 1;
-            if line.to_ascii_uppercase().contains("BEGIN SWITCHED SHUNT DATA") {
+            if line
+                .to_ascii_uppercase()
+                .contains("BEGIN SWITCHED SHUNT DATA")
+            {
                 found_sw = true;
                 break;
             }
@@ -642,7 +671,11 @@ impl LoadPsseCase for World {
             if bus_id_map.insert(bus.id, dense).is_some() {
                 return Err(format!("duplicate PSS/E bus ID {}", bus.id));
             }
-            let bkv = if bus.base_kv > 0.0 { bus.base_kv } else { 100.0 };
+            let bkv = if bus.base_kv > 0.0 {
+                bus.base_kv
+            } else {
+                100.0
+            };
             bus_base_kv.push(bkv);
             bus_ide.insert(bus.id, bus.ide);
             bus_va_deg.insert(bus.id, bus.va_deg);
@@ -662,7 +695,11 @@ impl LoadPsseCase for World {
             let e = self.spawn_empty().id();
             buffer.insert_bundle(self, e, b);
             buffer.insert(self, e, PPBusID(bus.id));
-            buffer.insert(self, e, VBusPu(Complex64::from_polar(bus.vm_pu, bus.va_deg.to_radians())));
+            buffer.insert(
+                self,
+                e,
+                VBusPu(Complex64::from_polar(bus.vm_pu, bus.va_deg.to_radians())),
+            );
             if bus.ide == 4 {
                 buffer.insert(self, e, OutOfService);
             }
@@ -816,8 +853,7 @@ impl LoadPsseCase for World {
 
         // 5. Spawn AC transmission branches directly as exact Port4MatPatch (FromBus, ToBus)
         for br in &case.branches {
-            let (Some(&fi), Some(&ti)) =
-                (bus_id_map.get(&br.from_bus), bus_id_map.get(&br.to_bus))
+            let (Some(&fi), Some(&ti)) = (bus_id_map.get(&br.from_bus), bus_id_map.get(&br.to_bus))
             else {
                 continue;
             };
@@ -897,7 +933,11 @@ impl LoadPsseCase for World {
                 };
                 let es = self.spawn_empty().id();
                 buffer.insert_bundle(self, es, sb);
-                buffer.insert(self, es, VBusPu(Complex64::from_polar(tr.vmstar, tr.anstar.to_radians())));
+                buffer.insert(
+                    self,
+                    es,
+                    VBusPu(Complex64::from_polar(tr.vmstar, tr.anstar.to_radians())),
+                );
                 if oos {
                     buffer.insert(self, es, OutOfService);
                 }

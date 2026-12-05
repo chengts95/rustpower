@@ -41,8 +41,8 @@ pub mod study;
 
 pub use driver::run_continuation_driver;
 pub use kernel::{
-    BifurcationType, ContinuationCoords, CorrectorOutcome, CpfKernel, CpfKernelRes,
-    CpfPointRecord, CpfRunOptions, CpfStudyReport, LibCornerOutput, TangentOutput,
+    BifurcationType, ContinuationCoords, CorrectorOutcome, CpfKernel, CpfKernelRes, CpfPointRecord,
+    CpfRunOptions, CpfStudyReport, LibCornerOutput, TangentOutput,
 };
 pub use standard::{StandardCpfKernel, StandardCpfPlugin};
 pub use study::{

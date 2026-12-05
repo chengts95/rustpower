@@ -633,14 +633,15 @@ pub fn prepare(
     voltage_limits: bool,
     line_loading_limit: Option<f64>,
 ) -> PyResult<Study> {
+    #[allow(deprecated)]
+    use crate::basic::ecs::powerflow::qlim::QLimPlugin;
     use crate::basic::ecs::{
         elements::{
             bus::{BusID, VmLimit},
             line::LineID,
             units::PerUnit,
         },
-        #[allow(deprecated)]
-        powerflow::{prepare::prepare_solver_inputs, qlim::QLimPlugin},
+        powerflow::prepare::prepare_solver_inputs,
     };
     let initialization = initialization(mode)?;
     if line_loading_limit.is_some_and(|v| !v.is_finite() || v < 0.) {

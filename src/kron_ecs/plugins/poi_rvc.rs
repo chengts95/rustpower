@@ -11,7 +11,6 @@ use num_complex::Complex64;
 use crate::qlim::kernels::RemoteMode;
 
 use super::{
-    ConstraintSchedulePlugin, QlimControlConfig, emit_host_pv_border_pure, host_bus_increment,
     super::{
         contract::{
             BorderHandle, BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable,
@@ -23,6 +22,7 @@ use super::{
             row_q_pair, tighten_vm_damping,
         },
     },
+    ConstraintSchedulePlugin, QlimControlConfig, emit_host_pv_border_pure, host_bus_increment,
 };
 
 /// Immutable spec for one member generator bar inside a [`PoiRvcStarSpec`].
@@ -298,9 +298,7 @@ fn poi_rvc_pre_condense_system(
             0.0
         };
         if regulating {
-            extra = extra
-                .max(lam - spec.lambda_max)
-                .max(spec.lambda_min - lam);
+            extra = extra.max(lam - spec.lambda_max).max(spec.lambda_min - lam);
         }
 
         st.a_p = a_p;
@@ -348,7 +346,15 @@ fn poi_rvc_emit_border_system(
         let df1 = ports.get_by_host(s).map_or(0.0, |e| e.df[1]);
         extra = extra.max(phys_res.abs());
         if let Some(handle) = st.border_handle {
-            emit_host_pv_border_pure(&grid, &ports, &mut border, &state, s, handle, phys_res + df1);
+            emit_host_pv_border_pure(
+                &grid,
+                &ports,
+                &mut border,
+                &state,
+                s,
+                handle,
+                phys_res + df1,
+            );
         } else {
             let rq_eff = phys_res + df1;
             st.rq_eff = rq_eff;
@@ -427,7 +433,11 @@ fn poi_rvc_damping_system(
 
         let (dva_s, dvm_s) = host_bus_increment(&grid, &border, &state, s);
         for (uspec, ust) in spec.units.iter().zip(st.units.iter_mut()) {
-            let dq = if ust.is_unsat { uspec.alpha * d_lam } else { 0.0 };
+            let dq = if ust.is_unsat {
+                uspec.alpha * d_lam
+            } else {
+                0.0
+            };
             let dva_g = -(ust.inv_fg[0] + ust.l_gs[0][0] * dva_s + ust.l_gs[0][1] * dvm_s)
                 + ust.inv_e2[0] * dq;
             let dvm_g = -(ust.inv_fg[1] + ust.l_gs[1][0] * dva_s + ust.l_gs[1][1] * dvm_s)

@@ -4,10 +4,7 @@ use bevy_archive::prelude::*;
 use ecs::post_processing::PostProcessing;
 #[allow(deprecated)]
 use rustpower::prelude::ecs::powerflow::qlim::QLimPlugin;
-use rustpower::{
-    io::archive::aurora_format::ArchiveSnapshotRes,
-    prelude::*,
-};
+use rustpower::{io::archive::aurora_format::ArchiveSnapshotRes, prelude::*};
 
 #[macro_export]
 macro_rules! timeit {

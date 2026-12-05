@@ -672,8 +672,14 @@ mod tests {
                     "{label}/{step_name} Global failed: {:?}",
                     rg.error
                 );
-                assert_eq!(rs.symbolic_builds, 1, "{label}/{step_name} Schur sym rebuilt");
-                assert_eq!(rg.symbolic_builds, 1, "{label}/{step_name} Global sym rebuilt");
+                assert_eq!(
+                    rs.symbolic_builds, 1,
+                    "{label}/{step_name} Schur sym rebuilt"
+                );
+                assert_eq!(
+                    rg.symbolic_builds, 1,
+                    "{label}/{step_name} Global sym rebuilt"
+                );
                 let vs = collect_full_voltages(sh.world_mut());
                 let vg = collect_full_voltages(gh.world_mut());
                 let dv = vs
@@ -695,7 +701,10 @@ mod tests {
             assert!(st_a.q_abs_pu < 0.0);
 
             // Step B: Direct ECS component mutation -> heavy discharge onto P^2 + Q^2 = S_max^2 circle!
-            for (h, e) in [(&mut schur_host, schur_bess), (&mut global_host, global_bess)] {
+            for (h, e) in [
+                (&mut schur_host, schur_bess),
+                (&mut global_host, global_bess),
+            ] {
                 let mut s = h.world_mut().get_mut::<Storage>(e).unwrap();
                 s.p_set_pu = -0.92 * spec.s_max_pu;
                 s.q_set_pu = -0.90 * spec.s_max_pu;
@@ -705,7 +714,10 @@ mod tests {
             assert!((st_b.p_abs_pu.hypot(st_b.q_abs_pu) - spec.s_max_pu).abs() < 1e-9);
 
             // Step C: Direct ECS state mutation -> low SoC clamps discharge, freeing Q headroom.
-            for (h, e) in [(&mut schur_host, schur_bess), (&mut global_host, global_bess)] {
+            for (h, e) in [
+                (&mut schur_host, schur_bess),
+                (&mut global_host, global_bess),
+            ] {
                 h.world_mut().get_mut::<StorageState>(e).unwrap().soc = 0.11;
             }
             let (v_c, st_c) = assert_parity("low_soc", &mut schur_host, &mut global_host);
@@ -713,7 +725,10 @@ mod tests {
             assert!(st_c.q_abs_pu.abs() > st_b.q_abs_pu.abs());
 
             // Step D: Direct ECS component mutation -> take out of service -> exact baseline restore.
-            for (h, e) in [(&mut schur_host, schur_bess), (&mut global_host, global_bess)] {
+            for (h, e) in [
+                (&mut schur_host, schur_bess),
+                (&mut global_host, global_bess),
+            ] {
                 h.world_mut().get_mut::<Storage>(e).unwrap().in_service = false;
             }
             let (v_d, st_d) = assert_parity("oos", &mut schur_host, &mut global_host);

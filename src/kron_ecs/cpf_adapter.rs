@@ -118,7 +118,9 @@ fn cpf_emit_border_system(
         CpfPortMode::FixedLoading => unreachable!(),
         CpfPortMode::Tangent { prev_tangent } => {
             if let Some(pt) = prev_tangent {
-                fill_hyperplane_row(&grid, &border, &remote_q, pt, handle.0, &mut w_row, &mut c_row);
+                fill_hyperplane_row(
+                    &grid, &border, &remote_q, pt, handle.0, &mut w_row, &mut c_row,
+                );
             } else {
                 // Base-point tangent: fix `t_alpha = 1.0`.
                 c_row.push((handle.0, 1.0));
@@ -127,7 +129,9 @@ fn cpf_emit_border_system(
             -1.0
         }
         CpfPortMode::Corrector { pred, tangent } => {
-            fill_hyperplane_row(&grid, &border, &remote_q, tangent, handle.0, &mut w_row, &mut c_row);
+            fill_hyperplane_row(
+                &grid, &border, &remote_q, tangent, handle.0, &mut w_row, &mut c_row,
+            );
             eval_hyperplane_residual(&grid, &state, &remote_q, pred, tangent)
         }
     };
@@ -139,7 +143,10 @@ fn cpf_emit_border_system(
     port.phi = phi;
 
     for (b_row, dq) in pv_dalpha_injections {
-        border.port_mut(BorderHandle(b_row)).c_row.push((handle.0, dq));
+        border
+            .port_mut(BorderHandle(b_row))
+            .c_row
+            .push((handle.0, dq));
     }
 
     if matches!(cpf.mode, CpfPortMode::Tangent { .. }) {
@@ -431,7 +438,11 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
     }
 
     fn set_freeze_active_set(&mut self, freeze: bool) {
-        if let Some(mut cfg) = self.host.world_mut().get_resource_mut::<QlimControlConfig>() {
+        if let Some(mut cfg) = self
+            .host
+            .world_mut()
+            .get_resource_mut::<QlimControlConfig>()
+        {
             cfg.freeze_active_set = freeze;
         }
     }
@@ -621,7 +632,10 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         let w = self.host.world_mut();
         for &trig in triggers {
             if trig.is_terminal {
-                for (spec, mut st) in w.query::<(&TerminalUnitSpec, &mut TerminalUnitState)>().iter_mut(w) {
+                for (spec, mut st) in w
+                    .query::<(&TerminalUnitSpec, &mut TerminalUnitState)>()
+                    .iter_mut(w)
+                {
                     if spec.orig_g == trig.orig_bus {
                         st.mode = trig.mode;
                     }
@@ -680,7 +694,8 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
     ) -> Result<usize, String> {
         self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::FixedLoading;
         self.host.push_command(HostCommand::SetLoading(base_lambda));
-        self.host.push_command(HostCommand::SetSolveMode(SolveMode::Newton));
+        self.host
+            .push_command(HostCommand::SetSolveMode(SolveMode::Newton));
         let mut opts = self.solve_opts;
         opts.tol = tol;
         opts.max_iter = max_iter;
@@ -800,8 +815,8 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             .iter_mut(w)
         {
             if let Some(&t_aux) = tangent.aux.get(spec.rvc_group_idx) {
-                st.lambda = (st.lambda + step * t_aux)
-                    .clamp(spec.group.lambda_min, spec.group.lambda_max);
+                st.lambda =
+                    (st.lambda + step * t_aux).clamp(spec.group.lambda_min, spec.group.lambda_max);
             }
         }
 
@@ -893,7 +908,11 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             pred: pred.clone(),
             tangent: tangent.clone(),
         };
-        if let Some(mut cfg) = self.host.world_mut().get_resource_mut::<QlimControlConfig>() {
+        if let Some(mut cfg) = self
+            .host
+            .world_mut()
+            .get_resource_mut::<QlimControlConfig>()
+        {
             cfg.qlim_active = true;
         }
         let mut opts = self.solve_opts;
@@ -935,7 +954,11 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         factorizations: &mut usize,
         resolves: &mut usize,
     ) -> Option<LibCornerOutput> {
-        let cfg = self.host.world().get_resource::<QlimControlConfig>().copied()?;
+        let cfg = self
+            .host
+            .world()
+            .get_resource::<QlimControlConfig>()
+            .copied()?;
         if !cfg.enable_local_qlim {
             return None;
         }
@@ -963,8 +986,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         // 3. Enforce candidate post-limit modes and compute the post-limit tangent.
         let trigger_buses = triggers.iter().map(|t| t.orig_bus).collect();
         self.apply_lib_triggers(&triggers);
-        let Ok(mut post_out) =
-            self.compute_tangent(None, track_spectral, factorizations, resolves)
+        let Ok(mut post_out) = self.compute_tangent(None, track_spectral, factorizations, resolves)
         else {
             self.rollback_checkpoint();
             return None;
@@ -1151,7 +1173,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                                     if ws.solver.resolve_multi(&mut z_buf, k_phys).is_ok() {
                                         for (i, p) in b_ports.iter().enumerate() {
                                             for col in 0..k_phys {
-                                                let z_col = &z_buf[col * n_state..(col + 1) * n_state];
+                                                let z_col =
+                                                    &z_buf[col * n_state..(col + 1) * n_state];
                                                 let w_dot_z: f64 = p
                                                     .w_row
                                                     .iter()
