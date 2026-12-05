@@ -4,7 +4,7 @@
 [![Docs.rs](https://docs.rs/rustpower/badge.svg)](https://docs.rs/rustpower)
 [![CI](https://github.com/chengts95/rustpower/actions/workflows/rust.yml/badge.svg)](https://github.com/chengts95/rustpower/actions)
 
-> ### Farewell, Outer-Loop PV/PQ Switching.
+> ### New features: Farewell, Outer-Loop PV/PQ Switching.
 > Single-loop bidirectional **Box-MCP** Q-limits, coordinated multi-generator **RVC**, full lower-branch **SNB/LIB Continuation Power Flow**, trust-region **LMPF**, and fixed-partition **N−1** — in pure Rust with Python bindings.
 
 ![Unified Box-MCP Continuation Power Flow on IEEE 118 with Local Q-Limits and Coordinated RVC](docs/images/cpf-box-mcp-rvc.gif)
@@ -27,8 +27,8 @@
 
 ## Key Features
 
-- **High-Performance Newton-Raphson Core**: Single-pass $O(\text{nnz})$ `dSbus_dV` evaluation, pre-permuted branch-free symbolic Jacobian filling (`fill_jacobian_ultimate`), stateful `NewtonCache`, DCPF warm-start, and Iwamoto optimal multiplier.
 - **Single-Loop Box-MCP Q-Limits & Coordinated RVC (`kron_ecs` / `prepare_qlim`)**: Enforce generator reactive-power limits and multi-generator remote voltage control in a single semismooth Newton loop without outer PV/PQ switching, using selectable `global` (default) or `schur` sparse backends.
+- **High-Performance Newton-Raphson Core**: Single-pass $O(\text{nnz})$ `dSbus_dV` evaluation, pre-permuted branch-free symbolic Jacobian filling (`fill_jacobian_ultimate`), stateful `NewtonCache`, DCPF warm-start, and Iwamoto optimal multiplier.
 - **Unified Continuation Power Flow (`CPF`)**: Trace unconstrained or Box-MCP Q-limited / RVC-regulated PV curves (`run_cpf`, `run_cpf_qlim`, `QlimStudy.run_cpf`) with SNB/LIB bifurcation classification, lower-branch tracing, and optional spectral diagnostics—no optional Cargo features required.
 - **Levenberg-Marquardt Power Flow (`LMPF`)**: Exact and Gauss-Newton trust-region solver with reusable prepared studies (`prepare_lmpf`) and pure-Rust `QDLDL` (default) / `RSLAB` LDLᵀ backends for stressed or ill-conditioned networks.
 - **Composable ECS & Superelement Subdomain Plugins (Rust `kron_ecs`)**: Plug in `TerminalPlantPlugin`, `MeshedPvPlugin`, `PoiRvcStarPlugin`, `RemoteRvcPlugin`, `StoragePlugin` (MVA circle, IEEE 1547 Volt-Var droop, SoC bounds), multi-circle GFM/GFL `VscPlugin`, and recursive `VirtualPowerPlantMesh` subdomains with 100%-localized tie-line/interface transfer caps.
