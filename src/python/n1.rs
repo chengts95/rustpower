@@ -152,11 +152,12 @@ impl ReleasedStudy<'_> {
             options.initialization.unwrap_or(self.0.initialization()),
             N1Initialization::BaseAc
         );
+        let has_qlim = self.0.base().baseline().has_qlim();
         let selected = match backend {
             Backend::Auto => {
                 #[cfg(feature = "experimental_n1_cuda")]
                 {
-                    if base_ac && crate::n1::cuda::cuda_status().is_ok() {
+                    if !has_qlim && base_ac && crate::n1::cuda::cuda_status().is_ok() {
                         Backend::Cuda
                     } else {
                         Backend::Cpu
@@ -166,6 +167,12 @@ impl ReleasedStudy<'_> {
                 {
                     Backend::Cpu
                 }
+            }
+            Backend::Cuda | Backend::Hybrid if has_qlim => {
+                return Err(
+                    "Q-limit / RVC N-1 currently executes on CPU; pass backend='cpu' or 'auto'"
+                        .into(),
+                );
             }
             explicit => explicit,
         };
@@ -297,6 +304,10 @@ impl Study {
 }
 #[pymethods]
 impl Study {
+    #[getter]
+    fn has_qlim(&self) -> bool {
+        self.prepared.base().baseline().has_qlim()
+    }
     #[pyo3(signature = (faults=None, *, workers=1, batch_size=8, initialization=None, max_iter=30, tolerance=1e-10, backend="auto", cuda_batch_size=64, cuda_streams=1, cuda_queue_batches=2))]
     fn run(
         &self,
@@ -625,6 +636,7 @@ impl Report {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare(
     py: Python<'_>,
     owner: Py<PowerGrid>,
@@ -632,22 +644,41 @@ pub fn prepare(
     mode: &str,
     voltage_limits: bool,
     line_loading_limit: Option<f64>,
+    enforce_q_lims: bool,
+    remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+    allow_pv_release: bool,
+    gamma_scale: f64,
+    qlim_activation_tol: f64,
 ) -> PyResult<Study> {
     #[allow(deprecated)]
     use crate::basic::ecs::powerflow::qlim::QLimPlugin;
     use crate::basic::ecs::{
         elements::{
+            PFCommonData,
             bus::{BusID, VmLimit},
             line::LineID,
             units::PerUnit,
         },
         powerflow::prepare::prepare_solver_inputs,
     };
+    use crate::qlim::QlimOptions;
     let initialization = initialization(mode)?;
     if line_loading_limit.is_some_and(|v| !v.is_finite() || v < 0.) {
         return Err(value_error(
             "line_loading_limit must be finite and nonnegative",
         ));
+    }
+    let has_remote = remote_groups.as_ref().is_some_and(|g| !g.is_empty());
+    let use_qlim = enforce_q_lims || has_remote;
+    let qlim_options = QlimOptions {
+        enable_local_qlim: enforce_q_lims,
+        allow_pv_release,
+        gamma_scale,
+        qlim_activation_tol,
+        ..Default::default()
+    };
+    if use_qlim {
+        qlim_options.validate().map_err(value_error)?;
     }
     let selection = faults
         .as_ref()
@@ -658,11 +689,16 @@ pub fn prepare(
     #[allow(deprecated)]
     if grid.inner.app().is_plugin_added::<QLimPlugin>() {
         return Err(value_error(
-            "N-1 uses a fixed bus partition; create this grid with qlim=False",
+            "N-1 uses a fixed bus partition; create this grid with qlim=False and pass enforce_q_lims=True to prepare_n1()",
         ));
     }
     prepare_solver_inputs(grid.inner.world_mut());
     let world = grid.inner.world_mut();
+    let sbase = world
+        .get_resource::<PFCommonData>()
+        .map(|c| c.sbase)
+        .unwrap_or(100.0);
+    let native_groups = super::qlim::to_native_groups(remote_groups, sbase);
     let mut restore = Vec::new();
     let targets: Vec<_> = world
         .query::<(
@@ -697,7 +733,11 @@ pub fn prepare(
         world.entity_mut(entity).insert(watch);
         restore.push((entity, old));
     }
-    let prepared = prepare_n1_with_initialization(world, initialization);
+    let prepared = if use_qlim {
+        prepare_n1_with_qlim(world, Some(&native_groups), qlim_options, initialization)
+    } else {
+        prepare_n1_with_initialization(world, initialization)
+    };
     for (entity, old) in restore {
         if let Some(old) = old {
             world.entity_mut(entity).insert(old);

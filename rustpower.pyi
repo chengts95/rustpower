@@ -253,7 +253,12 @@ class PowerGrid:
     def prepare_n1(self, faults: Optional[Any] = None, *,
                    initialization: Literal["base-ac", "dc"] = "base-ac",
                    voltage_limits: bool = False,
-                   line_loading_limit: Optional[float] = None) -> N1Study: ...
+                   line_loading_limit: Optional[float] = None,
+                   enforce_q_lims: bool = False,
+                   remote_groups: Optional[Sequence[RemoteVoltageGroup]] = None,
+                   allow_pv_release: bool = True,
+                   gamma_scale: float = 0.05,
+                   qlim_activation_tol: float = 1e-4) -> N1Study: ...
 
     # -- results -------------------------------------------------------------
     @property
@@ -439,6 +444,8 @@ class N1Report:
     def branch_results(self) -> dict[str, Any]: ...
 
 class N1Study:
+    @property
+    def has_qlim(self) -> bool: ...
     @property
     def faults(self) -> N1Faults: ...
     @property

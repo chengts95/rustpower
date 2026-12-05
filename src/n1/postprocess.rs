@@ -122,6 +122,13 @@ impl BranchCatalog {
     /// Capture prepared ordinary two-port models in the final solver ordering.
     /// Open-terminal reconstruction is a separate model and is explicitly rejected.
     pub fn from_world(world: &mut World) -> Result<Self, String> {
+        Self::from_world_with_perm(world, None)
+    }
+
+    pub(super) fn from_world_with_perm(
+        world: &mut World,
+        perm_override: Option<&[usize]>,
+    ) -> Result<Self, String> {
         let sbase = world
             .get_resource::<PFCommonData>()
             .ok_or("N1 branch catalog requires PFCommonData")?
@@ -132,8 +139,8 @@ impl BranchCatalog {
         let mat = world
             .get_resource::<PowerFlowMat>()
             .ok_or("N1 branch catalog requires a prepared PowerFlowMat")?;
-        let n_bus = mat.y_bus.nrows();
-        let to_perm = mat.to_perm.clone();
+        let n_bus = perm_override.map_or(mat.y_bus.nrows(), |p| p.len());
+        let to_perm = perm_override.map_or_else(|| mat.to_perm.clone(), |p| p.to_vec());
         let merged = world
             .get_resource::<NodeAggRes>()
             .map(|a| a.original_to_merged.clone());

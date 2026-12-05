@@ -961,6 +961,11 @@ pub fn run_n1_study_hybrid<F>(
 where
     F: FnMut(N1EventBatch) + Send,
 {
+    if study.prepared().base().baseline().has_qlim() {
+        return Err(N1StudyError::Execution(
+            "Q-limit / RVC N-1 currently runs on CPU workers only".into(),
+        ));
+    }
     let (candidates, islands) = study.partition(faults)?;
     let solve = run_n1_hybrid(study.prepared(), config, candidates, collect)
         .map_err(N1StudyError::Execution)?
@@ -978,6 +983,11 @@ pub fn run_n1_study_cuda<F>(
 where
     F: FnMut(N1EventBatch) + Send,
 {
+    if study.prepared().base().baseline().has_qlim() {
+        return Err(N1StudyError::Execution(
+            "Q-limit / RVC N-1 currently runs on CPU workers only".into(),
+        ));
+    }
     let (candidates, islands) = study.partition(faults)?;
     let solve = run_n1_cuda(study.prepared(), config, candidates, collect)
         .map_err(N1StudyError::Execution)?;

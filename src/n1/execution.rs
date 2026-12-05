@@ -2,10 +2,11 @@
 use super::{
     BranchIdentity, CaseSolution, LinearSolveStats, N1Topology, N1Worker, PreparedBase, SolveStage,
     outage::{OutageTask, WorkerPatchState},
-    runner::prepare_base,
+    runner::{prepare_base, prepare_base_with_qlim},
     solver::CaseStatus,
     watch::{WatchHits, WatchPlan},
 };
+use crate::qlim::model::{QlimOptions, RemoteVoltageGroup};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
@@ -125,6 +126,36 @@ pub fn prepare_n1_with_initialization(
         N1Initialization::DcPerCase => None,
     };
     let watch = WatchPlan::from_world(world, base.catalog())?;
+    Ok(PreparedN1 {
+        base,
+        watch,
+        base_solution,
+        initialization,
+        topology,
+        faults: None,
+    })
+}
+
+/// Prepare a reusable N-1 baseline with Box-MCP local PV Q-limits and optional coordinated RVC.
+///
+/// When `remote_groups` is `None`, any [`crate::qlim::RemoteVoltageGroups`] resource on `world`
+/// is used automatically; pass `Some(&[])` to disable RVC while enforcing local Q-limits.
+pub fn prepare_n1_with_qlim(
+    world: &mut World,
+    remote_groups: Option<&[RemoteVoltageGroup]>,
+    qlim_options: QlimOptions,
+    initialization: N1Initialization,
+) -> Result<PreparedN1, String> {
+    let mut base = prepare_base_with_qlim(world, remote_groups, qlim_options)?;
+    let topology = N1Topology::from_baseline(base.baseline(), base.catalog())?;
+    let base_solution = match initialization {
+        N1Initialization::BaseAc => Some(
+            base.initialize_ac_start(qlim_options.max_iter.max(50), qlim_options.tol.min(1e-10))?,
+        ),
+        N1Initialization::DcPerCase => None,
+    };
+    let watch =
+        WatchPlan::from_world_with_perm(world, base.catalog(), Some(base.baseline().to_perm()))?;
     Ok(PreparedN1 {
         base,
         watch,

@@ -641,8 +641,24 @@ impl PowerGrid {
     }
 
     /// Prepare a fixed-partition N-1 snapshot; omitted faults select all active branches.
+    ///
+    /// Pass `enforce_q_lims=True` and/or `remote_groups=[...]` to enable experimental
+    /// single-loop Box-MCP Q-limit and coordinated RVC enforcement with shared-symbolic
+    /// Wavefront Schur workers.
     #[cfg(feature = "experimental_n1")]
-    #[pyo3(signature = (faults=None, *, initialization="base-ac", voltage_limits=false, line_loading_limit=None))]
+    #[pyo3(signature = (
+        faults=None,
+        *,
+        initialization="base-ac",
+        voltage_limits=false,
+        line_loading_limit=None,
+        enforce_q_lims=false,
+        remote_groups=None,
+        allow_pv_release=true,
+        gamma_scale=0.05,
+        qlim_activation_tol=1e-4
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn prepare_n1(
         slf: Py<Self>,
         py: Python<'_>,
@@ -650,6 +666,11 @@ impl PowerGrid {
         initialization: &str,
         voltage_limits: bool,
         line_loading_limit: Option<f64>,
+        enforce_q_lims: bool,
+        remote_groups: Option<Vec<super::qlim::PyRemoteVoltageGroup>>,
+        allow_pv_release: bool,
+        gamma_scale: f64,
+        qlim_activation_tol: f64,
     ) -> PyResult<super::n1::Study> {
         super::n1::prepare(
             py,
@@ -658,6 +679,11 @@ impl PowerGrid {
             initialization,
             voltage_limits,
             line_loading_limit,
+            enforce_q_lims,
+            remote_groups,
+            allow_pv_release,
+            gamma_scale,
+            qlim_activation_tol,
         )
     }
 

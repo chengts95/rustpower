@@ -170,6 +170,14 @@ pub struct WatchPlan {
 impl WatchPlan {
     /// Freeze branch rules and bus voltage limits with final solver indices.
     pub fn from_world(world: &mut World, catalog: &BranchCatalog) -> Result<Self, String> {
+        Self::from_world_with_perm(world, catalog, None)
+    }
+
+    pub(super) fn from_world_with_perm(
+        world: &mut World,
+        catalog: &BranchCatalog,
+        perm_override: Option<&[usize]>,
+    ) -> Result<Self, String> {
         if world.id() != catalog.source_world_id() {
             return Err("N1 watches and branch catalog belong to different Worlds".into());
         }
@@ -232,9 +240,6 @@ impl WatchPlan {
                     .get::<BusMatrixIndex>(entity)
                     .ok_or("bus watch requires BusMatrixIndex")?
                     .0;
-                let mat = world
-                    .get_resource::<PowerFlowMat>()
-                    .ok_or("bus watch requires PowerFlowMat")?;
                 let merged = match world.get_resource::<NodeAggRes>() {
                     Some(agg) => *agg
                         .original_to_merged
@@ -242,11 +247,18 @@ impl WatchPlan {
                         .ok_or("bus watch merged mapping is missing")?,
                     None => original,
                 };
-                let index = *mat
-                    .to_perm
+                let (to_perm, n_buses): (&[usize], usize) = if let Some(perm) = perm_override {
+                    (perm, perm.len())
+                } else {
+                    let mat = world
+                        .get_resource::<PowerFlowMat>()
+                        .ok_or("bus watch requires PowerFlowMat")?;
+                    (&mat.to_perm, mat.y_bus.nrows())
+                };
+                let index = *to_perm
                     .get(merged)
                     .ok_or("bus watch permutation mapping is missing")?;
-                bus_count = mat.y_bus.nrows();
+                bus_count = n_buses;
                 if index >= bus_count {
                     return Err("bus watch solver index is out of bounds".into());
                 }

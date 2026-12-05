@@ -1,11 +1,15 @@
 //! Fixed-partition DCPF + Newton computation with parent-owned shared analysis.
 //! No worker owns or clones a sparse pattern or KLU Symbolic object.
 use super::numeric::fill_jacobian;
-use crate::basic::{
-    dcpf::DcpfModel,
-    ecs::powerflow::systems::PowerFlowMat,
-    jacobian_cache::JacobianCache,
-    newtonpf::{csc_matvec_and_scalc, fill_f_from_scalc},
+use crate::{
+    basic::{
+        dcpf::DcpfModel,
+        ecs::powerflow::systems::PowerFlowMat,
+        jacobian_cache::JacobianCache,
+        newtonpf::{csc_matvec_and_scalc, fill_f_from_scalc},
+    },
+    kron_ecs::extract::ExtractedGridBundle,
+    qlim::model::{LocalPvSpec, PreparedRemoteGroup, PreparedRemoteMember, QlimOptions},
 };
 use nalgebra::DVector;
 use nalgebra_sparse::CscMatrix;
@@ -19,7 +23,7 @@ use std::{
 static NEXT_BASELINE: AtomicU64 = AtomicU64::new(1);
 
 /// One immutable CSC input and its parent-owned KLU symbolic object.
-struct SharedAnalysis {
+pub(super) struct SharedAnalysis {
     owner: KLUSolver,
     offsets: Vec<i64>,
     rows: Vec<i64>,
@@ -60,6 +64,30 @@ impl SharedAnalysis {
     }
 }
 
+/// Immutable Box-MCP Q-limit and coordinated RVC specification shared across all N-1 workers.
+pub(super) struct SharedQlimSpec {
+    pub(super) pv_specs: Vec<LocalPvSpec>,
+    pub(super) remote_groups: Vec<PreparedRemoteGroup>,
+    pub(super) mirror: Vec<usize>,
+    pub(super) options: QlimOptions,
+}
+
+impl SharedQlimSpec {
+    fn pattern_bytes(&self) -> usize {
+        self.mirror.capacity() * std::mem::size_of::<usize>()
+    }
+
+    fn value_bytes(&self) -> usize {
+        self.pv_specs.capacity() * std::mem::size_of::<LocalPvSpec>()
+            + self.remote_groups.capacity() * std::mem::size_of::<PreparedRemoteGroup>()
+            + self
+                .remote_groups
+                .iter()
+                .map(|g| g.members.capacity() * std::mem::size_of::<PreparedRemoteMember>())
+                .sum::<usize>()
+    }
+}
+
 /// The main system owns this object until all worker calls have finished.
 /// Read-only sharing is supported by KLU's Symbolic input contract. All mutable
 /// KLU Common/Numeric state used for a solve belongs to its worker.
@@ -75,8 +103,9 @@ pub struct SharedBaseline {
     pub(super) from_perm: Vec<usize>,
     pub(super) j_pattern: JacobianCache,
     pub(super) dc_model: DcpfModel,
-    ac_analysis: SharedAnalysis,
+    pub(super) ac_analysis: SharedAnalysis,
     dc_analysis: SharedAnalysis,
+    qlim: Option<SharedQlimSpec>,
 }
 impl SharedBaseline {
     /// Prepare the immutable numerical baseline and both analyses once.
@@ -151,6 +180,94 @@ impl SharedBaseline {
             dc_model,
             ac_analysis,
             dc_analysis,
+            qlim: None,
+        })
+    }
+
+    /// Build an immutable Q-limit / RVC-enabled baseline from an uncondensed [`ExtractedGridBundle`].
+    pub(super) fn from_extracted_qlim(
+        bundle: ExtractedGridBundle,
+        p_shift_orig: &[f64],
+        options: QlimOptions,
+    ) -> Result<Self, String> {
+        options.validate()?;
+        if !bundle.terminal_units.is_empty() || !bundle.poi_rvc_stars.is_empty() {
+            return Err("N-1 Q-limit baseline requires uncondensed host bus space".into());
+        }
+        let grid = bundle.grid;
+        let n = grid.y_host.ncols();
+        let active = grid
+            .npq
+            .checked_add(grid.npv)
+            .ok_or("invalid bus partition")?;
+        if n == 0
+            || active == 0
+            || active >= n
+            || grid.y_host.nrows() != n
+            || grid.s_base_pu.len() != n
+            || grid.v_init.len() != n
+            || grid.orig_to_host_perm.len() != n
+            || grid.perm_to_orig.len() != n
+        {
+            return Err("Q-limit baseline dimensions are invalid".into());
+        }
+        for k in 0..active {
+            let rows = &grid.y_host.row_indices()
+                [grid.y_host.col_offsets()[k]..grid.y_host.col_offsets()[k + 1]];
+            if rows.binary_search(&k).is_err() {
+                return Err(format!(
+                    "Ybus column {k} is missing its structural diagonal"
+                ));
+            }
+        }
+        if !p_shift_orig.is_empty() && p_shift_orig.len() != n {
+            return Err("phase-shift injection length does not match the baseline".into());
+        }
+        let zero_shift;
+        let shift = if p_shift_orig.is_empty() {
+            zero_shift = vec![0.; n];
+            &zero_shift[..]
+        } else {
+            p_shift_orig
+        };
+        let s_bus = DVector::from_vec(grid.s_base_pu);
+        let v_init = DVector::from_vec(grid.v_init);
+        let dc_model = DcpfModel::from_ybus(
+            &grid.y_host,
+            &v_init,
+            active,
+            &grid.orig_to_host_perm,
+            shift,
+        );
+        let ac_analysis = SharedAnalysis::new(&grid.j_pat.j_col_ptrs, &grid.j_pat.j_row_indices)?;
+        let dc_analysis = SharedAnalysis::new(&dc_model.col_ptrs, &dc_model.row_indices)?;
+
+        let mut pv_specs: Vec<LocalPvSpec> =
+            bundle.meshed_pvs.into_iter().map(|s| s.local).collect();
+        pv_specs.sort_unstable_by_key(|s| s.perm_bus);
+        let remote_groups: Vec<PreparedRemoteGroup> =
+            bundle.remote_rvcs.into_iter().map(|s| s.group).collect();
+
+        Ok(Self {
+            id: NEXT_BASELINE.fetch_add(1, Ordering::Relaxed),
+            y_bus: grid.y_host,
+            s_bus,
+            v_init,
+            ac_start: None,
+            npv: grid.npv,
+            npq: grid.npq,
+            to_perm: grid.orig_to_host_perm,
+            from_perm: grid.perm_to_orig,
+            j_pattern: grid.j_pat,
+            dc_model,
+            ac_analysis,
+            dc_analysis,
+            qlim: Some(SharedQlimSpec {
+                pv_specs,
+                remote_groups,
+                mirror: grid.mirror,
+                options,
+            }),
         })
     }
     /// Publish the main system's converged base AC voltage, in solver order.
@@ -218,14 +335,16 @@ impl SharedBaseline {
                 + self.ac_analysis.rows.capacity()
                 + self.dc_analysis.offsets.capacity()
                 + self.dc_analysis.rows.capacity())
-                * std::mem::size_of::<i64>();
+                * std::mem::size_of::<i64>()
+            + self.qlim.as_ref().map_or(0, SharedQlimSpec::pattern_bytes);
         let baseline_value_bytes = (self.y_bus.values().len()
             + self.s_bus.len()
             + self.v_init.len()
             + self.ac_start.as_ref().map_or(0, Vec::capacity))
             * std::mem::size_of::<Complex64>()
             + (self.dc_model.values.capacity() + self.dc_model.p_shift.len())
-                * std::mem::size_of::<f64>();
+                * std::mem::size_of::<f64>()
+            + self.qlim.as_ref().map_or(0, SharedQlimSpec::value_bytes);
         let symbolic_bytes = unsafe {
             (*self.ac_analysis.owner.common).memusage + (*self.dc_analysis.owner.common).memusage
         } as usize;
@@ -264,6 +383,13 @@ impl SharedBaseline {
     pub fn j_pattern(&self) -> &JacobianCache {
         &self.j_pattern
     }
+    /// Whether this baseline enforces Box-MCP generator Q-limits and/or coordinated RVC.
+    pub fn has_qlim(&self) -> bool {
+        self.qlim.is_some()
+    }
+    pub(super) fn qlim(&self) -> Option<&SharedQlimSpec> {
+        self.qlim.as_ref()
+    }
     /// (DC, AC) object addresses, useful for proving analysis reuse.
     pub fn symbolic_ids(&self) -> (usize, usize) {
         (self.dc_analysis.id(), self.ac_analysis.id())
@@ -297,7 +423,7 @@ impl LinearSolveStats {
 }
 
 /// Worker-owned numbers. Shared Symbolic is attached only for the FFI calls.
-struct NumericKlu {
+pub(super) struct NumericKlu {
     solver: KLUSolver,
     rhs_backup: Vec<f64>,
     stats: LinearSolveStats,
@@ -327,7 +453,7 @@ impl NumericKlu {
         }
         Ok(())
     }
-    fn solve(
+    pub(super) fn solve(
         &mut self,
         analysis: &SharedAnalysis,
         values: &mut [f64],
@@ -400,6 +526,80 @@ impl NumericKlu {
             self.solver.reset();
         }
         result
+    }
+    pub(super) fn has_numeric(&self) -> bool {
+        !self.solver.numeric.is_null()
+    }
+    /// Free worker-private numeric factors while keeping the shared symbolic untouched.
+    pub(super) fn reset_numeric(&mut self) {
+        self.solver.symbolic = std::ptr::null_mut();
+        self.solver.reset();
+    }
+    /// Solve `A * X = B` in-place for `nrhs` column-major right-hand sides using the
+    /// existing worker-private numeric factor and borrowed shared symbolic analysis.
+    pub(super) fn resolve_multi(
+        &mut self,
+        analysis: &SharedAnalysis,
+        rhs: &mut [f64],
+        nrhs: usize,
+    ) -> Result<(), String> {
+        if nrhs == 0 {
+            return Ok(());
+        }
+        let n = analysis.offsets.len().saturating_sub(1);
+        if n == 0 || rhs.len() != n * nrhs {
+            return Err("multi-RHS resolve dimensions do not match analysis".into());
+        }
+        if self.solver.numeric.is_null() {
+            return Err("multi-RHS resolve requires an active KLU numeric factor".into());
+        }
+        self.solver.symbolic = analysis.owner.symbolic;
+        let status = unsafe { self.solver.solve(rhs.as_mut_ptr(), n as i64, nrhs as i64) };
+        self.solver.symbolic = std::ptr::null_mut();
+        if status != 0 {
+            return Err(format!("KLU multi-RHS resolve failed: status {status}"));
+        }
+        if !rhs.iter().all(|x| x.is_finite()) {
+            return Err("KLU multi-RHS resolve returned non-finite values".into());
+        }
+        Ok(())
+    }
+    /// Zero-copy wavefront-pooled dual-sparse Schur accumulation (`S -= W^T J0^{-1} U`)
+    /// using the worker's numeric factor and borrowed shared symbolic analysis.
+    pub(super) fn factor_schur_fused(
+        &mut self,
+        analysis: &SharedAnalysis,
+        n: usize,
+        u_cols: &[Vec<(usize, f64)>],
+        w_rows: &[Vec<(usize, f64)>],
+        s_col_major: &mut [f64],
+    ) -> bool {
+        if self.solver.numeric.is_null() {
+            return false;
+        }
+        self.solver.symbolic = analysis.owner.symbolic;
+        let ok = unsafe {
+            self.solver
+                .factor_schur_fused(n, u_cols, w_rows, s_col_major)
+        };
+        self.solver.symbolic = std::ptr::null_mut();
+        ok
+    }
+    /// Single-pass fused Schur back-solve `delta0 -= Q U^{-1} (Y * du)` using the
+    /// worker's numeric factor and borrowed shared symbolic analysis.
+    pub(super) fn backsolve_schur_fused(
+        &mut self,
+        analysis: &SharedAnalysis,
+        n: usize,
+        du: &[f64],
+        delta0: &mut [f64],
+    ) {
+        if self.solver.numeric.is_null() {
+            return;
+        }
+        self.solver.symbolic = analysis.owner.symbolic;
+        unsafe { self.solver.backsolve_schur_fused(n, du, delta0) };
+        self.solver.symbolic = std::ptr::null_mut();
     }
 }
 impl Drop for NumericKlu {
@@ -533,17 +733,18 @@ pub struct N1Worker {
     pub dc_values: Vec<f64>,
     pub dc_shift: Vec<f64>,
     dc_rhs: Vec<f64>,
-    j_values: Vec<f64>,
-    v: Vec<Complex64>,
-    v_norm: Vec<Complex64>,
-    vm: Vec<f64>,
-    va: Vec<f64>,
-    ibus: Vec<Complex64>,
-    s_calc: Vec<Complex64>,
-    mismatch: Vec<f64>,
+    pub(super) j_values: Vec<f64>,
+    pub(super) v: Vec<Complex64>,
+    pub(super) v_norm: Vec<Complex64>,
+    pub(super) vm: Vec<f64>,
+    pub(super) va: Vec<f64>,
+    pub(super) ibus: Vec<Complex64>,
+    pub(super) s_calc: Vec<Complex64>,
+    pub(super) mismatch: Vec<f64>,
     dc_numeric: Option<NumericKlu>,
-    ac_numeric: NumericKlu,
-    timings: SolveTimings,
+    pub(super) ac_numeric: NumericKlu,
+    pub(super) qlim: Option<super::qlim::WorkerQlimState>,
+    pub(super) timings: SolveTimings,
     ac_started: Option<Instant>,
 }
 impl N1Worker {
@@ -567,7 +768,11 @@ impl N1Worker {
                     .dc_numeric
                     .as_ref()
                     .map_or(0, |s| s.rhs_backup.capacity()))
-                * std::mem::size_of::<f64>();
+                * std::mem::size_of::<f64>()
+            + self
+                .qlim
+                .as_ref()
+                .map_or(0, super::qlim::WorkerQlimState::allocated_bytes);
         WorkerAllocationStats {
             vector_bytes,
             dc: self
@@ -624,6 +829,9 @@ impl N1Worker {
             mismatch: vec![0.; active + base.npq],
             dc_numeric: with_dc.then(NumericKlu::new),
             ac_numeric: NumericKlu::new(),
+            qlim: base
+                .qlim()
+                .map(|spec| super::qlim::WorkerQlimState::new(n, spec)),
             timings: SolveTimings::default(),
             ac_started: None,
         }
@@ -815,6 +1023,9 @@ impl N1Worker {
         self.solve_newton(base, max_iter, tol)
     }
     fn solve_newton(&mut self, base: &SharedBaseline, max_iter: usize, tol: f64) -> CaseStatus {
+        if base.qlim().is_some() {
+            return self.solve_newton_qlim(base, max_iter, tol);
+        }
         let active = base.npv + base.npq;
         for k in 0..self.v.len() {
             self.vm[k] = self.v[k].norm();
@@ -947,7 +1158,7 @@ impl N1Worker {
                 .map_or_else(LinearSolveStats::default, |s| s.stats),
         )
     }
-    fn success(&mut self, iterations: usize, residual: f64) -> CaseStatus {
+    pub(super) fn success(&mut self, iterations: usize, residual: f64) -> CaseStatus {
         self.finish_ac_timing();
         CaseStatus {
             converged: true,
@@ -959,7 +1170,7 @@ impl N1Worker {
             linear: self.linear_stats(),
         }
     }
-    fn failed(
+    pub(super) fn failed(
         &mut self,
         stage: SolveStage,
         iterations: usize,

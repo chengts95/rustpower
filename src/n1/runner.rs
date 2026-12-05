@@ -6,9 +6,12 @@
 use super::{BranchCatalog, CaseSolution, N1Worker, SharedBaseline};
 use crate::basic::branch::BranchFlowResult;
 use crate::basic::ecs::{elements::*, powerflow::systems::PowerFlowMat};
+use crate::kron_ecs::extract::ExtractedGridBundle;
+use crate::qlim::model::{QlimOptions, RemoteVoltageGroup};
 use bevy_app::{App, Plugin, Update};
 use bevy_ecs::prelude::*;
 use crossbeam_channel::{TryRecvError, bounded};
+use num_complex::Complex64;
 use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -91,12 +94,24 @@ impl PreparedBase {
                     .unwrap_or("residual exceeds tolerance")
             ));
         }
-        self.baseline.set_ac_start(&solution.voltage)?;
+        if self.baseline.has_qlim() {
+            // Retain converged PQ magnitudes/angles and PV angles, while pinning PV
+            // magnitudes to `v_set_pu` (`v_init.norm()`) so each contingency starts
+            // cleanly with all PV buses in `LocalPvMode::Pv` before Box-MCP classification.
+            let active = self.baseline.npq() + self.baseline.npv();
+            let mut start = solution.voltage.clone();
+            for k in self.baseline.npq()..active {
+                start[k] = Complex64::from_polar(self.baseline.v_init()[k].norm(), start[k].arg());
+            }
+            self.baseline.set_ac_start(&start)?;
+        } else {
+            self.baseline.set_ac_start(&solution.voltage)?;
+        }
         Ok(solution)
     }
 }
 
-pub fn prepare_base(world: &mut World) -> Result<PreparedBase, String> {
+fn collect_phase_shift(world: &mut World) -> Result<Vec<f64>, String> {
     if !world.contains_resource::<PowerFlowMat>() {
         return Err("initialize the power-flow model before preparing N-1".into());
     }
@@ -123,8 +138,27 @@ pub fn prepare_base(world: &mut World) -> Result<PreparedBase, String> {
             shift[t] -= injection;
         }
     }
+    Ok(shift)
+}
+
+pub fn prepare_base(world: &mut World) -> Result<PreparedBase, String> {
+    let shift = collect_phase_shift(world)?;
+    let mat = world.resource::<PowerFlowMat>();
     let baseline = SharedBaseline::from_mat(mat, &shift)?;
     let catalog = BranchCatalog::from_world(world)?;
+    Ok(PreparedBase { baseline, catalog })
+}
+
+/// Prepare one shared Q-limit / RVC-enabled baseline and branch catalog from an initialized World.
+pub fn prepare_base_with_qlim(
+    world: &mut World,
+    remote_groups: Option<&[RemoteVoltageGroup]>,
+    options: QlimOptions,
+) -> Result<PreparedBase, String> {
+    let bundle = ExtractedGridBundle::from_world(world, remote_groups, None, false)?;
+    let shift = collect_phase_shift(world)?;
+    let baseline = SharedBaseline::from_extracted_qlim(bundle, &shift, options)?;
+    let catalog = BranchCatalog::from_world_with_perm(world, Some(baseline.to_perm()))?;
     Ok(PreparedBase { baseline, catalog })
 }
 
