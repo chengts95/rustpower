@@ -4,7 +4,24 @@
 [![Docs.rs](https://docs.rs/rustpower/badge.svg)](https://docs.rs/rustpower)
 [![CI](https://github.com/chengts95/rustpower/actions/workflows/rust.yml/badge.svg)](https://github.com/chengts95/rustpower/actions)
 
-RustPower is an ECS-based power system steady-state simulation library designed for native Rust applications and high-performance Python workflows. It combines a single-pass sparse Newton-Raphson core, a composable dual-channel **Box-MCP / Dual-Kron** constraint engine (`kron_ecs`), Levenberg-Marquardt power flow (`LMPF`), continuation power flow (`CPF`), and fixed-partition N−1 contingency screening—with pure-Rust default linear solvers (`RSLAB` and `QDLDL`) and optional `KLU`, `Faer`, and Windows `CUDA/cuDSS` backends.
+> ### Farewell, Outer-Loop PV/PQ Switching.
+> Single-loop bidirectional **Box-MCP** Q-limits, coordinated multi-generator **RVC**, full lower-branch **SNB/LIB Continuation Power Flow**, trust-region **LMPF**, and fixed-partition **N−1** — in pure Rust with Python bindings.
+
+![Unified Box-MCP Continuation Power Flow on IEEE 118 with Local Q-Limits and Coordinated RVC](docs/images/cpf-box-mcp-rvc.gif)
+
+*IEEE 118 traced in a single semismooth Newton loop (`run_cpf_qlim`): coordinated RVC holds remote Bus 43 flat at `1.000 p.u.` until `Qmax` saturation (`λ = 1.618`), crosses the Limit-Induced Bifurcation (LIB) nose (`λ = 2.092`, 31 generators clamped), and follows the unstable lower branch down to `λ = 0.090` — releasing `Qmax` clamps, activating `Qmin`, and hysteresis-relocking Bus 43 back to `1.000 p.u.` without a single outer PV/PQ loop.*
+
+---
+
+## Why RustPower?
+
+| Capability | Conventional Open-Source Power Flow | **RustPower (`kron_ecs`)** |
+| :--- | :--- | :--- |
+| **Generator Q-Limits** | Outer PV→PQ switching loops that repeatedly rebuild partitions (slow, often one-way) | **Single-loop bidirectional Box-MCP** on an invariant sparse symbolic factorization |
+| **Coordinated Multi-Gen RVC** | External controller / binary-search loops around AC PF | **Native inside the same Newton step** with exact KKT reactive sharing & live setpoint updates |
+| **Constrained CPF** | Unconstrained only, or stalls / stops at Q-limit corners | **Unified SNB + LIB nose crossing & lower-branch tracing** with bidirectional release & RVC re-lock |
+| **Scale, Speed & Memory** | High memory footprint; outer loops degrade on large grids | **11.4 ms & ~34 MB** on PEGASE 9241; **70,000-bus QLim + 565 RVC in ~1.1 s** (`2.0×–2.9×` vs. C++ `lightsim2grid`) |
+| **Deployment & Backends** | Often tied to external C/C++/SuiteSparse toolchains | **Pure-Rust `RSLAB` + `QDLDL` by default** (`pip install rustpower`), plus optional `KLU`, `Faer`, & Windows `CUDA` |
 
 ---
 
@@ -20,19 +37,11 @@ RustPower is an ECS-based power system steady-state simulation library designed 
 
 ---
 
-## Architecture & Algorithm Highlights
-
-### Direct Column-Wise Sparse Jacobian Assembly
+## Direct Column-Wise Sparse Jacobian Assembly
 
 ![Conventional Jacobian slicing and reassembly compared with direct sparse filling](docs/images/block-sparse-prefix-ordering.gif)
 
 With the sparse pattern prepared once, RustPower writes numerical values straight into the final compressed sparse column (CSC) Jacobian without intermediate slicing or reassembly. *(Schematic sequence; independent columns are shown concurrently while the current implementation is serial.)*
-
-### Single-Loop Box-MCP Continuation Power Flow & Coordinated RVC
-
-![Unified Box-MCP Continuation Power Flow on IEEE 118 with Local Q-Limits and Coordinated RVC](docs/images/cpf-box-mcp-rvc.gif)
-
-`PowerGrid.run_cpf_qlim()` / `QlimStudy.run_cpf()` (backed by `kron_ecs::AugmentedStudy`) traces the complete IEEE 118 PV curve in a single semismooth Newton loop: coordinated RVC holds remote Bus 43 flat at `1.000 p.u.` until its reactive pool hits `Qmax` (`λ = 1.618`), crosses the Limit-Induced Bifurcation (LIB) nose (`λ = 2.092`, 31 generators clamped), and tracks the unstable lower branch down to `λ = 0.090`—smoothly releasing `Qmax` clamps, activating `Qmin`, and re-locking Bus 43 back to `1.000 p.u.` via bidirectional Box-MCP.
 
 ---
 
