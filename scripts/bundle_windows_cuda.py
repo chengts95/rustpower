@@ -7,8 +7,52 @@ import argparse
 import base64
 import csv
 import hashlib
+import os
 from pathlib import Path
 import zipfile
+
+
+def find_cuda_bridge(native_dir: Path) -> Path:
+    direct = native_dir / "acpf_cuda.dll"
+    if direct.is_file():
+        return direct
+
+    search_roots: list[Path] = []
+    if cargo_target := os.environ.get("CARGO_TARGET_DIR"):
+        search_roots.append(Path(cargo_target))
+    search_roots.extend([native_dir.parent, Path("target")])
+
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for match in root.rglob("acpf_cuda.dll"):
+            resolved = match.resolve()
+            if resolved not in seen and resolved.is_file():
+                seen.add(resolved)
+                candidates.append(match)
+
+    if candidates:
+        # Prefer profile-level copies (e.g. target/<triple>/release/acpf_cuda.dll)
+        # over nested build/out copies, breaking ties by newest mtime.
+        candidates.sort(
+            key=lambda p: ("build" not in p.parts, p.stat().st_mtime),
+            reverse=True,
+        )
+        chosen = candidates[0]
+        print(f"Resolved CUDA bridge at {chosen} (not in {native_dir})")
+        return chosen
+
+    target_dir = Path("target")
+    listing = []
+    if target_dir.is_dir():
+        listing = [str(p) for p in list(target_dir.rglob("*.dll"))[:30]]
+    raise SystemExit(
+        f"CUDA bridge not found: {direct}\n"
+        f"CARGO_TARGET_DIR={os.environ.get('CARGO_TARGET_DIR')!r}\n"
+        f"DLLs under target/: {listing}"
+    )
 
 
 def main() -> None:
@@ -16,9 +60,7 @@ def main() -> None:
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--native-dir", type=Path, default=Path("target/release"))
     args = parser.parse_args()
-    bridge = args.native_dir / "acpf_cuda.dll"
-    if not bridge.is_file():
-        raise SystemExit(f"CUDA bridge not found: {bridge}")
+    bridge = find_cuda_bridge(args.native_dir)
 
     temporary = args.wheel.with_suffix(".cuda.tmp.whl")
     payload = bridge.read_bytes()
