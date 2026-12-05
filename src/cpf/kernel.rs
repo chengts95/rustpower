@@ -1,7 +1,7 @@
 //! Pluggable solver-kernel contract for Continuation Power Flow (`CpfStudy`).
 //!
 //! Any solver plugin (default unconstrained `StandardCpfPlugin` or the bordered
-//! `AugmentedBorderPlugin` from `crate::qlim`) installs a [`CpfKernelRes`] into
+//! `KronCpfKernel` from `crate::kron_ecs`) installs a [`CpfKernelRes`] into
 //! the study's private `SubApp`. The unified continuation driver operates solely
 //! through [`CpfKernel`], ensuring zero code duplication and zero legacy-path
 //! overhead when an augmented plugin is installed.

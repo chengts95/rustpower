@@ -37,6 +37,8 @@ __pycache__/
 /gpu-benchmarks/**/results/
 /gpu-benchmarks/**/cudss-jit-cache/
 /native/acpf_cuda/reference-attachment.txt
- /paper/
+/paper/
+/cases/*70k*
+/cases/ACTIVSg70k*
 .tmp-paper
 .kimi-tmp 

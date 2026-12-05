@@ -195,9 +195,14 @@ fn modify_qlim_system(
 /// # System Scheduling
 /// - [`modify_qlim_system`] is added to the `Update` stage under the `AfterSolve` system set.
 ///   It must run *after* the main power flow solve step and *before* structure rebuild.
+#[deprecated(
+    since = "0.6.1",
+    note = "Traditional outer-loop PV/PQ `QLimPlugin` is deprecated; use `kron_ecs::AugmentedStudy` (`prepare_augmented` / `PowerGrid.prepare_qlim`) instead."
+)]
 #[derive(Default)]
 pub struct QLimPlugin;
 
+#[allow(deprecated)]
 impl Plugin for QLimPlugin {
     fn build(&self, app: &mut App) {
         if !app.is_plugin_added::<StructureUpdatePlugin>() {
@@ -222,6 +227,7 @@ mod tests {
     use std::env;
 
     #[test]
+    #[allow(deprecated)]
     fn test_qlim_118_outer_iteration() {
         let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
         let name = format!("{}/cases/IEEE118/data.zip", dir);
@@ -254,6 +260,7 @@ mod tests_python_composition {
 
     /// Mirrors the plugin set and init flow of the Python PowerGrid.
     #[test]
+    #[allow(deprecated)]
     fn test_qlim_118_python_plugin_set() {
         let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
         let name = format!("{}/cases/IEEE118/data.zip", dir);

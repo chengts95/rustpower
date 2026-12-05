@@ -1,25 +1,16 @@
-//! Backward-compatible `CpfQlimOptions` / `CpfQlimReport` facade delegating
-//! directly to [`crate::cpf::run_continuation_driver`] and [`super::AugmentedCpfKernel`].
+//! Options and report types for unified Box-MCP Continuation Power Flow with Q-limits and RVC.
 //!
-//! For new code, prefer the `n1`-style [`crate::cpf::PreparedCpf`] -> [`crate::cpf::CpfStudy`]
-//! API with [`super::AugmentedBorderPlugin`].
+//! Execution is provided by [`crate::kron_ecs::AugmentedStudy::run_cpf`] and
+//! [`crate::kron_ecs::KronCpfKernel`].
 
 use nalgebra::DVector;
 use num_complex::Complex64;
 
-use crate::basic::solver::Solve;
-use crate::cpf::{
-    CpfNose, CpfOptions, CpfPoint, CpfReport, CpfRunOptions, CpfStats, CpfTermination,
-    run_continuation_driver,
-};
+use crate::cpf::{CpfNose, CpfOptions, CpfPoint, CpfReport, CpfStats, CpfTermination};
 
 pub use crate::cpf::BifurcationType;
 
-use super::{
-    border::QlimWorkspace,
-    cpf_adapter::AugmentedCpfKernel,
-    model::{QlimOptions, RemoteGroupStatus, SharedQlimBaseline},
-};
+use super::model::RemoteGroupStatus;
 
 /// Configuration for unified Box-MCP Continuation Power Flow with Q-limits and RVC.
 #[derive(Clone, Copy, Debug)]
@@ -96,7 +87,7 @@ pub struct CpfQlimPoint {
     pub rvc_status: Vec<RemoteGroupStatus>,
 }
 
-/// Full report returned by `PreparedQlim::run_cpf`.
+/// Full report returned by [`crate::kron_ecs::AugmentedStudy::run_cpf`].
 #[derive(Clone, Debug)]
 pub struct CpfQlimReport {
     pub points: Vec<CpfQlimPoint>,
@@ -150,75 +141,5 @@ impl CpfQlimReport {
             termination: self.termination,
             stats: self.stats,
         }
-    }
-}
-
-impl<S: Solve + Default + Send + Sync> QlimWorkspace<S> {
-    /// Trace a Q-limited and/or RVC-regulated PV curve by delegating to the unified
-    /// [`crate::cpf::run_continuation_driver`] over [`AugmentedCpfKernel`].
-    pub fn solve_cpf(
-        &mut self,
-        base: &SharedQlimBaseline,
-        opts: &CpfQlimOptions,
-    ) -> Result<CpfQlimReport, String> {
-        opts.validate()?;
-        let qlim_opts = QlimOptions {
-            tol: opts.cpf.tol,
-            max_iter: opts.cpf.base_max_iter,
-            gamma_scale: opts.gamma_scale,
-            enable_local_qlim: opts.enable_local_qlim,
-            allow_pv_release: opts.allow_pv_release,
-            use_multi_rhs: opts.use_multi_rhs,
-            use_fused_schur: true,
-            ..Default::default()
-        };
-        let run_opts = CpfRunOptions {
-            cpf: opts.cpf,
-            base_lambda: opts.base_lambda,
-            trace_lower_branch_points: opts.trace_lower_branch_points,
-            track_spectral: opts.track_spectral,
-        };
-
-        let dummy = QlimWorkspace::<S>::from_baseline(base);
-        let ws = std::mem::replace(self, dummy);
-        let mut kernel = AugmentedCpfKernel::from_parts(base.clone(), ws, qlim_opts);
-        let res = run_continuation_driver(&mut kernel, &run_opts);
-        *self = kernel.into_workspace();
-
-        let report = res?;
-        let points = report
-            .points
-            .into_iter()
-            .map(|p| CpfQlimPoint {
-                lambda: p.lambda,
-                voltage: p.voltage,
-                corrector_iterations: p.corrector_iterations,
-                clamped_qmax: p.clamped_qmax,
-                clamped_qmin: p.clamped_qmin,
-                active_border_k: p.active_border_k,
-                t_lambda: p.t_lambda,
-                sigma_min_j0: p.sigma_min_j0,
-                sigma_min_s: p.sigma_min_s,
-                rvc_v_actual: p.rvc_v_actual,
-                rvc_status: p
-                    .rvc_status_code
-                    .into_iter()
-                    .map(|c| match c {
-                        0 => RemoteGroupStatus::Regulating,
-                        1 => RemoteGroupStatus::AllAtQMin,
-                        2 => RemoteGroupStatus::AllAtQMax,
-                        _ => RemoteGroupStatus::Conflicting,
-                    })
-                    .collect(),
-            })
-            .collect();
-
-        Ok(CpfQlimReport {
-            points,
-            nose: report.nose,
-            bifurcation: report.bifurcation,
-            termination: report.termination,
-            stats: report.stats,
-        })
     }
 }

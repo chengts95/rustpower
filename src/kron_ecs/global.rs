@@ -834,11 +834,19 @@ mod tests_70k {
 
     fn load_70k() -> Option<(bevy_app::App, Vec<Complex64>, Vec<RemoteVoltageGroup>)> {
         let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-        let path = format!("{dir}/cases/activsg70k_arrow.zip");
-        if !std::path::Path::new(&path).exists() {
-            println!("Skipping 70k global-backend test: {path} not present");
+        let candidates = [
+            env::var("RUSTPOWER_70K_ARROW").ok(),
+            Some(format!("{dir}/cases/activsg70k_arrow.zip")),
+            Some(format!("{dir}/paper/qlim_rvc/benchmarks/cases/activsg70k_arrow.zip")),
+        ];
+        let Some(path) = candidates
+            .into_iter()
+            .flatten()
+            .find(|p| std::path::Path::new(p).exists())
+        else {
+            println!("Skipping 70k global-backend test: activsg70k_arrow.zip not present");
             return None;
-        }
+        };
         let raw = fs::read(&path).unwrap();
         let snapshot = WorldArrowSnapshot::from_zip(&raw).unwrap();
         let mut app = default_app();

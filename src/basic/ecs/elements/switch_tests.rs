@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use super::*;
 use crate::basic::ecs::{
     plugin::{BasePFPlugin, SwitchPluginTypeA, SwitchPluginTypeB},

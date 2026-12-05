@@ -12,7 +12,9 @@ exclude = [
     "dist/**",
     "dist-*/**",
     "paper/**",
-    "gpu-benchmarks/**"
+    "gpu-benchmarks/**",
+    "cases/*70k*",
+    "cases/ACTIVSg70k*"
 ]
 
 [workspace]

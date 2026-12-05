@@ -4,12 +4,30 @@
 
 ### Added
 
-- Add exact and Gauss-Newton Levenberg-Marquardt power flow with reusable prepared studies in Rust and Python.
-- Reuse Ybus-derived sparse analyses and private numerical workspaces across LMPF runs.
-- Use the pure-Rust QDLDL backend by default for symmetric-indefinite LMPF augmented systems.
-- Add RSLAB LU and LDLᵀ solver backends with an `rslab-ldlt` LMPF selection.
-- Use RSLAB LU as the default ordinary power-flow backend and remove the former RSparse backend.
-- Report convergence status, residual norm, iteration count, voltage, and elapsed time without changing the source grid.
+- **Levenberg-Marquardt Power Flow (`src/lm`) & Solver Backends**
+  - Add full Levenberg-Marquardt power flow (`LMPF`) module supporting both exact and Gauss-Newton formulations, trust-region step control, and reusable prepared studies in Rust and Python (`rustpower.pyi`, `docs/python_api.md`).
+  - Reuse `Ybus`-derived sparse analyses and private numerical workspaces across LMPF runs; report convergence status, residual norm, iteration count, voltages, and elapsed time without mutating the source grid.
+  - Add pure-Rust `QDLDL` solver backend as the default for symmetric-indefinite LMPF augmented systems.
+  - Add `RSLAB` auto/LU and LDLᵀ solver backends (`rslab-ldlt` option for LMPF), and adopt `RSLAB` auto/LU as the default ordinary power-flow backend (removing the legacy `RSparse` backend).
+  - Expose 64-bit `klu_l_tsolve` (`Solve::resolve_transpose`), multi-RHS solve interfaces, and optional wavefront-fused Schur hooks across KLU (`0.1.5`) and `faer` backends while keeping `kron_ecs` backend-agnostic (`RSLAB` default or `KLU`/`faer`).
+- **Composable Dual-Channel ECS Dual-Kron Engine (`kron_ecs`)**
+  - Add composable `KronHost` dual-channel engine (`PortStampTable` for zero-fill-in inward 1-port condensation and `BorderTable` for outward on-demand Schur borders), unified `GlobalAugmentedMatrixPlugin` backend, and `PreparedAugmented` / `AugmentedStudy` API (`AugmentedBackend::Global | Schur`) solving generator Q-limits and coordinated RVC in a single semismooth Newton loop without outer PV/PQ switching.
+  - Add pluggable archetype and DER constraint plugins: `TerminalPlantPlugin`, `MeshedPvPlugin`, `PoiRvcStarPlugin`, `RemoteRvcPlugin`, `StoragePlugin` (inverter MVA circle, IEEE 1547 Volt-Var droop, SoC bounds), and composable multi-circle GFM/GFL `VscPlugin` (DC envelope, STATCOM clipping/recapture, slackless island stabilization, and configuration conflict validation).
+  - Add recursive `VirtualPowerPlantMesh` / `VirtualPowerPlantPlugin` superelement subdomains supporting `b >= 1` AC tie-lines, cross-area voltage commands (`VppCyberCommand`), and 100%-localized active-power tie-line/interface transfer caps (`VppActiveInterchange`: total interface cap, per-line max-violation thermal cap, and fixed area interchange schedule with zero parent Schur ports for `b = 1`), plus live zero-rebuild updates via `VppCommandPipe`.
+- **CPF Plugin Architecture, Python Bindings, I/O & Demos**
+  - Add `(k+1) x (k+1)` constrained Q-limit/RVC CPF support via `KronCpfKernel` (`CpfBorderPlugin`) and `AugmentedStudy::run_cpf`.
+  - Add PyO3 Python bindings and `.pyi` stubs for `prepare_qlim` / `AugmentedStudy` (with configurable `global`/`schur` backend and initialization modes), coordinated RVC, constrained `run_cpf`, `LMPF`, and N-1 follow-up / load-shedding workflows (`examples/python/n-1_and_cpf.ipynb`, `docs/N1_USAGE.md`).
+  - Add native PSS/E v33 `.raw` importer (`src/io/psse`) and Arrow/Aurora archive registration for `VBusPu`, `Port4MatPatch`, and `RemoteVoltageGroups`.
+
+### Changed
+
+- Refactor `cpf` into an N-1-style `PreparedCpf` / `CpfStudy` plugin architecture with pluggable `CpfKernelRes`.
+- Consolidate all augmented Q-limit, RVC, and constrained CPF solvers into `kron_ecs` (`src/qlim` now retains only shared configuration, report, and Box-MCP kernel types).
+- Align KLU crates at `0.1.5`.
+
+### Deprecated
+
+- Deprecate the legacy outer-loop PV/PQ switching plugin `QLimPlugin` (`basic::ecs::powerflow::qlim::QLimPlugin`). Use `kron_ecs::AugmentedStudy` (`prepare_augmented` / `PowerGrid.prepare_qlim`) instead for single-loop semismooth Newton Q-limits and coordinated RVC.
 
 ## [0.6.0] - 2026-11-14
 

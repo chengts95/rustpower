@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use super::*;
 use crate::basic::ecs::{
     dcpf::{DcpfNewtonPfPlugin, DcpfSolverActive, build_dcpf_model, ecs_run_dcpf_pf},

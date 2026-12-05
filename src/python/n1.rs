@@ -639,6 +639,7 @@ pub fn prepare(
             line::LineID,
             units::PerUnit,
         },
+        #[allow(deprecated)]
         powerflow::{prepare::prepare_solver_inputs, qlim::QLimPlugin},
     };
     let initialization = initialization(mode)?;
@@ -653,6 +654,7 @@ pub fn prepare(
         .transpose()?;
     let started = Instant::now();
     let mut grid = owner.borrow_mut(py);
+    #[allow(deprecated)]
     if grid.inner.app().is_plugin_added::<QLimPlugin>() {
         return Err(value_error(
             "N-1 uses a fixed bus partition; create this grid with qlim=False",

@@ -84,23 +84,35 @@ fn stage1_unconstrained_passthrough_ieee118_and_pegase9241() {
 }
 
 #[cfg(feature = "arrow")]
+fn find_activsg70k_arrow() -> Option<String> {
+    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    [
+        env::var("RUSTPOWER_70K_ARROW").ok(),
+        Some(format!("{dir}/cases/activsg70k_arrow.zip")),
+        Some(format!("{dir}/paper/qlim_rvc/benchmarks/cases/activsg70k_arrow.zip")),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|p| std::path::Path::new(p).exists())
+}
+
+#[cfg(feature = "arrow")]
 #[test]
 fn stage1_unconstrained_passthrough_activsg70k() {
     use std::fs;
     use crate::basic::ecs::elements::{VBusPu, bus::BusID};
     use crate::basic::ecs::powerflow::systems::PowerFlowMat;
+    use crate::basic::newtonpf::newton_pf;
+    use crate::basic::solver::DefaultSolver;
     use crate::io::archive::aurora_format::ArchiveSnapshotRes;
-    use crate::qlim::{QlimOptions, prepare_qlim};
     use bevy_archive::binary_archive::WorldArrowSnapshot;
     use nalgebra::DVector;
     use num_complex::Complex64;
 
-    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let arrow_path = format!("{dir}/cases/activsg70k_arrow.zip");
-    if !std::path::Path::new(&arrow_path).exists() {
-        println!("Skipping 70k Stage 1 test: {arrow_path} not present");
+    let Some(arrow_path) = find_activsg70k_arrow() else {
+        println!("Skipping 70k Stage 1 test: activsg70k_arrow.zip not present");
         return;
-    }
+    };
     let raw = fs::read(&arrow_path).unwrap();
     let snap = WorldArrowSnapshot::from_zip(&raw).unwrap();
     let mut app = default_app();
@@ -127,17 +139,28 @@ fn stage1_unconstrained_passthrough_activsg70k() {
         mat.v_bus_init = DVector::from_fn(n, |p, _| v_init_orig[mat.from_perm[p]]);
     }
 
-    // Unconstrained reference via Qlim with enable_local_qlim = false (using same warm start).
-    let mut ref_solver = prepare_qlim(app.world_mut(), &[]).unwrap();
-    let ref_rep = ref_solver
-        .run(QlimOptions {
-            tol: 1e-10,
-            max_iter: 25,
-            enable_local_qlim: false,
-            ..Default::default()
-        })
-        .unwrap();
-    assert!(ref_rep.converged, "70k unconstrained reference must converge");
+    // Unconstrained reference via standard `newton_pf` on the exact same `PowerFlowMat`.
+    let ref_v_orig = {
+        let mat = app.world().resource::<PowerFlowMat>();
+        let mut solver = DefaultSolver::default();
+        let (v_perm, _) = newton_pf(
+            &mat.y_bus,
+            &mat.s_bus,
+            &mat.v_bus_init,
+            mat.npv,
+            mat.npq,
+            Some(1e-10),
+            Some(25),
+            &mut solver,
+            None,
+        )
+        .expect("70k unconstrained newton_pf reference must converge");
+        let mut v_orig = vec![Complex64::new(0.0, 0.0); v_perm.len()];
+        for (p, &v) in v_perm.iter().enumerate() {
+            v_orig[mat.from_perm[p]] = v;
+        }
+        v_orig
+    };
 
     let mut host = KronHost::<crate::basic::solver::DefaultSolver>::from_world_unconstrained(
         app.world_mut(),
@@ -157,8 +180,7 @@ fn stage1_unconstrained_passthrough_activsg70k() {
     assert!(rep_warm.converged, "70k warm failed: {:?}", rep_warm.error);
     assert_eq!(rep_warm.symbolic_builds, 1);
 
-    let max_dv = ref_rep
-        .voltage
+    let max_dv = ref_v_orig
         .iter()
         .zip(rep_warm.v_orig.iter())
         .map(|(a, b)| (a - b).norm())
@@ -179,22 +201,26 @@ fn stage1_unconstrained_passthrough_activsg70k() {
 
 #[test]
 fn stage2_archetypes_ieee118_and_pegase9241_parity() {
-    use crate::qlim::{QlimOptions, RemoteVoltageGroup, RemoteVoltageMember, prepare_qlim};
+    use crate::basic::solver::DefaultSolver;
+    use crate::qlim::{RemoteVoltageGroup, RemoteVoltageMember};
 
     // 1. IEEE 118 local Q_lim + multi-gen cross-grid RVC + dynamic RemoteRvcCommandPipe.
+    // Compare condensed `KronHost` (Schur + TerminalPlant/PoiRvcStar) against uncondensed `Global` reference.
     let mut app118 = load_case_app("cases/IEEE118/data.zip");
-    let q_opts = QlimOptions {
+    let h_opts = HostSolveOptions {
         tol: 1e-10,
         max_iter: 25,
-        gamma_scale: 0.05,
-        qlim_activation_tol: 1e-4,
-        enable_local_qlim: true,
-        allow_pv_release: true,
-        use_fused_schur: true,
         ..Default::default()
     };
-    let mut ref_k118 = prepare_qlim(app118.world_mut(), &[]).unwrap();
-    let ref_r118 = ref_k118.run(q_opts).unwrap();
+    let mut ref_host118 = ExtractedGridBundle::from_world(app118.world_mut(), Some(&[]), None, false)
+        .unwrap()
+        .into_builder::<DefaultSolver>(QlimControlConfig::default())
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .build();
+    let ref_rep118 = ref_host118.solve(&h_opts);
+    assert!(ref_rep118.converged, "IEEE 118 uncondensed Global ref failed: {:?}", ref_rep118.error);
+    let ref_v118 = collect_full_voltages(ref_host118.world_mut());
+    let ref_st118 = collect_bus_status(ref_host118.world_mut());
 
     let (mut host118, _) = build_constrained_host(
         app118.world_mut(),
@@ -203,17 +229,11 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
         QlimControlConfig::default(),
     )
     .unwrap();
-    let h_opts = HostSolveOptions {
-        tol: 1e-10,
-        max_iter: 25,
-        ..Default::default()
-    };
     let rep118 = host118.solve(&h_opts);
     assert!(rep118.converged, "IEEE 118 Stage 2 failed: {:?}", rep118.error);
     let v118 = collect_full_voltages(host118.world_mut());
     let st118 = collect_bus_status(host118.world_mut());
-    let dv118 = ref_r118
-        .voltage
+    let dv118 = ref_v118
         .iter()
         .zip(v118.iter())
         .map(|(a, b)| (a - b).norm())
@@ -223,7 +243,7 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
         rep118.iterations, rep118.k_max, rep118.symbolic_builds
     );
     assert!(dv118 < 1e-12, "IEEE 118 Qlim mismatch {dv118:.3e}");
-    assert_eq!(ref_r118.bus_status, st118);
+    assert_eq!(ref_st118, st118);
 
     // Multi-gen cross-grid RVC on IEEE 118 + dynamic setpoint command via RemoteRvcCommandPipe (0 symbolic rebuilds!).
     let rvc_groups = vec![RemoteVoltageGroup {
@@ -246,8 +266,14 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
             },
         ],
     }];
-    let mut ref_rvc = prepare_qlim(app118.world_mut(), &rvc_groups).unwrap();
-    let ref_rvc_rep = ref_rvc.run(q_opts).unwrap();
+    let mut ref_rvc = ExtractedGridBundle::from_world(app118.world_mut(), Some(&rvc_groups), None, false)
+        .unwrap()
+        .into_builder::<DefaultSolver>(QlimControlConfig::default())
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .build();
+    let ref_rvc_rep = ref_rvc.solve(&h_opts);
+    assert!(ref_rvc_rep.converged);
+    let ref_v_rvc = collect_full_voltages(ref_rvc.world_mut());
 
     let (mut host_rvc, n_rvc) = build_constrained_host(
         app118.world_mut(),
@@ -260,8 +286,7 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
     assert!(rep_rvc1.converged);
     assert_eq!(rep_rvc1.symbolic_builds, 1);
     let v_rvc1 = collect_full_voltages(host_rvc.world_mut());
-    let dv_rvc1 = ref_rvc_rep
-        .voltage
+    let dv_rvc1 = ref_v_rvc
         .iter()
         .zip(v_rvc1.iter())
         .map(|(a, b)| (a - b).norm())
@@ -279,7 +304,7 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
         });
     let rep_rvc2 = host_rvc.solve(&h_opts);
     assert!(rep_rvc2.converged);
-    assert_eq!(rep_rvc2.symbolic_builds, 1, "Remote command must NOT rebuild KLU symbolic!");
+    assert_eq!(rep_rvc2.symbolic_builds, 1, "Remote command must NOT rebuild symbolic!");
     let rvc_res2 = collect_remote_results(host_rvc.world_mut(), n_rvc);
     assert!((rvc_res2[0].v_actual_pu - 1.022).abs() < 1e-9);
     println!(
@@ -287,11 +312,18 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
         rvc_res2[0].v_actual_pu, rep_rvc2.symbolic_builds
     );
 
-    // 2. PEGASE 9241 full parity & speed.
+    // 2. PEGASE 9241 full parity & speed (condensed Schur vs uncondensed Global).
     let mut app9 = load_case_app("cases/pegase9241/data.zip");
-    let mut ref_k9 = prepare_qlim(app9.world_mut(), &[]).unwrap();
-    let _ = ref_k9.run(q_opts).unwrap();
-    let ref_r9 = ref_k9.run(q_opts).unwrap();
+    let mut ref_k9 = ExtractedGridBundle::from_world(app9.world_mut(), Some(&[]), None, false)
+        .unwrap()
+        .into_builder::<DefaultSolver>(QlimControlConfig::default())
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .build();
+    let _ = ref_k9.solve(&h_opts);
+    let ref_r9 = ref_k9.solve(&h_opts);
+    assert!(ref_r9.converged);
+    let ref_v9 = collect_full_voltages(ref_k9.world_mut());
+    let ref_st9 = collect_bus_status(ref_k9.world_mut());
 
     let (mut host9, _) = build_constrained_host(
         app9.world_mut(),
@@ -306,14 +338,13 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
     assert_eq!(rep9.symbolic_builds, 1);
     let v9 = collect_full_voltages(host9.world_mut());
     let st9 = collect_bus_status(host9.world_mut());
-    let dv9 = ref_r9
-        .voltage
+    let dv9 = ref_v9
         .iter()
         .zip(v9.iter())
         .map(|(a, b)| (a - b).norm())
         .fold(0.0_f64, f64::max);
     println!(
-        "[Stage 2 PEGASE 9241] kron={:.1}ms kron_ecs={:.1}ms (pre={:.1} asm={:.1} fac={:.1} res={:.1} sch={:.1} post={:.1}) it={} k_max={} max|dV|={dv9:.3e}",
+        "[Stage 2 PEGASE 9241] global_uncond={:.1}ms schur_cond={:.1}ms (pre={:.1} asm={:.1} fac={:.1} res={:.1} sch={:.1} post={:.1}) it={} k_max={} max|dV|={dv9:.3e}",
         ref_r9.elapsed.as_secs_f64() * 1e3,
         rep9.elapsed.as_secs_f64() * 1e3,
         rep9.timings.pre_update.as_secs_f64() * 1e3,
@@ -326,7 +357,7 @@ fn stage2_archetypes_ieee118_and_pegase9241_parity() {
         rep9.k_max,
     );
     assert!(dv9 < 1e-11, "PEGASE 9241 mismatch {dv9:.3e}");
-    assert_eq!(ref_r9.bus_status, st9);
+    assert_eq!(ref_st9, st9);
 }
 
 #[cfg(feature = "arrow")]
@@ -340,12 +371,10 @@ fn stage2_archetypes_activsg70k_0rvc_and_565rvc_parity() {
     use bevy_archive::binary_archive::WorldArrowSnapshot;
     use num_complex::Complex64;
 
-    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let arrow_path = format!("{dir}/cases/activsg70k_arrow.zip");
-    if !std::path::Path::new(&arrow_path).exists() {
-        println!("Skipping 70k Stage 2 test: {arrow_path} not present");
+    let Some(arrow_path) = find_activsg70k_arrow() else {
+        println!("Skipping 70k Stage 2 test: activsg70k_arrow.zip not present");
         return;
-    }
+    };
     let raw = fs::read(&arrow_path).unwrap();
     let snap = WorldArrowSnapshot::from_zip(&raw).unwrap();
     let mut app = default_app();
@@ -877,7 +906,6 @@ fn stage4_outer_cpf_integration_ieee118_unconstrained_and_qlim() {
         cpf::{
             CpfOptions, CpfRunOptions, prepare_cpf_for, run_continuation_driver,
         },
-        qlim::{AugmentedBorderPlugin, QlimOptions},
     };
 
     let mut app118 = load_case_app("cases/IEEE118/data.zip");
@@ -929,16 +957,16 @@ fn stage4_outer_cpf_integration_ieee118_unconstrained_and_qlim() {
         1
     );
 
-    // 2. Constrained Q-limit CPF: KronHost (TerminalPlant + MeshedPv + CpfBorderPlugin) vs AugmentedBorderPlugin!
-    let ref_qlim = prep_cpf
-        .study()
-        .with_plugin(AugmentedBorderPlugin::<DefaultSolver>::new(
-            QlimOptions::default(),
-            &[],
-        ))
-        .run(cpf_opts)
-        .unwrap();
-    assert!(ref_qlim.passed_nose(), "Qlim reference CPF must pass nose");
+    // 2. Constrained Q-limit CPF: KronHost (Schur condensed) vs GlobalAugmentedMatrixPlugin (uncondensed)!
+    let ref_bundle = ExtractedGridBundle::from_world(app118.world_mut(), Some(&[]), None, false).unwrap();
+    let ref_host_qlim = ref_bundle
+        .into_builder::<DefaultSolver>(QlimControlConfig::default())
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .add_plugin(CpfBorderPlugin)
+        .build();
+    let mut ref_kernel = KronCpfKernel::new(ref_host_qlim, 0, HostSolveOptions::default());
+    let ref_qlim = run_continuation_driver(&mut ref_kernel, &cpf_opts).unwrap();
+    assert!(ref_qlim.passed_nose(), "Global uncondensed Qlim reference CPF must pass nose");
 
     let bundle = ExtractedGridBundle::from_world(app118.world_mut(), Some(&[]), None, true).unwrap();
     let host_qlim = bundle
@@ -986,12 +1014,10 @@ fn stage4_activsg70k_cpf_curve_demo() {
     use bevy_archive::binary_archive::WorldArrowSnapshot;
     use num_complex::Complex64;
 
-    let dir = env::var("CARGO_MANIFEST_DIR").unwrap();
-    let arrow_path = format!("{dir}/cases/activsg70k_arrow.zip");
-    if !std::path::Path::new(&arrow_path).exists() {
-        println!("Skipping 70k CPF demo: {arrow_path} not present");
+    let Some(arrow_path) = find_activsg70k_arrow() else {
+        println!("Skipping 70k CPF demo: activsg70k_arrow.zip not present");
         return;
-    }
+    };
     let raw = fs::read(&arrow_path).unwrap();
     let snap = WorldArrowSnapshot::from_zip(&raw).unwrap();
     let mut app = default_app();

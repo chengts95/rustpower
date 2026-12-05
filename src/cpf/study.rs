@@ -5,7 +5,7 @@
 //!   immutable [`PreparedCpf`] snapshot (never mutated by studies).
 //! - [`CpfStudy`] borrows `&PreparedCpf` and commands its own private Bevy `SubApp`.
 //! - Installing a solver plugin via [`CpfStudy::with_plugin`] (for example
-//!   `crate::qlim::AugmentedBorderPlugin`) activates the augmented kernel directly
+//!   [`crate::kron_ecs::KronCpfKernel`]) activates an augmented kernel directly
 //!   inside that `SubApp` without ever instantiating or invoking the legacy path.
 
 use std::fmt;
@@ -224,7 +224,7 @@ fn run_cpf_study_system<S: Solve + Default + Send + Sync + 'static>(world: &mut 
     }
 
     // Lazily instantiate the default unconstrained StandardCpfKernel ONLY when no
-    // plugin (such as AugmentedBorderPlugin) installed a CpfKernelRes.
+    // plugin installed a custom CpfKernelRes.
     if !world.contains_resource::<CpfKernelRes>() {
         let baseline = world.resource::<PreparedCpfRes>().0.clone();
         world.insert_resource(CpfKernelRes(Box::new(
@@ -267,7 +267,7 @@ impl<'base, S: Solve + Default + Send + Sync + 'static> CpfStudy<'base, S> {
         }
     }
 
-    /// Install a Bevy plugin (such as `crate::qlim::AugmentedBorderPlugin`) into this
+    /// Install a Bevy plugin providing a custom [`CpfKernelRes`] into this
     /// study's private `SubApp`, activating its solver kernel directly.
     pub fn with_plugin<P: Plugin>(mut self, plugin: P) -> Self {
         self.sub_app.add_plugins(plugin);

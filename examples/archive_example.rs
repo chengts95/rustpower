@@ -2,9 +2,11 @@ use std::env;
 
 use bevy_archive::prelude::*;
 use ecs::post_processing::PostProcessing;
+#[allow(deprecated)]
+use rustpower::prelude::ecs::powerflow::qlim::QLimPlugin;
 use rustpower::{
     io::archive::aurora_format::ArchiveSnapshotRes,
-    prelude::{ecs::powerflow::qlim::QLimPlugin, *},
+    prelude::*,
 };
 
 #[macro_export]
@@ -52,6 +54,7 @@ fn main() {
     let net = read_manifest_from_file(&file, None).unwrap();
     // Initialize the default ECS application with predefined plugins
 
+    #[allow(deprecated)]
     pf_net.add_plugins(QLimPlugin);
     pf_net
         .world_mut()

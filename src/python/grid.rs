@@ -521,6 +521,7 @@ impl PowerGrid {
         // NodeTypeChangeEvent path (re-derives matrices from current tags,
         // never relabels) inside an outer iteration loop.
         if qlim {
+            #[allow(deprecated)]
             inner
                 .app_mut()
                 .add_plugins(crate::basic::ecs::powerflow::qlim::QLimPlugin);
