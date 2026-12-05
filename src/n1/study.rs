@@ -4,9 +4,11 @@ use super::{
     N1Reporting, N1Summary, PreparedN1, execution::run_round,
 };
 use crate::{
-    basic::ecs::elements::{BusMatrixIndex, NodeAggRes, OutOfService, TargetBusMatrixIndex},
-    kron_ecs::{EntityRemoteGroup, extract::ensure_prepared_powerflow_mat},
-    qlim::model::{QlimOptions, RemoteVoltageGroup, RemoteVoltageMember},
+    kron_ecs::{
+        EntityRemoteGroup, extract::ensure_prepared_powerflow_mat,
+        study::resolve_entity_remote_groups,
+    },
+    qlim::model::{QlimOptions, RemoteVoltageGroup},
 };
 use bevy_ecs::entity::Entity;
 use bevy_ecs::world::World;
@@ -342,47 +344,7 @@ pub fn prepare_n1_qlim_for_entities(
     qlim_options: QlimOptions,
 ) -> Result<PreparedN1, N1StudyError> {
     ensure_prepared_powerflow_mat(world).map_err(N1StudyError::Baseline)?;
-    let node_agg = world.get_resource::<NodeAggRes>().cloned();
-    let merged = |i: usize| node_agg.as_ref().map_or(i, |a| a.original_to_merged[i]);
-    let resolve_entity_bus = |w: &World, e: Entity| -> Result<usize, N1StudyError> {
-        let er = w
-            .get_entity(e)
-            .map_err(|_| N1StudyError::Baseline(format!("RVC entity {e:?} not found")))?;
-        if er.contains::<OutOfService>() {
-            return Err(N1StudyError::Baseline(format!(
-                "RVC entity {e:?} is out of service"
-            )));
-        }
-        if let Some(b) = er.get::<BusMatrixIndex>() {
-            return Ok(merged(b.0));
-        }
-        if let Some(tb) = er.get::<TargetBusMatrixIndex>() {
-            return Ok(merged(tb.0));
-        }
-        Err(N1StudyError::Baseline(format!(
-            "RVC entity {e:?} has no BusMatrixIndex or TargetBusMatrixIndex"
-        )))
-    };
-
-    let mut groups = Vec::with_capacity(remote_groups.len());
-    for grp in remote_groups {
-        let target_bus_index = resolve_entity_bus(world, grp.target_bus)?;
-        let mut members = Vec::with_capacity(grp.members.len());
-        for m in &grp.members {
-            let bus_index = resolve_entity_bus(world, m.entity)?;
-            members.push(RemoteVoltageMember {
-                bus_index,
-                alpha: m.alpha,
-                q_min_pu: m.q_min_pu,
-                q_max_pu: m.q_max_pu,
-                q0_pu: m.q0_pu,
-            });
-        }
-        groups.push(RemoteVoltageGroup {
-            target_bus_index,
-            v_set_pu: grp.v_set_pu,
-            members,
-        });
-    }
+    let groups = resolve_entity_remote_groups(world, remote_groups)
+        .map_err(|e| N1StudyError::Baseline(e.to_string()))?;
     prepare_n1_qlim_for(world, faults, Some(&groups), qlim_options)
 }

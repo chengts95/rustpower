@@ -1233,7 +1233,7 @@ impl N1Worker {
         for k in 0..active {
             self.v[k] = Complex64::from_polar(base.v_init[k].norm(), self.dc_rhs[k]);
         }
-        self.solve_newton_mode(base, max_iter, tol, false)
+        self.solve_newton(base, max_iter, tol)
     }
     /// AC-only N-1 solve from the main system's base AC voltage. Current private
     /// Ybus values must represent this scenario; no DCPF arrays or solve are used.
@@ -1278,17 +1278,11 @@ impl N1Worker {
         };
         self.ac_started = Some(Instant::now());
         self.v.copy_from_slice(start);
-        self.solve_newton_mode(base, max_iter, tol, true)
+        self.solve_newton(base, max_iter, tol)
     }
-    fn solve_newton_mode(
-        &mut self,
-        base: &SharedBaseline,
-        max_iter: usize,
-        tol: f64,
-        warm_active_set: bool,
-    ) -> CaseStatus {
+    fn solve_newton(&mut self, base: &SharedBaseline, max_iter: usize, tol: f64) -> CaseStatus {
         if base.qlim().is_some() {
-            return self.solve_newton_qlim(base, max_iter, tol, warm_active_set);
+            return self.solve_newton_qlim(base, max_iter, tol);
         }
         let active = base.npv + base.npq;
         for k in 0..self.v.len() {

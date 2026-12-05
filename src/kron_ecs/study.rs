@@ -263,13 +263,11 @@ pub fn prepare_augmented_with(
     })
 }
 
-/// Prepare a reusable [`PreparedAugmented`] snapshot from `Entity`-oriented RVC groups.
-pub fn prepare_augmented_for_entities(
-    world: &mut World,
+/// Resolve entity-oriented remote voltage groups into bus-indexed [`RemoteVoltageGroup`]s.
+pub(crate) fn resolve_entity_remote_groups(
+    world: &World,
     groups: &[EntityRemoteGroup],
-    init: AugmentedInit,
-) -> Result<PreparedAugmented, AugmentedStudyError> {
-    ensure_prepared_powerflow_mat(world).map_err(AugmentedStudyError::Baseline)?;
+) -> Result<Vec<RemoteVoltageGroup>, AugmentedStudyError> {
     let node_agg = world.get_resource::<NodeAggRes>().cloned();
     let merged = |i: usize| node_agg.as_ref().map_or(i, |a| a.original_to_merged[i]);
 
@@ -309,7 +307,17 @@ pub fn prepare_augmented_for_entities(
             members,
         });
     }
+    Ok(index_groups)
+}
 
+/// Prepare a reusable [`PreparedAugmented`] snapshot from `Entity`-oriented RVC groups.
+pub fn prepare_augmented_for_entities(
+    world: &mut World,
+    groups: &[EntityRemoteGroup],
+    init: AugmentedInit,
+) -> Result<PreparedAugmented, AugmentedStudyError> {
+    ensure_prepared_powerflow_mat(world).map_err(AugmentedStudyError::Baseline)?;
+    let index_groups = resolve_entity_remote_groups(world, groups)?;
     prepare_augmented_with(world, &index_groups, init)
 }
 

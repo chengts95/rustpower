@@ -356,12 +356,16 @@ struct State {
 }
 #[derive(Message)]
 struct ExecuteGroup;
+const MODE_UNCONSTRAINED: u8 = 0;
+const MODE_DELTA_SCHUR: u8 = 1;
+const MODE_GLOBAL_QLIM: u8 = 2;
+
 /// Unconstrained fixed-partition N-1 worker plugin.
 struct N1WorkerPlugin;
 impl Plugin for N1WorkerPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ExecuteGroup>();
-        app.add_systems(Update, solve_group_unconstrained);
+        app.add_systems(Update, solve_group::<MODE_UNCONSTRAINED>);
     }
 }
 /// Base-Adapted Delta-Schur Box-MCP Q-limit / RVC worker plugin.
@@ -369,7 +373,7 @@ struct N1DeltaSchurPlugin;
 impl Plugin for N1DeltaSchurPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ExecuteGroup>();
-        app.add_systems(Update, solve_group_delta_schur);
+        app.add_systems(Update, solve_group::<MODE_DELTA_SCHUR>);
     }
 }
 /// Unified Global fixed-pattern (`npv = 0, npq = active`) Box-MCP Q-limit / RVC worker plugin.
@@ -377,68 +381,14 @@ struct N1GlobalQlimPlugin;
 impl Plugin for N1GlobalQlimPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<ExecuteGroup>();
-        app.add_systems(Update, solve_group_global_qlim);
+        app.add_systems(Update, solve_group::<MODE_GLOBAL_QLIM>);
     }
 }
-fn solve_group_unconstrained(
-    messages: MessageReader<ExecuteGroup>,
-    input: Res<Input>,
-    state: ResMut<State>,
-) {
-    solve_group_with(
-        messages,
-        input,
-        state,
-        |engine, base, init, max_iter, tol| match init {
-            N1Initialization::BaseAc => engine.solve_ac_current_status(base, max_iter, tol),
-            N1Initialization::DcPerCase => engine.solve_current_status(base, max_iter, tol),
-        },
-    );
-}
-fn solve_group_delta_schur(
-    messages: MessageReader<ExecuteGroup>,
-    input: Res<Input>,
-    state: ResMut<State>,
-) {
-    solve_group_with(
-        messages,
-        input,
-        state,
-        |engine, base, init, max_iter, tol| {
-            debug_assert_eq!(base.qlim_backend(), Some(N1QlimBackend::DeltaSchur));
-            match init {
-                N1Initialization::BaseAc => engine.solve_ac_current_status(base, max_iter, tol),
-                N1Initialization::DcPerCase => engine.solve_current_status(base, max_iter, tol),
-            }
-        },
-    );
-}
-fn solve_group_global_qlim(
-    messages: MessageReader<ExecuteGroup>,
-    input: Res<Input>,
-    state: ResMut<State>,
-) {
-    solve_group_with(
-        messages,
-        input,
-        state,
-        |engine, base, init, max_iter, tol| {
-            debug_assert_eq!(base.qlim_backend(), Some(N1QlimBackend::Global));
-            match init {
-                N1Initialization::BaseAc => engine.solve_ac_current_status(base, max_iter, tol),
-                N1Initialization::DcPerCase => engine.solve_current_status(base, max_iter, tol),
-            }
-        },
-    );
-}
-fn solve_group_with<F>(
+fn solve_group<const MODE: u8>(
     mut messages: MessageReader<ExecuteGroup>,
     input: Res<Input>,
     mut state: ResMut<State>,
-    mut solve_case: F,
-) where
-    F: FnMut(&mut N1Worker, &super::SharedBaseline, N1Initialization, usize, f64) -> CaseStatus,
-{
+) {
     if messages.is_empty() {
         return;
     }
@@ -448,6 +398,15 @@ fn solve_group_with<F>(
     };
     let prepared = unsafe { &*input.0 };
     let base = prepared.base.baseline();
+    debug_assert_eq!(
+        base.qlim_backend(),
+        match MODE {
+            MODE_UNCONSTRAINED => None,
+            MODE_DELTA_SCHUR => Some(N1QlimBackend::DeltaSchur),
+            MODE_GLOBAL_QLIM => Some(N1QlimBackend::Global),
+            _ => unreachable!(),
+        }
+    );
     let config = state.config;
     for task in tasks {
         let state = &mut *state;
@@ -455,13 +414,18 @@ fn solve_group_with<F>(
         let patched = state.patches.apply(&mut state.engine, base, &task);
         state.summary.patch_time += patch_started.elapsed();
         let solution = match patched {
-            Ok(()) => solve_case(
-                &mut state.engine,
-                base,
-                state.initialization,
-                config.max_iter,
-                config.tolerance,
-            ),
+            Ok(()) => match state.initialization {
+                N1Initialization::BaseAc => {
+                    state
+                        .engine
+                        .solve_ac_current_status(base, config.max_iter, config.tolerance)
+                }
+                N1Initialization::DcPerCase => {
+                    state
+                        .engine
+                        .solve_current_status(base, config.max_iter, config.tolerance)
+                }
+            },
             Err(error) => CaseStatus {
                 converged: false,
                 stage: SolveStage::NewtonFailed,
