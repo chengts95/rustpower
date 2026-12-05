@@ -4,6 +4,7 @@
 [![Docs.rs](https://docs.rs/rustpower/badge.svg)](https://docs.rs/rustpower)
 [![CI](https://github.com/chengts95/rustpower/actions/workflows/rust.yml/badge.svg)](https://github.com/chengts95/rustpower/actions)
 [![arXiv](https://img.shields.io/badge/arXiv-2611.39214-b31b1b.svg)](https://arxiv.org/abs/2611.39214)
+[![DOI](https://zenodo.org/badge/github/799903178.svg)](https://doi.org/10.5281/zenodo.24871924)
 
 A fast, modular power system simulation library in Rust with Python bindings—built on Bevy ECS and pure-Rust sparse solvers (`Faer`, `QDLDL`), with optional `KLU` and Windows `CUDA` acceleration.
 
@@ -194,6 +195,29 @@ fn main() {
 Additional runnable examples in `examples/`: [`ecs_net.rs`](examples/ecs_net.rs), [`archive_example.rs`](examples/archive_example.rs), [`arrow_archive_example.rs`](examples/arrow_archive_example.rs), [`pegase9241_ecs.rs`](examples/pegase9241_ecs.rs), [`time_series.rs`](examples/time_series.rs), [`n1_run.rs`](examples/n1_run.rs).
 
 ---
+
+## Citation
+
+If you use RustPower in your research, please cite the software archive (Zenodo Concept DOI—always resolves to the latest version) and/or the associated methodological paper:
+
+```bibtex
+@software{cheng_rustpower,
+  author    = {Cheng, Tianshi},
+  title     = {{RustPower}: A Fast, Modular Power System Simulation Library in {Rust}},
+  year      = {2026},
+  publisher = {Zenodo},
+  doi       = {10.5281/zenodo.24871924},
+  url       = {https://doi.org/10.5281/zenodo.24871924}
+}
+
+@article{cheng2026qlim,
+  author  = {Cheng, Tianshi and Dinavahi, Venkata},
+  title   = {Unified Formulation of Voltage Control Constraints for Conventional and Continuation Power Flow via Semismooth {Newton} and On-Demand {Schur} Reduction},
+  journal = {arXiv preprint arXiv:2611.39214},
+  year    = {2026},
+  doi     = {10.48550/arXiv.2611.39214}
+}
+```
 
 ## License
 

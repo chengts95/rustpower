@@ -13,6 +13,14 @@ authors:
     email: tcheng1@ualberta.ca
     orcid: 'https://orcid.org/0000-0001-7919-7368'
 repository-code: 'https://github.com/chengts95/rustpower'
+doi: 10.5281/zenodo.24871924
+identifiers:
+  - type: doi
+    value: 10.5281/zenodo.24871924
+    description: Zenodo concept DOI representing all versions of RustPower
+  - type: doi
+    value: 10.5281/zenodo.24871925
+    description: Zenodo archive DOI for RustPower v0.6.1
 keywords:
   - power system analysis
   - entity-component-system
@@ -20,5 +28,5 @@ keywords:
   - data-oriented programming
   - high-performance computing
 license: MPL-2.0
-version: 0.6.0
-date-released: '2026-11-14'
+version: 0.6.1
+date-released: '2026-12-05'
