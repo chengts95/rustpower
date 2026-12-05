@@ -235,12 +235,57 @@ linear solver's retained factorization without rebuilding the electrical model.
 
 ---
 
+## Single-Loop Box-MCP Q-Limits & Coordinated RVC
+
+`prepare_qlim()` creates a reusable augmented power-flow study (`QlimStudy`, powered by `kron_ecs::AugmentedStudy`) that enforces generator reactive-power limits and coordinated Remote Voltage Control (RVC) in a single semismooth Newton loop without outer PV/PQ switching.
+
+Two solver backends are available:
+- `backend="global"` (default): fixed-pattern sparse augmented matrix, fastest for large single-grid Q-limit, RVC, and CPF studies.
+- `backend="schur"`: wavefront Schur-complement solver over invariant `J_0`, supporting spectral diagnostics (`track_spectral=True`) and small-border dynamic updates.
+
+```python
+import rustpower as rp
+
+grid = rp.PowerGrid("cases/IEEE118/data.zip")
+
+# 1. Local generator Q-limits (single-loop Box-MCP, bidirectional PV release)
+study = grid.prepare_qlim(backend="global", initialization="source")
+rep = study.run(tol=1e-8, max_iter=50, enable_local_qlim=True, allow_pv_release=True)
+print(rep.converged, rep.iterations, rep.max_residual)
+print(rep.voltage)         # complex128, physical bus order
+print(rep.bus_status)      # "pq" | "pv" | "q_min" | "q_max" | "remote_gen" | "slack"
+study.apply()              # optional: write solved voltages back to `grid`
+
+# 2. Coordinated multi-generator Remote Voltage Control (RVC)
+rvc = rp.RemoteVoltageGroup(
+    target_bus=43,
+    v_set_pu=1.00,
+    members=[
+        rp.RemoteVoltageMember(bus=42, alpha=0.7, q_min_mvar=-50.0, q_max_mvar=50.0),
+        rp.RemoteVoltageMember(bus=44, alpha=0.3, q_min_mvar=-50.0, q_max_mvar=50.0),
+    ],
+)
+rvc_study = grid.prepare_qlim(remote_groups=[rvc], backend="global")
+rep_rvc = rvc_study.run(tol=1e-8)
+print(rep_rvc.remote_groups[0].v_actual_pu, rep_rvc.remote_groups[0].status)
+
+# Update remote setpoint live without rebuilding symbolic sparsity
+rvc_study.set_remote_setpoint(0, 1.01)
+rep_rvc2 = rvc_study.run(tol=1e-8)
+```
+
+> **Note:** Constructing a `PowerGrid(..., qlim=True)` activates the legacy outer-loop PV/PQ switching `QLimPlugin`, which is now **deprecated** in favor of `grid.prepare_qlim()`.
+
+---
+
 ## Continuation power flow
 
 `PowerGrid.run_cpf()` traces a PV curve with tangent prediction and perpendicular
-correction. It scales the present net injections as `S(lambda) = lambda * S_base`,
-keeps PQ/PV/Slack types fixed, and leaves network parameters unchanged. No optional
-Cargo feature or additional dependency is required.
+correction. It scales the present net injections as `S(lambda) = lambda * S_base`
+and leaves network parameters unchanged. No optional Cargo feature or additional
+dependency is required.
+
+### Unconstrained & Standard CPF (`run_cpf`)
 
 ```python
 result = grid.run_cpf(
@@ -262,10 +307,38 @@ if result.nose is not None:
     print(result.nose.voltage)
 ```
 
-`result.nose` is present only when the directed tangent passes through zero. A run
-that reaches `max_points` or the minimum step returns the accepted curve but does not
-claim a nose. `result.stats` contains factorization, resolve, and elapsed-time counters.
-Use `base_max_iter` to control the initial ACPF solve independently of the corrector.
+Pass `enforce_q_lims=True` (and optional `remote_groups=[...]`) to `run_cpf()` to
+route through the unified Box-MCP CPF solver while still receiving a standard `CpfReport`.
+
+### Unified Box-MCP Q-Limit / RVC CPF (`run_cpf_qlim` & `QlimStudy.run_cpf`)
+
+For full bifurcation diagnostics (Saddle-Node vs. Limit-Induced Bifurcation), active-set
+counts, RVC group trajectories, lower-branch tracing, and optional spectral metrics
+(`sigma_min(J0)` and `sigma_min(S)` on `backend="schur"`), call `grid.run_cpf_qlim(...)`
+or reuse a prepared `QlimStudy.run_cpf(...)`:
+
+```python
+cpf_rep = grid.run_cpf_qlim(
+    tol=1e-6,
+    step0=0.15,
+    step_max=0.4,
+    enable_local_qlim=True,
+    allow_pv_release=True,
+    trace_lower_branch_points=10,
+    track_spectral=False,
+    backend="global",   # or "schur" (required for sigma_min_j0 / sigma_min_s)
+)
+
+print(cpf_rep.passed_nose, cpf_rep.lambda_max, cpf_rep.bifurcation, cpf_rep.trigger_buses)
+print(cpf_rep.clamped_qmax)   # clamped Qmax count along the PV curve
+print(cpf_rep.t_lambda)       # tangent loading component along the curve
+```
+
+`result.nose` is present only when the directed tangent passes through zero (or a
+limit-induced turning corner is crossed). A run that reaches `max_points` or the
+minimum step returns the accepted curve without claiming a nose. `result.stats`
+contains factorization, resolve, and elapsed-time counters. Use `base_max_iter` to
+control the initial solve independently of the corrector.
 
 ---
 
@@ -274,14 +347,18 @@ Use `base_max_iter` to control the initial ACPF solve independently of the corre
 ### `PowerGrid`
 
 #### Constructors & Ingestion
-- `PowerGrid(case_path=None, qlim=False, *, switch_model=None, **kwargs)`: Initialize a grid. Can load from a CSV-ZIP case file or start empty.
-- `PowerGrid.from_pandapower(net, qlim=False, *, switch_model=None) -> PowerGrid`: Classmethod to construct a `PowerGrid` directly from a pandapower `net` object. Set `qlim=True` to enforce generator reactive-power limits.
+- `PowerGrid(case_path=None, qlim=False, *, switch_model=None, **kwargs)`: Initialize a grid. Can load from a CSV-ZIP case file or start empty. *(Legacy `qlim=True` uses the deprecated outer-loop `QLimPlugin`; prefer `grid.prepare_qlim()`.)*
+- `PowerGrid.from_pandapower(net, qlim=False, *, switch_model=None) -> PowerGrid`: Classmethod to construct a `PowerGrid` directly from a pandapower `net` object.
 - `grid.from_pp_net(net, *, switch_model=None)`: Ingest a pandapower `net` into an existing `PowerGrid` instance.
 - `grid.load_network(net, *, switch_model=None)`: Ingest an internal `rustpower.Network` struct.
 
 #### Solvers & Algorithms
 - `solve(v_init=None, max_iter=None, tol=None) -> SolveReport`: Run power flow analysis.
   - `v_init`: Optional complex array in **dense physical matrix order** (`matrix_index`) for custom warm-start.
+- `prepare_lmpf(*, backend="qdldl") -> LmpfStudy`: Build a reusable Levenberg-Marquardt power-flow study (`"qdldl"` or `"rslab-ldlt"`).
+- `prepare_qlim(remote_groups=None, *, backend="global", initialization="source") -> QlimStudy`: Build a reusable single-loop Box-MCP Q-limit & coordinated RVC study (`backend="global" | "schur"`, `initialization="source" | "base-ac"`). Supports `study.run()`, `study.run_cpf()`, `study.set_remote_setpoint()`, `study.reset()`, and `study.apply()`.
+- `run_cpf(..., enforce_q_lims=False, remote_groups=None, backend="global") -> CpfReport`: Trace an unconstrained or Box-MCP constrained PV curve.
+- `run_cpf_qlim(..., enable_local_qlim=True, remote_groups=None, backend="global") -> CpfQlimReport`: Trace a full Box-MCP Q-limit / RVC PV curve with SNB/LIB bifurcation classification, active-set traces, lower-branch tracking, and optional spectral diagnostics.
 - `enable_cache(enable=True)`: Enable or disable Newton workspace/Jacobian caching. Enabled by default; the setting survives model rebuilds. Structural changes invalidate affected solver caches automatically.
 - `clear_cache()`: Clear solver caches while preserving the cache policy, model and current Q-limit clamps. Caches are rebuilt at the next solve when enabled.
 - `init_pf()`: Rebuild the model and restore bus classifications from the current device data. With Q limits enabled, this clears previous PV-to-PQ clamps so the next solve determines them again. Ordinary parameter updates preserve existing clamps.
@@ -379,8 +456,8 @@ Low-level stateful Newton-Raphson solver designed for high-throughput iterations
 
 ### Module-Level Functions
 
-- `rustpower.version() -> str`: Returns the crate/package version (e.g. `"0.5.2"`).
-- `rustpower.features() -> list[str]`: Returns list of compiled features (`"klu"`, `"faer"`, `"rsparse"`, `"arrow"`, etc.).
+- `rustpower.version() -> str`: Returns the crate/package version (e.g. `"0.6.1"`).
+- `rustpower.features() -> list[str]`: Returns list of compiled features (`"rslab"`, `"qdldl"`, `"klu"`, `"faer"`, `"arrow"`, etc.).
 - `rustpower.load_csv_zip(path: str) -> Network`: Parse a pandapower CSV-ZIP archive into a `Network` data structure.
 
 ## Experimental N−1 studies

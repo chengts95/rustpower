@@ -8,14 +8,16 @@ RustPower is an ECS-based power flow calculation library designed primarily for 
 - **High-Performance Newton-Raphson Engine**: Optimized single-pass $O(\text{nnz})$ `dSbus_dV` evaluation and branch-free symbolic Jacobian filling (`fill_jacobian_ultimate`).
 - **DCPF Solver & Warm-Start Initialization**: Built-in DC power flow calculation and DCPF-initialized Newton-Raphson for accelerated convergence on stressed networks.
 - **Iwamoto Optimal Multiplier**: Robust nonlinear solver using optimal deceleration step size $\mu$ to ensure convergence on ill-conditioned or heavily-loaded grids.
-- **Continuation Power Flow (CPF)**: Trace PV curves with tangent prediction and perpendicular correction in Rust or Python, without optional features or extra dependencies.
+- **Continuation Power Flow (CPF)**: Trace unconstrained or Box-MCP Q-limited / RVC-regulated PV curves (`run_cpf`, `run_cpf_qlim`, `QlimStudy.run_cpf`) with SNB/LIB bifurcation classification and lower-branch tracing in Rust or Python, without optional features.
+- **Single-Loop Box-MCP Q-Limits & Coordinated RVC (`kron_ecs` / `prepare_qlim`)**: Enforce generator reactive-power limits and multi-generator remote voltage control in a single semismooth Newton loop without outer PV/PQ switching, backed by selectable `global` and `schur` sparse engines.
+- **Levenberg-Marquardt Power Flow (`LMPF`)**: Exact and Gauss-Newton trust-region solver with reusable prepared studies (`prepare_lmpf`) and pure-Rust `QDLDL` / `RSLAB` LDLᵀ backends for stressed networks.
 - **Standard 2-Port Branch Modeling**: Rigorous $\Pi$-equivalent model for lines and transformers with complex tap ratios and phase shifts.
 - **Stateful Jacobian & Solver Caching (`NewtonCache`)**: Reuses symbolic LU factorization and sparsity patterns across consecutive iterations.
-- **Modular ECS Architecture**: Built on Bevy ECS for data-oriented composability, custom plugins, and zero heap allocation during hot iteration loops.
+- **Modular ECS & Composable Dual-Kron Architecture**: Built on Bevy ECS with composable `kron_ecs` DER and subdomain plugins (`TerminalPlantPlugin`, `MeshedPvPlugin`, `PoiRvcStarPlugin`, `RemoteRvcPlugin`, `StoragePlugin`, multi-circle GFM/GFL `VscPlugin`, and recursive `VirtualPowerPlantMesh` with localized tie-line/interface transfer caps).
 - **Seamless Pandapower Solver Integration**: Use the Python `NewtonSolver` interface to replace the numerical Newton-Raphson solve using matrices and vectors prepared by pandapower through `ppc`/`ppci`. Pandapower retains model preparation and the surrounding workflow.
 - **Zero-Copy NumPy Interface & Zero-Allocation Result Extraction**: The Python interface accesses contiguous `complex128` input buffers directly and writes results into pre-allocated NumPy output arrays with `extract_results()`, avoiding intermediate array copies at this interface. The solver still allocates and owns its internal matrices, vectors, and workspaces.
-- **Basic Network Data Conversion**: Import supported basic elements from live pandapower networks, CSV-ZIP files, and JSON into RustPower's native ECS model.
-- **Multiple High-Performance Solvers**: Supports RSparse, Faer, and SuiteSparse KLU backends.
+- **Basic Network Data Conversion**: Import supported basic elements from live pandapower networks, CSV-ZIP files, JSON, and PSS/E v33 `.raw` files into RustPower's native ECS model.
+- **Multiple High-Performance Solvers**: Pure-Rust `RSLAB` (default LU & LDLᵀ) and `QDLDL` (default LMPF), plus optional `Faer` and `SuiteSparse KLU` backends.
 - **Apache Arrow & Parquet Archiving**: High-performance state persistence powered by `bevy_archive 0.5.0`.
 
 ### Pandapower Integration Scope
@@ -77,7 +79,7 @@ RustPower leverages the **Bevy Plugin System**, allowing users to extend the sol
 - **`BasePFPlugin`**: Core power flow pipeline (structure init, matrix builder, Newton-Raphson).
 - **`DcpfNewtonPfPlugin`**: Solves DC power flow to initialize bus voltage angles prior to AC power flow.
 - **`IwamotoPlugin`**: Implements Iwamoto's optimal step-size multiplier method for robust convergence under extreme load conditions.
-- **`QLimPlugin`**: Automatically enforces generator reactive power limits by dynamically switching PV buses to PQ during the iteration process.
+- **`QLimPlugin` (Deprecated)**: Legacy outer-loop PV/PQ switching plugin. Prefer `kron_ecs::AugmentedStudy` (`prepare_augmented` in Rust, `grid.prepare_qlim()` in Python) for single-loop semismooth Newton Q-limits and coordinated RVC.
 - **`SwitchPluginTypeA` / `SwitchPluginTypeB`**: Optional bus-bus switch modeling (exact node merging or admittance approximation). Both include **`LineSwitchPlugin`** and **`TransformerSwitchPlugin`** for line and two-winding transformer terminal switching. Each terminal plugin can also be used independently.
 - **`TimeSeriesDefaultPlugins`**: Quasi-static time-series simulations with scheduled events.
 - **`ArchivePlugin`**: High-performance ECS state persistence system.
@@ -100,11 +102,10 @@ rustpower = "0.6.0"
 ```
 
 Available features:
-- `rslab` (default): Pure-Rust LU backend for ordinary power flow and LDLᵀ backend for augmented systems.
+- `rslab` (default): Pure-Rust RSLAB auto/LU backend for ordinary power flow and LDLᵀ backend for augmented systems, including `prepare_lmpf(backend="rslab-ldlt")` in Python.
+- `qdldl` (default): Pure-Rust QDLDL backend for symmetric-indefinite LMPF augmented systems.
 - `arrow` (default): Apache Arrow and Parquet snapshot support via `bevy_archive`.
 - `faer`: High-performance portable linear algebra solver.
-- `qdldl` (default): Pure-Rust QDLDL backend for LMPF augmented systems.
-- `rslab` (default): RSLAB LU for ordinary power flow and LDLᵀ for augmented systems, including `prepare_lmpf(backend="rslab-ldlt")` in Python.
 - `klu`: SuiteSparse KLU direct sparse solver (statically or dynamically linked).
 - `python`: Python C-extension module bindings (PyO3).
 - `experimental_n1`: Fixed-partition N-1 screening with shared analysis and parallel CPU workers.
@@ -228,6 +229,10 @@ Special thanks to:
 [T. Cheng, T. Duan, and V. Dinavahi, "ECS-Grid: Data-Oriented Real-Time Simulation Platform for Cyber-Physical Power Systems," IEEE Transactions on Industrial Informatics, vol. 19, no. 11, pp. 11128-11138, 2023.](https://era.library.ualberta.ca/items/5e45c2ff-9b92-41c7-b685-020110b77239)
 
 Although ECS-Grid is a more complex electromagnetic transient (EMT) simulation system, its design philosophy and methodologies greatly influenced the development of this steady-state power flow solver.
+
+## Single-Loop Box-MCP Q-Limits, RVC & Constrained CPF
+
+RustPower 0.6.1 introduces the composable `kron_ecs` dual-channel engine (`PreparedAugmented` / `AugmentedStudy` in Rust, `PowerGrid.prepare_qlim()` and `PowerGrid.run_cpf_qlim()` in Python). Generator reactive-power limits and coordinated multi-generator remote voltage control (RVC) are solved in a single semismooth Newton loop without outer PV/PQ switching, with selectable `global` (default) and `schur` sparse backends that work out of the box on pure-Rust `RSLAB` as well as `KLU`/`Faer`. In Rust, `kron_ecs` further supports composable DER and superelement plugins (`StoragePlugin`, multi-circle GFM/GFL `VscPlugin`, and recursive `VirtualPowerPlantMesh` with 100%-localized tie-line/interface transfer caps). See the [Python Box-MCP QLim & CPF guide](docs/python_api.md#single-loop-box-mcp-q-limits--coordinated-rvc).
 
 ## Levenberg-Marquardt Power Flow
 
