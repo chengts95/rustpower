@@ -68,8 +68,6 @@ pub enum CompileSet {
     BuildHostGrid,
     /// Begin a fresh staging pass on [`CustomBorderRegistry`].
     BeginBorders,
-    /// Reserve dynamic bus `(va, vm)` slots first so cross-bus plugins can reference them.
-    ReserveDynamicBuses,
     /// Plugins independently push their own `CustomBorderReservation` entries.
     ReserveBorders,
     /// Diff staged reservations against previous frame and mark `dirty` only if changed.
@@ -608,11 +606,7 @@ pub struct BorderPort {
     pub b_u: f64,
     /// If this port controls `|V_g|` of a host PV/Slack bus `g_perm`, records `Some(g_perm)`.
     pub host_pv_bus: Option<usize>,
-    /// If this port updates `theta[g]` of a dynamic augmented bus `g_perm >= n_active`, records `Some(g_perm)`.
-    pub dynamic_va_bus: Option<usize>,
-    /// If this port updates `|V[g]|` of a dynamic augmented bus `g_perm >= n_active`, records `Some(g_perm)`.
-    pub dynamic_vm_bus: Option<usize>,
-    /// Optional reservation slot ID for generic modular border plugins (used by `GlobalAugmentedMatrixPlugin`).
+    /// Optional reservation slot ID for generic modular border plugins (legacy Global path).
     pub custom_slot: Option<usize>,
 }
 
@@ -677,30 +671,6 @@ impl CustomBorderRegistry {
             c_custom_cols,
         });
         slot_id
-    }
-
-    /// Replace the pattern of an already-staged `slot_id` (preserving its exact slot ID).
-    pub fn set_staged_pattern(
-        &mut self,
-        slot_id: usize,
-        u_rows: Vec<usize>,
-        w_cols: Vec<usize>,
-        c_vm_buses: Vec<usize>,
-        c_custom_cols: Vec<usize>,
-    ) {
-        if let Some(entry) = self.staged.get_mut(slot_id) {
-            entry.u_rows = u_rows;
-            entry.w_cols = w_cols;
-            entry.c_vm_buses = c_vm_buses;
-            entry.c_custom_cols = c_custom_cols;
-        }
-    }
-
-    /// Append a cross-slot column dependency `other_cid` onto an already-staged `slot_id`.
-    pub fn add_custom_col(&mut self, slot_id: usize, other_cid: usize) {
-        if let Some(entry) = self.staged.get_mut(slot_id) {
-            entry.c_custom_cols.push(other_cid);
-        }
     }
 
     /// Commit staged reservations in `CompileSet::FinalizeBorders`, setting `dirty = true` ONLY
@@ -800,8 +770,6 @@ impl BorderTable {
             p.c_row.clear();
             p.phi = 0.0;
             p.b_u = 0.0;
-            p.dynamic_va_bus = None;
-            p.dynamic_vm_bus = None;
             p.custom_slot = None;
         }
         self.active_len = 0;

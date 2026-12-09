@@ -724,23 +724,6 @@ pub fn host_voltage_post_update_system(
             s.z[a] += damp * s.dz[a];
         }
     }
-    // Legacy border-routed dynamic buses (removed in Stage C once Native Global is verified).
-    for (b_idx, port) in border.ports().iter().enumerate() {
-        if let Some(g) = port.dynamic_va_bus {
-            let va = s.v_a[g] + damp * s.du[b_idx];
-            s.v_a[g] = va;
-            let vm = s.v_m[g];
-            let (sin, cos) = va.sin_cos();
-            s.v[g] = Complex64::new(vm * cos, vm * sin);
-        }
-        if let Some(g) = port.dynamic_vm_bus {
-            let vm = (s.v_m[g] + damp * s.du[b_idx]).max(1e-4);
-            s.v_m[g] = vm;
-            s.inv_vmag[g] = 1.0 / vm;
-            let (sin, cos) = s.v_a[g].sin_cos();
-            s.v[g] = Complex64::new(vm * cos, vm * sin);
-        }
-    }
 }
 
 /// Core matrix solver plugin installed automatically by [`super::host::KronHostBuilder`].
@@ -788,7 +771,6 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> 
             (
                 CompileSet::BuildHostGrid,
                 CompileSet::BeginBorders,
-                CompileSet::ReserveDynamicBuses,
                 CompileSet::ReserveBorders,
                 CompileSet::FinalizeBorders,
             )

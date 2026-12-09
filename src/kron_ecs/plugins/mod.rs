@@ -7,7 +7,8 @@
 //! - [`meshed_pv`]: meshed host PV buses (`MeshedPvPlugin`);
 //! - [`remote_rvc`]: cross-grid remote voltage control (`RemoteRvcPlugin`).
 
-pub mod dynamic_bus;
+pub mod bus_components;
+pub mod gates;
 pub mod meshed_pv;
 pub mod poi_rvc;
 pub mod remote_rvc;
@@ -16,7 +17,8 @@ pub mod storage;
 pub mod terminal;
 pub mod vsc;
 
-pub use dynamic_bus::*;
+pub use bus_components::*;
+pub use gates::*;
 pub use meshed_pv::*;
 pub use poi_rvc::*;
 pub use remote_rvc::*;
@@ -88,17 +90,8 @@ pub fn host_bus_increment(
         return (state.dx_dyn[2 * d], state.dx_dyn[2 * d + 1]);
     }
     if s >= n_active {
-        let mut dva = 0.0;
-        let mut dvm = border.vm_border_of(s).map_or(0.0, |b_idx| state.du[b_idx]);
-        for (b_idx, port) in border.ports().iter().enumerate() {
-            if port.dynamic_va_bus == Some(s) {
-                dva = state.du[b_idx];
-            }
-            if port.dynamic_vm_bus == Some(s) {
-                dvm = state.du[b_idx];
-            }
-        }
-        return (dva, dvm);
+        let dvm = border.vm_border_of(s).map_or(0.0, |b_idx| state.du[b_idx]);
+        return (0.0, dvm);
     }
     let dva = state.dx_0[s];
     let dvm = if s < grid.npq {
@@ -155,7 +148,7 @@ fn host_positivity_guard_system(
         damp = tighten_vm_damping(damp, state.v_m[g], state.dx_dyn[2 * d + 1], 0.1, None);
     }
     for (b_idx, port) in border.ports().iter().enumerate() {
-        if let Some(s) = port.host_pv_bus.or(port.dynamic_vm_bus) {
+        if let Some(s) = port.host_pv_bus {
             damp = tighten_vm_damping(damp, state.v_m[s], state.du[b_idx], 0.1, None);
         }
     }

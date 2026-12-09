@@ -89,18 +89,10 @@ pub struct BusNodalBase {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CompiledMeshedPv;
 
-/// Marks a Bus Entity whose `(theta, |V|)` DOFs live in the **Global Augmented Region**
-/// (`perm >= n_active`), completely outside `JacobianOperator`'s static `[PQ | PV]` block.
-///
-/// Attached automatically by `SolverCompile` when `GlobalAugmentedMatrixPlugin` is active so all
-/// generators, Slacks, and dynamic constraint nodes assemble cleanly in the augmented tail block
-/// without `JacobianOperator` ever touching them.
+/// Marks a Bus Entity whose `(theta, |V|)` DOFs live in the **Native Global Dynamic Region**
+/// (`perm ∈ n_static_buses .. n_host`), completely outside `JacobianOperator`'s static `[PQ | PV]` block.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct DynamicAugmentedBus {
-    pub va_custom_slot: Option<usize>,
-    pub vm_custom_slot: Option<usize>,
-    pub va_border_handle: Option<BorderHandle>,
-    pub vm_border_handle: Option<BorderHandle>,
     pub(crate) q_mode: Option<LocalPvMode>,
     pub sole_va_on_island: bool,
 }

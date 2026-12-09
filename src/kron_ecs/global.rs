@@ -16,14 +16,15 @@ use crate::basic::solver::{DefaultSolver, Solve};
 use crate::qlim::model::PreparedRemoteGroup;
 
 use super::global_native::{
-    NativeGlobalWorkspace, is_native_global, native_global_eval_system,
+    NativeGlobalWorkspace, is_native_global, native_global_eval_system, native_global_reset_system,
     native_global_static_injections_system, native_global_update_system,
 };
 use super::kernel::assemble_host_jacobian_into;
 use super::{
     BorderTable, CpfBorderState, CustomBorderRegistry, CustomBorderReservation, HostGrid,
     HostState, MatrixWorkspace, MeshedPvSpec, PoiRvcStarSpec, PortStampTable, PreSet,
-    RemoteRvcSpec, RemoteRvcState, SolveMode, SolverPre, SolverUpdate, VirtualPowerPlantMesh,
+    RemoteRvcSpec, RemoteRvcState, SolveMode, SolverPre, SolverReset, SolverUpdate,
+    VirtualPowerPlantMesh,
 };
 
 #[derive(Clone, Debug)]
@@ -589,6 +590,10 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for GlobalAugmentedMatri
         );
         app.insert_resource(GlobalAssemblyWorkspace::default());
         app.insert_resource(NativeGlobalWorkspace::default());
+        app.add_systems(
+            SolverReset,
+            native_global_reset_system.run_if(is_native_global),
+        );
         app.add_systems(
             SolverPre,
             (

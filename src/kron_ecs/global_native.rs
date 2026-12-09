@@ -454,6 +454,13 @@ impl NativeGlobalWorkspace {
     }
 }
 
+/// `SolverReset` (Native Global only): clear per-solve `DynamicAugmentedBus.q_mode`.
+pub fn native_global_reset_system(mut q: Query<&mut DynamicAugmentedBus>) {
+    for mut db in &mut q {
+        db.q_mode = None;
+    }
+}
+
 /// `PreSet::Condense1Port` (Native Global only): inject active/reactive power from external
 /// `DistributedSlack` / `CoordinatedRvc` onto any `StaticNode` PQ/PV member buses BEFORE
 /// `ActivateQlim` refreshes `s_calc_total`.
