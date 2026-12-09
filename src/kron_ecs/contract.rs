@@ -9,6 +9,7 @@
 //!   `PortStampTable` (Channel A: inward `b = 1` condensation), and `BorderTable`
 //!   (Channel B: outward `k`-port on-demand Schur borders).
 
+use std::ops::Range;
 use std::time::Duration;
 
 use bevy_ecs::prelude::*;
@@ -20,6 +21,17 @@ use crate::basic::jacobian_cache::JacobianCache;
 
 /// Sentinel index for empty sparse lookup slots in [`PortStampTable`].
 pub const NO_PORT_ENTRY: u32 = u32::MAX;
+
+/// The single numerical index component carried by every active solver entity in the Constraint SubWorld.
+///
+/// Contiguous 5-segment global ordering (`usize` / 64-bit `u64`, zero casts):
+/// - `0 .. npq`                          : Static PQ (`StaticNode`, 2 DOFs in `J_0`)
+/// - `npq .. n_active`                   : Static PV (`StaticNode`, 1 DOF in `J_0`)
+/// - `n_active .. n_static_buses`        : Static Slack (`StaticNode`, 0-DOF eliminated)
+/// - `n_static_buses .. n_host`          : Dynamic Bus (`DynamicNode`, 2 DOFs in dynamic region)
+/// - `n_host .. n_host + n_aux`          : External Augmented Entity (`DistributedSlack`, `CoordinatedRvc`, VSC `PccVoltage`, etc.)
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PermIdx(pub usize);
 
 /// Schedule Phase 0 (explicit reset): plugins reset their runtime active sets & internal
 /// states before a fresh solve without coupling `KronHost` to plugin types.
@@ -126,13 +138,19 @@ pub enum SolveMode {
     Condense,
 }
 
-/// Immutable host transmission backbone (`[PQ | PV | Slack]`) with a 100% invariant
-/// CSC symbolic Jacobian structure.
+/// Immutable host transmission backbone (`[StaticPQ | StaticPV | StaticSlack | DynamicBus]`)
+/// plus external augmented-entity count (`n_aux`) with a 100% invariant CSC symbolic Jacobian structure.
 #[derive(Resource, Clone)]
 pub struct HostGrid {
     pub n_host: usize,
     pub npq: usize,
     pub npv: usize,
+    /// Number of statically eliminated 0-DOF Slack buses (`perm ∈ n_active .. n_static_buses`).
+    pub n_static_slack: usize,
+    /// Number of dynamic buses (`perm ∈ n_static_buses .. n_host`) in Global-Dynamic mode (`0` in Schur).
+    pub n_dyn: usize,
+    /// Number of external augmented entities (`perm ∈ n_host .. n_host + n_aux`).
+    pub n_aux: usize,
     pub sbase: f64,
     /// Pure host-to-host transmission admittance matrix (no condensed 1-port plant GSU branches).
     pub y_host: CscMatrix<Complex64>,
@@ -162,6 +180,9 @@ impl HostGrid {
             n_host: 0,
             npq: 0,
             npv: 0,
+            n_static_slack: 0,
+            n_dyn: 0,
+            n_aux: 0,
             sbase,
             y_host: CscMatrix::zeros(0, 0),
             mirror: Vec::new(),
@@ -183,6 +204,82 @@ impl HostGrid {
     #[inline]
     pub fn n_state(&self) -> usize {
         self.npv + 2 * self.npq
+    }
+
+    /// End of the contiguous static bus region (`[0 .. n_static_buses)` = Static PQ + Static PV + Static Slack).
+    #[inline]
+    pub fn n_static_buses(&self) -> usize {
+        self.npq + self.npv + self.n_static_slack
+    }
+
+    #[inline]
+    pub fn static_bus_range(&self) -> Range<usize> {
+        0..self.n_static_buses()
+    }
+
+    #[inline]
+    pub fn dynamic_bus_range(&self) -> Range<usize> {
+        self.n_static_buses()..self.n_host
+    }
+
+    #[inline]
+    pub fn aux_range(&self) -> Range<usize> {
+        self.n_host..self.n_host + self.n_aux
+    }
+
+    #[inline]
+    pub fn is_static_bus(&self, perm: usize) -> bool {
+        perm < self.n_static_buses()
+    }
+
+    #[inline]
+    pub fn is_dynamic_bus(&self, perm: usize) -> bool {
+        perm >= self.n_static_buses() && perm < self.n_host
+    }
+
+    #[inline]
+    pub fn is_aux_perm(&self, perm: usize) -> bool {
+        perm >= self.n_host && perm < self.n_host + self.n_aux
+    }
+
+    /// Total Global matrix dimension (`n_state + 2 * n_dyn + n_aux`).
+    #[inline]
+    pub fn global_mat_dim(&self) -> usize {
+        self.n_state() + 2 * self.n_dyn + self.n_aux
+    }
+
+    /// Closed-form Global matrix row/col for `theta / F_P` of bus `perm` (`usize::MAX` if statically eliminated).
+    #[inline]
+    pub fn global_va_idx(&self, perm: usize) -> usize {
+        if perm < self.n_active() {
+            perm
+        } else if self.is_dynamic_bus(perm) {
+            self.n_state() + 2 * (perm - self.n_static_buses())
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Closed-form Global matrix row/col for `|V| / F_Q` of bus `perm` (`usize::MAX` if statically eliminated).
+    #[inline]
+    pub fn global_vm_idx(&self, perm: usize) -> usize {
+        if perm < self.npq {
+            self.n_active() + perm
+        } else if self.is_dynamic_bus(perm) {
+            self.n_state() + 2 * (perm - self.n_static_buses()) + 1
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Closed-form Global matrix row/col for external augmented entity `perm ∈ n_host..n_host+n_aux`.
+    #[inline]
+    pub fn global_aux_idx(&self, perm: usize) -> usize {
+        if self.is_aux_perm(perm) {
+            self.n_state() + 2 * self.n_dyn + (perm - self.n_host)
+        } else {
+            usize::MAX
+        }
     }
 
     #[inline]
@@ -224,6 +321,9 @@ pub struct HostState {
     pub dx_0: Vec<f64>,
     /// Solved outward Schur border increment `du` (length `BorderTable::len()`).
     pub du: Vec<f64>,
+    /// Explicit scalar state vector `z[0..n_aux]` for external augmented entities (`perm - n_host`),
+    /// updated directly by the linear solver kernel alongside bus voltages `v`.
+    pub z: Vec<f64>,
     /// Continuation loading multiplier (`1.0` for standard power flow).
     pub loading_alpha: f64,
     /// Continuation loading increment `d_alpha` for the current corrector step (`0.0` in ordinary PF).
@@ -270,6 +370,7 @@ impl HostState {
             f0: vec![0.0; n_state],
             dx_0: vec![0.0; n_state],
             du: Vec::new(),
+            z: vec![0.0; grid.n_aux],
             loading_alpha: 1.0,
             d_alpha: 0.0,
             mode: SolveMode::Newton,
@@ -308,6 +409,8 @@ impl HostState {
         self.f0.fill(0.0);
         self.dx_0.fill(0.0);
         self.du.clear();
+        self.z.resize(grid.n_aux, 0.0);
+        self.z.fill(0.0);
         self.d_alpha = 0.0;
         self.damping = 1.0;
         self.max_mismatch = f64::INFINITY;

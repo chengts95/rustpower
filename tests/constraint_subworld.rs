@@ -667,3 +667,118 @@ fn subworld_emt_unified_gfm_slackless_vsc_storage_and_rvc() {
             .contains("ConflictingReactiveOwnership")
     );
 }
+
+/// 9. Pure unconstrained AC power flow (`all StaticNode`: `n_dyn == 0, n_aux == 0`, `k_max == 0`)
+///    + strict 5-segment contiguous `PermIdx` layout (`[PQ | PV | StaticSlack | Dynamic | Aux]`)!
+#[test]
+fn subworld_unconstrained_all_static_and_5segment_perm_idx_layout() {
+    // (a) IEEE 39 pure unconstrained AC PF: all buses StaticNode -> n_dyn=0, n_aux=0, k=0!
+    let mut app39 = load_ieee39_app();
+    let v_ref39 = reference_unpermuted_v(&app39);
+    let (mut schur39, mut global39) =
+        build_subworld_pair(&mut app39, PandapowerImportOptions::default());
+    schur39.mark_all_unbounded_buses_static();
+    global39.mark_all_unbounded_buses_static();
+    let (rs39, rg39) =
+        solve_pair_and_assert_parity("Unconstrained-Static-IEEE39", &mut schur39, &mut global39);
+    assert_eq!(global39.grid().npq, 29);
+    assert_eq!(global39.grid().npv, 9);
+    assert_eq!(global39.grid().n_static_slack, 1);
+    assert_eq!(global39.grid().n_dyn, 0);
+    assert_eq!(global39.grid().n_aux, 0);
+    assert_eq!(global39.grid().n_static_buses(), 39);
+    assert_eq!(rg39.k_max, 0);
+    assert_eq!(rs39.k_max, 0);
+    let ref39_dv = max_v_diff(&rg39.v_orig, &DVector::from_vec(v_ref39));
+    assert!(ref39_dv < 1e-10, "IEEE39 static PF diff {ref39_dv:.3e}");
+
+    // (b) IEEE 118 pure unconstrained AC PF: all buses StaticNode -> n_dyn=0, n_aux=0, k=0!
+    let net118 = load_csv_zip("cases/IEEE118/data.zip").expect("load IEEE 118");
+    let mut app118 = default_app();
+    app118.world_mut().insert_resource(PPNetwork(net118));
+    app118.update();
+    let v_ref118 = reference_unpermuted_v(&app118);
+    let (mut schur118, mut global118) =
+        build_subworld_pair(&mut app118, PandapowerImportOptions::default());
+    schur118.mark_all_unbounded_buses_static();
+    global118.mark_all_unbounded_buses_static();
+    let (rs118, rg118) = solve_pair_and_assert_parity(
+        "Unconstrained-Static-IEEE118",
+        &mut schur118,
+        &mut global118,
+    );
+    assert_eq!(global118.grid().n_dyn, 0);
+    assert_eq!(global118.grid().n_aux, 0);
+    assert_eq!(global118.grid().n_static_buses(), 118);
+    assert_eq!(rg118.k_max, 0);
+    assert_eq!(rs118.k_max, 0);
+    let ref118_dv = max_v_diff(&rg118.v_orig, &DVector::from_vec(v_ref118));
+    assert!(ref118_dv < 1e-10, "IEEE118 static PF diff {ref118_dv:.3e}");
+
+    // (c) Verify strict 5-segment contiguous layout `[PQ | PV | StaticSlack | Dynamic | Aux]`
+    //     on IEEE 39: Bus 30 = StaticSlack, 7 gens = StaticPV, Buses 31 & 32 = DynamicNode + 1 CoordinatedRvc Aux!
+    let mut g5 = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app39.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+    .build();
+    g5.mark_all_unbounded_buses_static(); // Bus 30 -> StaticSlack, 9 gens -> StaticPV
+    g5.mark_bus_dynamic(31);
+    g5.mark_bus_dynamic(32);
+    g5.clear_bus_voltage_pin(31);
+    g5.clear_bus_voltage_pin(32);
+    let rvc_ent = g5.spawn_coordinated_rvc(
+        15,
+        1.04,
+        &[(31, 0.70, 0.0, -5.0, 5.0), (32, 0.30, 0.0, -5.0, 5.0)],
+        true,
+    );
+    let rep = g5.solve(&HostSolveOptions {
+        tol: 1e-11,
+        max_iter: 30,
+        ..Default::default()
+    });
+    assert!(
+        rep.converged,
+        "5-segment mixed Global solve failed: {:?}",
+        rep.error
+    );
+
+    let grid = g5.grid();
+    assert_eq!(grid.npq, 29);
+    assert_eq!(grid.npv, 7);
+    assert_eq!(grid.n_static_slack, 1);
+    assert_eq!(grid.n_static_buses(), 37); // [0..29 PQ | 29..36 PV | 36..37 StaticSlack]
+    assert_eq!(grid.n_dyn, 2); // [37..39 DynamicNode: buses 31 & 32]
+    assert_eq!(grid.n_aux, 1); // [39..40 Aux: CoordinatedRvc]
+    assert_eq!(grid.global_mat_dim(), 2 * 29 + 7 + 2 * 2 + 1);
+
+    // StaticSlack (Bus 30) MUST precede DynamicNode (Buses 31, 32) so static & dynamic regions are 100% contiguous!
+    let p30 = g5
+        .world()
+        .get::<PermIdx>(g5.bus_entity(30).unwrap())
+        .unwrap()
+        .0;
+    let p31 = g5
+        .world()
+        .get::<PermIdx>(g5.bus_entity(31).unwrap())
+        .unwrap()
+        .0;
+    let p32 = g5
+        .world()
+        .get::<PermIdx>(g5.bus_entity(32).unwrap())
+        .unwrap()
+        .0;
+    let p_rvc = g5.world().get::<PermIdx>(rvc_ent).unwrap().0;
+    assert_eq!(p30, 36);
+    assert!(grid.is_static_bus(p30));
+    assert_eq!(grid.global_va_idx(p30), usize::MAX);
+    assert_eq!(grid.global_vm_idx(p30), usize::MAX);
+    assert!(grid.is_dynamic_bus(p31) && grid.is_dynamic_bus(p32));
+    assert_eq!(p_rvc, 39);
+    assert!(grid.is_aux_perm(p_rvc));
+    assert_eq!(grid.global_aux_idx(p_rvc), grid.global_mat_dim() - 1);
+    assert_eq!(g5.world().resource::<HostState>().z.len(), 1);
+}

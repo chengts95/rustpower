@@ -44,21 +44,12 @@ use crate::{
 };
 
 use super::{
-    contract::{
-        BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, HostEntityCatalog, HostGrid,
-        HostState, PortStamp, PortStampTable, PowerPort, SolverCompile,
-    },
+    contract::*,
     extract::ensure_prepared_powerflow_mat,
     global::GlobalAssemblyWorkspace,
     host::{KronHost, KronHostBuilder},
     kernel::MatrixWorkspace,
-    plugins::{
-        ConstraintValidationPlugin, CoordinatedRvc, DistributedSlack, HostBusEntities,
-        HostBusIndex, HostIslandId, HostOrigBus, LocalActiveSlack, LocalPReaction, LocalQReaction,
-        LocalReactiveCtrl, MeshedPvPlugin, MeshedPvSpec, MeshedPvState, PinVa, PinVm,
-        SlackControlPlugin, Storage, StorageState, VscControl, VscConverter, VscDcEnvelope,
-        VscState, VscValveLimits,
-    },
+    plugins::*,
 };
 
 /// Unpermuted pure network topology resource owned by the Constraint SubWorld (`0..n_bus`).
@@ -287,6 +278,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
                     .spawn((
                         HostOrigBus(orig),
                         HostBusIndex(orig),
+                        PermIdx(orig),
                         HostIslandId(island_of_bus[orig]),
                         BusNodalBase { s_fixed_pu, v_init },
                     ))
@@ -404,6 +396,35 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 .entity_mut(ent)
                 .remove::<StaticNode>()
                 .insert(DynamicNode);
+        }
+    }
+
+    /// Move every unbounded bus entity (no bounded P/Q limits and not `Qtheta`) into the
+    /// [`StaticNode`] Archetype table — convenient for pure unconstrained AC power flow
+    /// (`n_dyn = 0`, `n_aux = 0`, bare-metal static `[PQ | PV]`).
+    pub fn mark_all_unbounded_buses_static(&mut self) {
+        let targets: Vec<Entity> = {
+            let mut q = self.world_mut().query_filtered::<(
+                Entity,
+                Option<&PinVa>,
+                Option<&PinVm>,
+                Option<&LocalActiveSlack>,
+                Option<&LocalReactiveCtrl>,
+            ), With<DynamicNode>>();
+            q.iter(self.world())
+                .filter_map(|(ent, va, vm, lp, lq)| {
+                    let bounded = lp.is_some_and(|a| a.enforce_limits)
+                        || lq.is_some_and(|q| q.enforce_limits);
+                    let qtheta = va.is_some() && vm.is_none();
+                    (!bounded && !qtheta).then_some(ent)
+                })
+                .collect()
+        };
+        for ent in targets {
+            self.world_mut()
+                .entity_mut(ent)
+                .remove::<DynamicNode>()
+                .insert(StaticNode);
         }
     }
 
@@ -642,9 +663,42 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
+    // Collect external augmented entities (Segment 5: `perm ∈ n_host .. n_host + n_aux`) in deterministic order.
+    let mut aux_entities: Vec<Entity> = Vec::new();
+    let mut non_aux_vscs: Vec<Entity> = Vec::new();
+    {
+        let mut q = world.query_filtered::<Entity, With<DistributedSlack>>();
+        let mut ents: Vec<Entity> = q.iter(world).collect();
+        ents.sort_unstable();
+        aux_entities.extend(ents);
+    }
+    {
+        let mut q = world.query_filtered::<Entity, With<CoordinatedRvc>>();
+        let mut ents: Vec<Entity> = q.iter(world).collect();
+        ents.sort_unstable();
+        aux_entities.extend(ents);
+    }
+    {
+        let mut q = world.query::<(Entity, &VscConverter, &VscControl)>();
+        let mut pcc_vscs: Vec<Entity> = Vec::new();
+        for (ent, conv, ctrl) in q.iter(world) {
+            if conv.in_service && matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. }) {
+                pcc_vscs.push(ent);
+            } else {
+                non_aux_vscs.push(ent);
+            }
+        }
+        pcc_vscs.sort_unstable();
+        aux_entities.extend(pcc_vscs);
+    }
+
     // 3. Compute structural + setpoint fingerprint so repeated solves skip recompilation completely.
     let mut hasher = DefaultHasher::new();
     global_dynamic_mode.hash(&mut hasher);
+    aux_entities.len().hash(&mut hasher);
+    for &ent in &aux_entities {
+        ent.to_bits().hash(&mut hasher);
+    }
     for b in 0..n_bus {
         (part[b] as u8).hash(&mut hasher);
         is_dynamic_tag[b].hash(&mut hasher);
@@ -681,7 +735,8 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         return;
     }
 
-    // 4. Build clean permutation `[FullDof (0..npq) | StaticPv (npq..n_active) | Tail (n_active..n_bus)]`.
+    // 4. Build strictly contiguous 5-segment permutation:
+    //    `[0..npq StaticPQ | npq..n_active StaticPV | n_active..n_static_buses StaticSlack | n_static_buses..n_host DynamicNode | n_host..n_host+n_aux Aux]`.
     let mut perm_to_orig = Vec::with_capacity(n_bus);
     let mut orig_to_perm = vec![0usize; n_bus];
     for b in 0..n_bus {
@@ -698,13 +753,22 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
     let npv = perm_to_orig.len() - npq;
+    let n_active = npq + npv;
     for b in 0..n_bus {
-        if part[b] == CompiledPartition::StaticSlack {
+        if part[b] == CompiledPartition::StaticSlack && !is_dynamic_augmented[b] {
             orig_to_perm[b] = perm_to_orig.len();
             perm_to_orig.push(b);
         }
     }
-    let n_active = npq + npv;
+    let n_static_slack = perm_to_orig.len() - n_active;
+    for b in 0..n_bus {
+        if is_dynamic_augmented[b] {
+            orig_to_perm[b] = perm_to_orig.len();
+            perm_to_orig.push(b);
+        }
+    }
+    let n_dyn = perm_to_orig.len() - (n_active + n_static_slack);
+    let n_aux = aux_entities.len();
     let any_gfm = island_has_gfm_vsc.iter().any(|&g| g);
     if !global_dynamic_mode && ((n_active >= n_bus && !any_gfm) || (npv + 2 * npq) == 0) {
         world.resource_mut::<HostState>().last_error = Some(
@@ -779,12 +843,14 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
-    // 6. Synchronize compiled `perm` indices & `DynamicAugmentedBus` tags onto Bus, 1-Port Device, & Augmented Entities.
+    // 6. Synchronize compiled `PermIdx` (`0..n_host` for buses, `n_host..n_host+n_aux` for external aux)
+    //    & `DynamicAugmentedBus` tags onto Bus, 1-Port Device, & Augmented Entities.
     for (perm, &ent) in perm_to_entity.iter().enumerate() {
         let orig = perm_to_orig[perm];
         if let Some(mut idx) = world.get_mut::<HostBusIndex>(ent) {
             idx.0 = perm;
         }
+        world.entity_mut(ent).insert(PermIdx(perm));
         if is_dynamic_augmented[orig] {
             let sole_va = pin_va[orig].is_some()
                 && island_va_count[island_of_bus[orig]] == 1
@@ -796,6 +862,12 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         } else {
             world.entity_mut(ent).remove::<DynamicAugmentedBus>();
         }
+    }
+    for (a, &ent) in aux_entities.iter().enumerate() {
+        world.entity_mut(ent).insert(PermIdx(n_bus + a));
+    }
+    for &ent in &non_aux_vscs {
+        world.entity_mut(ent).remove::<PermIdx>();
     }
     {
         // Keep all 1-port device entities (`VscConverter`, `Storage`, etc.) synced to compiled `perm`!
@@ -850,6 +922,9 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         n_host: n_bus,
         npq,
         npv,
+        n_static_slack,
+        n_dyn,
+        n_aux,
         sbase,
         y_host,
         mirror,
