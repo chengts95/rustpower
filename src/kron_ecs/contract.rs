@@ -31,6 +31,21 @@ pub struct SolverReset;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SolverValidate;
 
+/// Schedule Phase 0c (pre-solve matrix compilation): compiles ECS constraint entities in the
+/// dedicated Constraint SubWorld directly into [`HostGrid`], [`MatrixWorkspace`], and
+/// [`CustomBorderRegistry`] right before Newton begins.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverCompile;
+
+/// Ordered system sets within [`SolverCompile`].
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompileSet {
+    /// Compile Constraint SubWorld entities + unpermuted `Y_bus` into `HostGrid` & `MatrixWorkspace`.
+    BuildHostGrid,
+    /// Reserve `CustomBorderRegistry` CSC slots for `GlobalAugmentedMatrixPlugin`.
+    ReserveBorders,
+}
+
 /// Schedule Phase 1: archetypes, constraint plugins, and nested VPP meshes read
 /// `HostGrid` + `HostState` and emit pure numeric contributions into
 /// [`PortStampTable`] and [`BorderTable`].
@@ -120,6 +135,26 @@ pub struct HostGrid {
 }
 
 impl HostGrid {
+    /// Create an empty placeholder [`HostGrid`] for Constraint-SubWorld hosts whose nodal matrix
+    /// is compiled on-demand in [`SolverCompile`] directly from ECS constraint entities.
+    pub fn empty(n_orig_buses: usize, sbase: f64) -> Self {
+        Self {
+            n_host: 0,
+            npq: 0,
+            npv: 0,
+            sbase,
+            y_host: CscMatrix::zeros(0, 0),
+            mirror: Vec::new(),
+            j_pat: JacobianCache::build_from_permuted(&[0], &[], 0, 0),
+            s_base_pu: Vec::new(),
+            s_dir_pu: Vec::new(),
+            v_init: Vec::new(),
+            perm_to_orig: Vec::new(),
+            orig_to_host_perm: vec![usize::MAX; n_orig_buses],
+            n_orig_buses,
+        }
+    }
+
     #[inline]
     pub fn n_active(&self) -> usize {
         self.npq + self.npv

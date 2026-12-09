@@ -21,8 +21,9 @@ use crate::{
 
 use super::{
     contract::{
-        BorderTable, HostGrid, HostSolveOptions, HostState, HostTimings, PortStamp, PortStampTable,
-        PostSet, PowerPort, PreSet, SolveMode, SolverPost, SolverPre, SolverUpdate,
+        BorderTable, CompileSet, HostGrid, HostSolveOptions, HostState, HostTimings, PortStamp,
+        PortStampTable, PostSet, PowerPort, PreSet, SolveMode, SolverCompile, SolverPost,
+        SolverPre, SolverUpdate,
     },
     math::{DenseCols, row_q_pair},
 };
@@ -733,6 +734,10 @@ fn port_stamp_assembly_system(
 
 impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> {
     fn build(&self, app: &mut App) {
+        app.configure_sets(
+            SolverCompile,
+            (CompileSet::BuildHostGrid, CompileSet::ReserveBorders).chain(),
+        );
         app.configure_sets(
             SolverPre,
             (

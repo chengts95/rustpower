@@ -29,8 +29,8 @@ use crate::basic::{
 use super::{
     contract::{
         BorderTable, CustomBorderRegistry, HostCommand, HostCommandPipe, HostEntityCatalog,
-        HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, SolverPost, SolverPre,
-        SolverReset, SolverUpdate, SolverValidate,
+        HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, SolverCompile,
+        SolverPost, SolverPre, SolverReset, SolverUpdate, SolverValidate,
     },
     kernel::{
         HostMatrixPlugin, MatrixWorkspace, assemble_host_residual, compute_grid_power_and_inv_vmag,
@@ -150,6 +150,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
         let mut app = App::new();
         app.add_schedule(Schedule::new(SolverReset));
         app.add_schedule(Schedule::new(SolverValidate));
+        app.add_schedule(Schedule::new(SolverCompile));
         app.add_schedule(Schedule::new(SolverPre));
         app.add_schedule(Schedule::new(SolverUpdate));
         app.add_schedule(Schedule::new(SolverPost));
@@ -359,41 +360,26 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             .resource_mut::<MatrixWorkspace<S>>()
             .reset_run_stats();
 
+        // Phase 0a: pre-solve validation gatekeepers (zero cost if no validation plugin installed).
+        self.world.resource_mut::<HostState>().last_error = None;
+        self.world.run_schedule(SolverValidate);
+        if let Some(val_err) = self.world.resource::<HostState>().last_error.clone() {
+            return self.build_early_error_report(started, val_err);
+        }
+
+        // Phase 0b: compile Constraint SubWorld -> HostGrid / MatrixWorkspace / Border slots.
+        self.world.run_schedule(SolverCompile);
+        if let Some(compile_err) = self.world.resource::<HostState>().last_error.clone() {
+            return self.build_early_error_report(started, compile_err);
+        }
+
+        // Phase 0c: apply queued commands & reset solver state for fresh Newton solve.
         if opts.reset_voltages_before_solve {
             self.push_command(HostCommand::ResetVoltagesToInit);
         }
         self.flush_commands();
         if opts.reset_voltages_before_solve {
             self.world.run_schedule(SolverReset);
-        }
-
-        // Phase 0b: pure ECS Query validation gatekeepers (zero cost if no validation plugin installed).
-        self.world.resource_mut::<HostState>().last_error = None;
-        self.world.run_schedule(SolverValidate);
-        if let Some(val_err) = self.world.resource::<HostState>().last_error.clone() {
-            let grid = self.world.resource::<HostGrid>();
-            let state = self.world.resource::<HostState>();
-            let ws = self.world.resource::<MatrixWorkspace<S>>();
-            let mut v_orig = DVector::from_element(grid.n_orig_buses, Complex64::new(1.0, 0.0));
-            for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
-                if orig < v_orig.len() {
-                    v_orig[orig] = state.v[perm];
-                }
-            }
-            return HostSolveReport {
-                converged: false,
-                iterations: 0,
-                max_mismatch: f64::INFINITY,
-                v_host: state.v.clone(),
-                v_orig,
-                factorizations: ws.factorizations,
-                resolves: ws.resolves,
-                symbolic_builds: ws.symbolic_builds,
-                k_max: ws.k_max,
-                timings: ws.timings,
-                elapsed: started.elapsed(),
-                error: Some(val_err),
-            };
         }
 
         let mut converged = false;
@@ -461,6 +447,32 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             timings: ws.timings,
             elapsed: started.elapsed(),
             error,
+        }
+    }
+
+    fn build_early_error_report(&self, started: Instant, err: String) -> HostSolveReport {
+        let grid = self.world.resource::<HostGrid>();
+        let state = self.world.resource::<HostState>();
+        let ws = self.world.resource::<MatrixWorkspace<S>>();
+        let mut v_orig = DVector::from_element(grid.n_orig_buses, Complex64::new(1.0, 0.0));
+        for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
+            if orig < v_orig.len() && perm < state.v.len() {
+                v_orig[orig] = state.v[perm];
+            }
+        }
+        HostSolveReport {
+            converged: false,
+            iterations: 0,
+            max_mismatch: f64::INFINITY,
+            v_host: state.v.clone(),
+            v_orig,
+            factorizations: ws.factorizations,
+            resolves: ws.resolves,
+            symbolic_builds: ws.symbolic_builds,
+            k_max: ws.k_max,
+            timings: ws.timings,
+            elapsed: started.elapsed(),
+            error: Some(err),
         }
     }
 

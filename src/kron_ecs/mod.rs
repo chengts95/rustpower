@@ -9,6 +9,7 @@
 //!   recursive [`VirtualPowerPlantMesh`] subdomains ([`vpp`]), and outer `crate::cpf` integration
 //!   ([`cpf_adapter`]).
 
+pub mod constraint_world;
 pub mod contract;
 pub mod cpf_adapter;
 pub mod extract;
@@ -23,6 +24,7 @@ pub mod vpp;
 #[cfg(test)]
 mod tests;
 
+pub use constraint_world::*;
 pub use contract::*;
 pub use cpf_adapter::*;
 pub use extract::*;

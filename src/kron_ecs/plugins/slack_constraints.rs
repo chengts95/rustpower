@@ -26,10 +26,11 @@ use crate::qlim::model::LocalPvSpec;
 
 use super::{
     super::{
+        constraint_world::{BusNodalBase, ConstraintTopology},
         contract::{
-            BorderHandle, BorderTable, CustomBorderRegistry, HostGrid, HostState, PortStampEntry,
-            PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre, SolverReset,
-            SolverValidate,
+            BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, HostGrid, HostState,
+            PortStampEntry, PortStampTable, PostSet, PreSet, SolveMode, SolverCompile, SolverPost,
+            SolverPre, SolverReset, SolverValidate,
         },
         host::KronHost,
     },
@@ -197,6 +198,7 @@ pub struct CoordMember {
 pub struct DistributedSlack {
     pub sensor_perm: usize,
     pub sensor_orig: usize,
+    pub target_va_rad: f64,
     pub enforce_limits: bool,
     pub members: Vec<CoordMember>,
 }
@@ -378,36 +380,52 @@ const DOF_HARD_Q: u8 = 1 << 5;
 #[allow(clippy::too_many_arguments)]
 fn gate_dof_ownership_and_bounds(
     grid: Res<HostGrid>,
+    topo: Option<Res<ConstraintTopology>>,
     buses: Res<HostBusEntities>,
     mut state: ResMut<HostState>,
     q_va: Query<(&HostBusIndex, &HostOrigBus, &PinVa, &LocalActiveSlack)>,
     q_vm: Query<(&HostBusIndex, &HostOrigBus, &PinVm, &LocalReactiveCtrl)>,
-    q_hp: Query<&HostBusIndex, With<HardFixedP>>,
-    q_hq: Query<&HostBusIndex, With<HardFixedQ>>,
+    q_hp: Query<(&HostBusIndex, &HostOrigBus), With<HardFixedP>>,
+    q_hq: Query<(&HostBusIndex, &HostOrigBus), With<HardFixedQ>>,
     q_ds: Query<&DistributedSlack>,
     q_rvc: Query<&CoordinatedRvc>,
 ) {
-    let n_host = grid.n_host;
+    let subworld_mode = topo.is_some();
+    let n_slots = topo.as_ref().map_or(grid.n_host, |t| t.n_bus);
     let n_active = grid.n_active();
     let npq = grid.npq;
-    let mut dof = vec![0u8; n_host];
+    let island_of = |slot: usize| -> usize {
+        if let Some(t) = topo.as_ref() {
+            t.island_of_bus[slot]
+        } else {
+            buses.island_of_perm[slot]
+        }
+    };
+    let mut dof = vec![0u8; n_slots];
 
-    for p in &q_hp {
-        dof[p.0] |= DOF_HARD_P;
+    for (perm, orig) in &q_hp {
+        let s = if subworld_mode { orig.0 } else { perm.0 };
+        if s < n_slots {
+            dof[s] |= DOF_HARD_P;
+        }
     }
-    for p in &q_hq {
-        dof[p.0] |= DOF_HARD_Q;
+    for (perm, orig) in &q_hq {
+        let s = if subworld_mode { orig.0 } else { perm.0 };
+        if s < n_slots {
+            dof[s] |= DOF_HARD_Q;
+        }
     }
 
     // 1. Local Bus active constraints
     for (perm, orig, pin, act) in &q_va {
+        let s = if subworld_mode { orig.0 } else { perm.0 };
         if !pin.target_va_rad.is_finite() {
             fail_validation(
                 &mut state,
                 format!("InvalidTarget: non-finite PinVa on bus {}", orig.0),
             );
         }
-        if perm.0 >= n_active {
+        if !subworld_mode && perm.0 >= n_active {
             fail_validation(
                 &mut state,
                 format!(
@@ -425,18 +443,21 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        dof[perm.0] |= DOF_VA_ROW | DOF_P_COL;
+        if s < n_slots {
+            dof[s] |= DOF_VA_ROW | DOF_P_COL;
+        }
     }
 
     // 2. Local Bus reactive constraints
     for (perm, orig, pin, act) in &q_vm {
+        let s = if subworld_mode { orig.0 } else { perm.0 };
         if !pin.target_vm_pu.is_finite() || pin.target_vm_pu <= 0.0 {
             fail_validation(
                 &mut state,
                 format!("InvalidTarget: invalid PinVm on bus {}", orig.0),
             );
         }
-        if perm.0 >= npq {
+        if !subworld_mode && perm.0 >= npq {
             fail_validation(
                 &mut state,
                 format!(
@@ -454,20 +475,36 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        dof[perm.0] |= DOF_VM_ROW | DOF_Q_COL;
+        if s < n_slots {
+            dof[s] |= DOF_VM_ROW | DOF_Q_COL;
+        }
     }
 
     // 3. External Augmented-Node Entities: DistributedSlack (1 entity = 1 augmented row/col)
     for ds in &q_ds {
-        if ds.sensor_perm < n_active || ds.sensor_perm >= n_host {
+        let s_slot = if subworld_mode {
+            ds.sensor_orig
+        } else {
+            ds.sensor_perm
+        };
+        if s_slot >= n_slots || (!subworld_mode && ds.sensor_perm < n_active) {
             fail_validation(
                 &mut state,
                 format!(
-                    "InvalidDistributedSlack: sensor_perm {} must be a base reference slack bus (>= {n_active})",
-                    ds.sensor_perm
+                    "InvalidDistributedSlack: invalid sensor bus {} (slot {s_slot})",
+                    ds.sensor_orig
                 ),
             );
             continue;
+        }
+        if !ds.target_va_rad.is_finite() {
+            fail_validation(
+                &mut state,
+                format!(
+                    "InvalidTarget: non-finite target_va_rad on DistributedSlack bus {}",
+                    ds.sensor_orig
+                ),
+            );
         }
         if ds.members.is_empty() {
             fail_validation(
@@ -479,7 +516,7 @@ fn gate_dof_ownership_and_bounds(
             );
             continue;
         }
-        if (dof[ds.sensor_perm] & DOF_VA_ROW) != 0 {
+        if (dof[s_slot] & DOF_VA_ROW) != 0 {
             fail_validation(
                 &mut state,
                 format!(
@@ -488,16 +525,17 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        dof[ds.sensor_perm] |= DOF_VA_ROW;
+        dof[s_slot] |= DOF_VA_ROW;
 
-        let s_isl = buses.island_of_perm[ds.sensor_perm];
+        let s_isl = island_of(s_slot);
         for m in &ds.members {
-            if m.perm >= n_host {
+            let m_slot = if subworld_mode { m.orig } else { m.perm };
+            if m_slot >= n_slots {
                 fail_validation(
                     &mut state,
                     format!(
-                        "InvalidActuator: DistributedSlack member perm {} out of bounds",
-                        m.perm
+                        "InvalidActuator: DistributedSlack member bus {} out of bounds",
+                        m.orig
                     ),
                 );
                 continue;
@@ -515,7 +553,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if buses.island_of_perm[m.perm] != s_isl {
+            if island_of(m_slot) != s_isl {
                 fail_validation(
                     &mut state,
                     format!(
@@ -524,7 +562,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m.perm] & DOF_HARD_P) != 0 {
+            if (dof[m_slot] & DOF_HARD_P) != 0 {
                 fail_validation(
                     &mut state,
                     format!(
@@ -533,7 +571,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m.perm] & DOF_P_COL) != 0 {
+            if (dof[m_slot] & DOF_P_COL) != 0 {
                 fail_validation(
                     &mut state,
                     format!(
@@ -542,18 +580,23 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            dof[m.perm] |= DOF_P_COL;
+            dof[m_slot] |= DOF_P_COL;
         }
     }
 
     // 4. External Augmented-Node Entities: CoordinatedRvc (1 entity = 1 augmented row/col)
     for rvc in &q_rvc {
-        if rvc.sensor_perm >= n_host {
+        let t_slot = if subworld_mode {
+            rvc.sensor_orig
+        } else {
+            rvc.sensor_perm
+        };
+        if t_slot >= n_slots {
             fail_validation(
                 &mut state,
                 format!(
-                    "InvalidCoordinatedRvc: sensor_perm {} out of bounds",
-                    rvc.sensor_perm
+                    "InvalidCoordinatedRvc: target bus {} out of bounds",
+                    rvc.sensor_orig
                 ),
             );
             continue;
@@ -577,7 +620,7 @@ fn gate_dof_ownership_and_bounds(
             );
             continue;
         }
-        if (dof[rvc.sensor_perm] & DOF_VM_ROW) != 0 {
+        if (dof[t_slot] & DOF_VM_ROW) != 0 {
             fail_validation(
                 &mut state,
                 format!(
@@ -586,15 +629,16 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        dof[rvc.sensor_perm] |= DOF_VM_ROW;
+        dof[t_slot] |= DOF_VM_ROW;
 
-        let s_isl = buses.island_of_perm[rvc.sensor_perm];
+        let s_isl = island_of(t_slot);
         for m in &rvc.members {
-            if m.perm >= npq {
+            let m_slot = if subworld_mode { m.orig } else { m.perm };
+            if m_slot >= n_slots || (!subworld_mode && m.perm >= npq) {
                 fail_validation(
                     &mut state,
                     format!(
-                        "InvalidShareReactive: CoordinatedRvc actuator bus {} must be in PQ partition",
+                        "InvalidShareReactive: CoordinatedRvc actuator bus {} invalid for current partition",
                         m.orig
                     ),
                 );
@@ -613,7 +657,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if buses.island_of_perm[m.perm] != s_isl {
+            if island_of(m_slot) != s_isl {
                 fail_validation(
                     &mut state,
                     format!(
@@ -622,7 +666,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m.perm] & DOF_HARD_Q) != 0 {
+            if (dof[m_slot] & DOF_HARD_Q) != 0 {
                 fail_validation(
                     &mut state,
                     format!(
@@ -631,7 +675,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m.perm] & DOF_Q_COL) != 0 {
+            if (dof[m_slot] & DOF_Q_COL) != 0 {
                 fail_validation(
                     &mut state,
                     format!(
@@ -640,7 +684,27 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            dof[m.perm] |= DOF_Q_COL;
+            dof[m_slot] |= DOF_Q_COL;
+        }
+    }
+
+    // 5. In Constraint SubWorld mode, every synchronous island must have at least one angle reference (`DOF_VA_ROW`).
+    if let Some(t) = topo.as_ref() {
+        let mut island_has_va = vec![false; t.n_islands];
+        for (b, &bits) in dof.iter().enumerate() {
+            if (bits & DOF_VA_ROW) != 0 {
+                island_has_va[t.island_of_bus[b]] = true;
+            }
+        }
+        for (isl, &has_va) in island_has_va.iter().enumerate() {
+            if !has_va {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "MissingAngleReference: synchronous island {isl} has no PinVa or DistributedSlack"
+                    ),
+                );
+            }
         }
     }
 }
@@ -670,8 +734,8 @@ impl Plugin for SlackControlPlugin {
         }
         app.add_systems(SolverReset, slack_control_reset_system);
         app.add_systems(
-            SolverValidate,
-            sync_custom_border_reservations_system.after(gate_dof_ownership_and_bounds),
+            SolverCompile,
+            sync_custom_border_reservations_system.in_set(CompileSet::ReserveBorders),
         );
         app.add_systems(
             SolverPre,
@@ -725,15 +789,23 @@ fn sync_custom_border_reservations_system(
 
     let mut new_entries = Vec::new();
 
-    // 1. LocalActiveSlack (active bus perm < n_active)
+    // 1. LocalActiveSlack (only active buses `perm < n_active`; statically reduced Slacks need 0 border slots!)
     for (perm, mut react) in &mut q_lp {
+        if perm.0 >= n_active {
+            react.custom_slot = None;
+            continue;
+        }
         let id = new_entries.len();
         new_entries.push((vec![perm.0], vec![perm.0], Vec::new()));
         react.custom_slot = Some(id);
     }
 
-    // 2. LocalReactiveCtrl (PQ bus perm < npq)
+    // 2. LocalReactiveCtrl (only full-DOF buses `perm < npq`; statically reduced PV/Slacks use MeshedPvPlugin!)
     for (perm, mut react) in &mut q_lq {
+        if perm.0 >= npq {
+            react.custom_slot = None;
+            continue;
+        }
         let id = new_entries.len();
         let r = n_active + perm.0;
         new_entries.push((vec![r], vec![r], Vec::new()));
@@ -818,9 +890,13 @@ fn slack_pre_inject_system(
     q_rvc: Query<(&CoordinatedRvc, &CoordValue), Without<DistributedSlack>>,
 ) {
     let n_active = grid.n_active();
+    let npq = grid.npq;
     let iter = state.iter;
 
     for (perm, act, react) in &q_lp {
+        if perm.0 >= n_active {
+            continue; // statically reduced into J_0's Slack partition
+        }
         let enforce = act.enforce_limits && iter >= 1;
         let p_inj = if enforce {
             (act.base_pu + react.value).clamp(act.min_pu, act.max_pu)
@@ -835,6 +911,9 @@ fn slack_pre_inject_system(
     }
 
     for (perm, act, react) in &q_lq {
+        if perm.0 >= npq {
+            continue; // statically reduced into J_0's PV/Slack partition
+        }
         let enforce = act.enforce_limits && iter >= 1;
         let q_inj = if enforce {
             (act.base_pu + react.value).clamp(act.min_pu, act.max_pu)
@@ -916,9 +995,25 @@ fn slack_emit_borders_system(
     let alpha_load = state.loading_alpha;
     let mut extra = 0.0_f64;
 
-    // 1. LocalActiveSlack (2nd / 3rd fixed-angle Slack on perm < n_active)
+    // 1. LocalActiveSlack (active buses emit border; statically reduced Slacks refresh exact reaction power)
     for (perm, pin, act, mut react) in &mut q_lp {
         let p = perm.0;
+        if p >= n_active {
+            react.border_handle = None;
+            let p_gen = state.s_calc_total[p].re - grid.effective_s_inj(p, alpha_load).re;
+            react.value = p_gen - act.base_pu;
+            if act.enforce_limits && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7) {
+                if iter >= 2 {
+                    state.last_error = Some(format!(
+                        "ActivePowerExhausted: sole bounded Slack on island {} exceeded P_lim ({p_gen:.4} not in [{:.4}, {:.4}])",
+                        buses.island_of_perm[p], act.min_pu, act.max_pu
+                    ));
+                    return;
+                }
+                state.force_continue = true;
+            }
+            continue;
+        }
         if act.enforce_limits && iter == 0 {
             state.force_continue = true;
         }
@@ -951,9 +1046,15 @@ fn slack_emit_borders_system(
         extra = extra.max(port.phi.abs());
     }
 
-    // 2. LocalReactiveCtrl (arbitrary PQ bus voltage pin on perm < npq)
+    // 2. LocalReactiveCtrl (full-DOF buses emit border; statically reduced PV/Slacks refresh exact reaction Q)
     for (perm, pin, act, mut react) in &mut q_lq {
         let p = perm.0;
+        if p >= npq {
+            react.border_handle = None;
+            let q_gen = state.s_calc_total[p].im - grid.effective_s_inj(p, alpha_load).im;
+            react.value = q_gen - act.base_pu;
+            continue;
+        }
         if act.enforce_limits && iter == 0 {
             state.force_continue = true;
         }
@@ -1235,10 +1336,29 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
     }
 
     /// Spawn a standalone [`DistributedSlack`] augmented-node entity (`1 row + 1 col`), touching
-    /// ZERO components on any Bus entity.
+    /// ZERO components on any Bus entity (defaults `target_va_rad` to the reference bus's initial angle).
     pub fn spawn_distributed_slack(
         &mut self,
         ref_orig_bus: usize,
+        members: &[(usize, f64, f64, f64, f64)],
+        enforce_limits: bool,
+    ) -> Entity {
+        let default_va = self
+            .bus_entity(ref_orig_bus)
+            .and_then(|e| self.world().get::<BusNodalBase>(e))
+            .map(|b| b.v_init.arg())
+            .unwrap_or_else(|| {
+                let p = self.bus_perm(ref_orig_bus).expect("valid ref bus");
+                self.grid().v_init[p].arg()
+            });
+        self.spawn_distributed_slack_with_angle(ref_orig_bus, default_va, members, enforce_limits)
+    }
+
+    /// Spawn a standalone [`DistributedSlack`] augmented-node entity with an explicit reference angle.
+    pub fn spawn_distributed_slack_with_angle(
+        &mut self,
+        ref_orig_bus: usize,
+        target_va_rad: f64,
         members: &[(usize, f64, f64, f64, f64)],
         enforce_limits: bool,
     ) -> Entity {
@@ -1263,6 +1383,7 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
                 DistributedSlack {
                     sensor_perm: ref_perm,
                     sensor_orig: ref_orig_bus,
+                    target_va_rad,
                     enforce_limits,
                     members: parsed,
                 },
