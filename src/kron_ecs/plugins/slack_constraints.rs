@@ -30,6 +30,7 @@ use super::{
             HostGrid, HostState, PortStampEntry, PortStampTable, PostSet, PreSet, SolveMode,
             SolverCompile, SolverPost, SolverPre, SolverReset, SolverValidate, ValidateSet,
         },
+        global_native::is_native_global,
         host::KronHost,
     },
     ConstraintSchedulePlugin, DynamicBusPlugin, DynamicBusTable, MeshedPvPlugin, MeshedPvSpec,
@@ -796,18 +797,26 @@ impl Plugin for SlackControlPlugin {
         app.add_systems(SolverReset, slack_control_reset_system);
         app.add_systems(
             SolverCompile,
-            reserve_slack_and_coord_borders_system.in_set(CompileSet::ReserveBorders),
+            reserve_slack_and_coord_borders_system
+                .in_set(CompileSet::ReserveBorders)
+                .run_if(not(is_native_global)),
         );
         app.add_systems(
             SolverPre,
             (
-                slack_pre_inject_system.in_set(PreSet::Condense1Port),
-                slack_emit_borders_system.in_set(PreSet::EmitBorders),
+                slack_pre_inject_system
+                    .in_set(PreSet::Condense1Port)
+                    .run_if(not(is_native_global)),
+                slack_emit_borders_system
+                    .in_set(PreSet::EmitBorders)
+                    .run_if(not(is_native_global)),
             ),
         );
         app.add_systems(
             SolverPost,
-            slack_post_update_system.in_set(PostSet::ApplyUpdates),
+            slack_post_update_system
+                .in_set(PostSet::ApplyUpdates)
+                .run_if(not(is_native_global)),
         );
     }
 }

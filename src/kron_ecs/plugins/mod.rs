@@ -83,6 +83,10 @@ pub fn host_bus_increment(
     s: usize,
 ) -> (f64, f64) {
     let n_active = grid.n_active();
+    if grid.is_dynamic_bus(s) && state.dx_dyn.len() == 2 * grid.n_dyn {
+        let d = s - grid.n_static_buses();
+        return (state.dx_dyn[2 * d], state.dx_dyn[2 * d + 1]);
+    }
     if s >= n_active {
         let mut dva = 0.0;
         let mut dvm = border.vm_border_of(s).map_or(0.0, |b_idx| state.du[b_idx]);
@@ -144,6 +148,11 @@ fn host_positivity_guard_system(
     let mut damp = state.damping;
     for i in 0..npq {
         damp = tighten_vm_damping(damp, state.v_m[i], state.dx_0[n_active + i], 0.1, None);
+    }
+    let n_static = grid.n_static_buses();
+    for d in 0..grid.n_dyn {
+        let g = n_static + d;
+        damp = tighten_vm_damping(damp, state.v_m[g], state.dx_dyn[2 * d + 1], 0.1, None);
     }
     for (b_idx, port) in border.ports().iter().enumerate() {
         if let Some(s) = port.host_pv_bus.or(port.dynamic_vm_bus) {

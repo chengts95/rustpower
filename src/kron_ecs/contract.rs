@@ -321,9 +321,13 @@ pub struct HostState {
     pub dx_0: Vec<f64>,
     /// Solved outward Schur border increment `du` (length `BorderTable::len()`).
     pub du: Vec<f64>,
+    /// Solved dynamic-bus voltage increments `[d_va_0, d_vm_0, ...]` (length `2 * grid.n_dyn`, Native Global).
+    pub dx_dyn: Vec<f64>,
     /// Explicit scalar state vector `z[0..n_aux]` for external augmented entities (`perm - n_host`),
     /// updated directly by the linear solver kernel alongside bus voltages `v`.
     pub z: Vec<f64>,
+    /// Solved increment `dz[0..n_aux]` for external augmented entities (Native Global).
+    pub dz: Vec<f64>,
     /// Continuation loading multiplier (`1.0` for standard power flow).
     pub loading_alpha: f64,
     /// Continuation loading increment `d_alpha` for the current corrector step (`0.0` in ordinary PF).
@@ -370,7 +374,9 @@ impl HostState {
             f0: vec![0.0; n_state],
             dx_0: vec![0.0; n_state],
             du: Vec::new(),
+            dx_dyn: vec![0.0; 2 * grid.n_dyn],
             z: vec![0.0; grid.n_aux],
+            dz: vec![0.0; grid.n_aux],
             loading_alpha: 1.0,
             d_alpha: 0.0,
             mode: SolveMode::Newton,
@@ -409,8 +415,12 @@ impl HostState {
         self.f0.fill(0.0);
         self.dx_0.fill(0.0);
         self.du.clear();
+        self.dx_dyn.resize(2 * grid.n_dyn, 0.0);
+        self.dx_dyn.fill(0.0);
         self.z.resize(grid.n_aux, 0.0);
         self.z.fill(0.0);
+        self.dz.resize(grid.n_aux, 0.0);
+        self.dz.fill(0.0);
         self.d_alpha = 0.0;
         self.damping = 1.0;
         self.max_mismatch = f64::INFINITY;

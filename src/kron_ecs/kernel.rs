@@ -705,7 +705,26 @@ pub fn host_voltage_post_update_system(
             s.v[i] = Complex64::new(new_vm * cos, new_vm * sin);
         }
     }
-    // Dynamic augmented buses (`g >= n_active`) whose `(va, vm)` DOFs live in the Global Augmented Region.
+    // Native Global: contiguous dynamic buses (`n_static_buses .. n_host`) & external aux states `z[0..n_aux]`.
+    let n_static = grid.n_static_buses();
+    if grid.n_dyn > 0 && s.dx_dyn.len() == 2 * grid.n_dyn {
+        for d in 0..grid.n_dyn {
+            let g = n_static + d;
+            let va = s.v_a[g] + damp * s.dx_dyn[2 * d];
+            let vm = (s.v_m[g] + damp * s.dx_dyn[2 * d + 1]).max(1e-4);
+            s.v_a[g] = va;
+            s.v_m[g] = vm;
+            s.inv_vmag[g] = 1.0 / vm;
+            let (sin, cos) = va.sin_cos();
+            s.v[g] = Complex64::new(vm * cos, vm * sin);
+        }
+    }
+    if grid.n_aux > 0 && s.dz.len() == grid.n_aux && s.z.len() == grid.n_aux {
+        for a in 0..grid.n_aux {
+            s.z[a] += damp * s.dz[a];
+        }
+    }
+    // Legacy border-routed dynamic buses (removed in Stage C once Native Global is verified).
     for (b_idx, port) in border.ports().iter().enumerate() {
         if let Some(g) = port.dynamic_va_bus {
             let va = s.v_a[g] + damp * s.du[b_idx];

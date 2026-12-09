@@ -69,6 +69,18 @@ fn solve_pair_and_assert_parity(
         "{label} Global failed (iter={}, mis={:.3e}): {:?}",
         rg.iterations, rg.max_mismatch, rg.error
     );
+    assert!(
+        global.world().resource::<BorderTable>().is_empty(),
+        "{label}: Native Global must NEVER route through BorderTable!"
+    );
+    assert!(
+        global
+            .world()
+            .resource::<CustomBorderRegistry>()
+            .entries
+            .is_empty(),
+        "{label}: Native Global must NEVER reserve CustomBorderRegistry slots!"
+    );
 
     let dv = max_v_diff(&rs.v_orig, &rg.v_orig);
     assert!(

@@ -21,9 +21,10 @@ use super::{
     super::{
         contract::{
             BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, DofOwnershipTable,
-            HostGrid, HostState, PortStamp, PostSet, PowerPort, PreSet, SolveMode, SolverCompile,
-            SolverPost, SolverPre, SolverReset, SolverValidate, ValidateSet,
+            HostGrid, HostState, PermIdx, PortStamp, PostSet, PowerPort, PreSet, SolveMode,
+            SolverCompile, SolverPost, SolverPre, SolverReset, SolverValidate, ValidateSet,
         },
+        global_native::is_native_global,
         math::classify_scalar_rvc,
     },
     HostOrigBus, PiecewiseDroop, host_bus_increment,
@@ -376,11 +377,12 @@ pub fn validate_vsc_configuration(world: &mut World) -> Result<(), VscConflictEr
                 return Err(VscConflictError::PccVoltageOnStiffHostBus { entity, bus });
             }
             if let Some(prev) = stiff_vm_owner[bus] {
-                return Err(VscConflictError::ConflictingPccVoltageLock {
-                    bus,
-                    first: prev,
-                    second: entity,
-                });
+                let (first, second) = if prev.index() <= entity.index() {
+                    (prev, entity)
+                } else {
+                    (entity, prev)
+                };
+                return Err(VscConflictError::ConflictingPccVoltageLock { bus, first, second });
             }
             stiff_vm_owner[bus] = Some(entity);
         }
@@ -1126,23 +1128,35 @@ fn vsc_post_update_system(
     grid: Res<HostGrid>,
     border: Res<BorderTable>,
     state: Res<HostState>,
-    mut q: Query<(&PowerPort, &VscConverter, &VscControl, &mut VscState)>,
+    mut q: Query<(
+        Option<&PermIdx>,
+        &PowerPort,
+        &VscConverter,
+        &VscControl,
+        &mut VscState,
+    )>,
 ) {
     if state.mode != SolveMode::Newton || state.last_error.is_some() {
         return;
     }
     let damp = state.damping;
 
-    for (port, conv, ctrl, mut st) in &mut q {
+    for (perm_idx, port, conv, ctrl, mut st) in &mut q {
         if !conv.in_service {
             continue;
         }
         let mut d_lam = 0.0;
-        if matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. })
-            && let Some(h) = st.border_handle
-        {
-            d_lam = state.du[h.0];
-            st.lambda_q += damp * d_lam;
+        if matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. }) {
+            if let Some(h) = st.border_handle {
+                d_lam = state.du[h.0];
+                st.lambda_q += damp * d_lam;
+            } else if let Some(p) = perm_idx
+                && grid.is_aux_perm(p.0)
+                && state.dz.len() == grid.n_aux
+            {
+                d_lam = state.dz[p.0 - grid.n_host];
+                st.lambda_q += damp * d_lam;
+            }
         }
 
         if *condense_mode == VscCondenseMode::NewtonSchur {
@@ -1245,13 +1259,17 @@ impl Plugin for VscPlugin {
         );
         app.add_systems(
             SolverCompile,
-            vsc_reserve_pcc_borders_system.in_set(CompileSet::ReserveBorders),
+            vsc_reserve_pcc_borders_system
+                .in_set(CompileSet::ReserveBorders)
+                .run_if(not(is_native_global)),
         );
         app.add_systems(
             SolverPre,
             (
                 vsc_eval_system.in_set(PreSet::EvalDevices),
-                vsc_emit_pcc_border_system.in_set(PreSet::EmitBorders),
+                vsc_emit_pcc_border_system
+                    .in_set(PreSet::EmitBorders)
+                    .run_if(not(is_native_global)),
             ),
         );
         app.add_systems(

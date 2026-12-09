@@ -15,11 +15,15 @@ use crate::basic::jacobian_operator::JacobianBlock;
 use crate::basic::solver::{DefaultSolver, Solve};
 use crate::qlim::model::PreparedRemoteGroup;
 
+use super::global_native::{
+    NativeGlobalWorkspace, is_native_global, native_global_eval_system,
+    native_global_static_injections_system, native_global_update_system,
+};
 use super::kernel::assemble_host_jacobian_into;
 use super::{
     BorderTable, CpfBorderState, CustomBorderRegistry, CustomBorderReservation, HostGrid,
-    HostState, MatrixWorkspace, MeshedPvSpec, PoiRvcStarSpec, PortStampTable, RemoteRvcSpec,
-    RemoteRvcState, SolveMode, SolverUpdate, VirtualPowerPlantMesh,
+    HostState, MatrixWorkspace, MeshedPvSpec, PoiRvcStarSpec, PortStampTable, PreSet,
+    RemoteRvcSpec, RemoteRvcState, SolveMode, SolverPre, SolverUpdate, VirtualPowerPlantMesh,
 };
 
 #[derive(Clone, Debug)]
@@ -584,10 +588,28 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for GlobalAugmentedMatri
             "GlobalAugmentedMatrixPlugin requires an initialized KronHostBuilder"
         );
         app.insert_resource(GlobalAssemblyWorkspace::default());
+        app.insert_resource(NativeGlobalWorkspace::default());
+        app.add_systems(
+            SolverPre,
+            (
+                native_global_static_injections_system
+                    .in_set(PreSet::Condense1Port)
+                    .run_if(is_native_global),
+                native_global_eval_system
+                    .in_set(PreSet::EmitDynamicBuses)
+                    .run_if(is_native_global),
+            ),
+        );
         app.world_mut()
             .resource_mut::<Schedules>()
             .insert(Schedule::new(SolverUpdate));
-        app.add_systems(SolverUpdate, global_augmented_matrix_update_system::<S>);
+        app.add_systems(
+            SolverUpdate,
+            (
+                native_global_update_system::<S>.run_if(is_native_global),
+                global_augmented_matrix_update_system::<S>.run_if(not(is_native_global)),
+            ),
+        );
     }
 }
 

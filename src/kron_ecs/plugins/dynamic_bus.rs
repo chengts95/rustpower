@@ -22,6 +22,7 @@ use super::{
             BorderTable, CompileSet, CustomBorderRegistry, HostGrid, HostState, PortStampTable,
             PreSet, SolverCompile, SolverPre, SolverReset,
         },
+        global_native::is_native_global,
     },
     HostBusEntities, HostBusIndex, LocalActiveSlack, LocalPReaction, LocalQReaction,
     LocalReactiveCtrl, PinVa, PinVm, QlimControlConfig,
@@ -145,13 +146,19 @@ impl Plugin for DynamicBusPlugin {
         app.add_systems(SolverReset, dynamic_bus_reset_system);
         app.add_systems(
             SolverCompile,
-            reserve_dynamic_bus_slots_system.in_set(CompileSet::ReserveDynamicBuses),
+            reserve_dynamic_bus_slots_system
+                .in_set(CompileSet::ReserveDynamicBuses)
+                .run_if(not(is_native_global)),
         );
         app.add_systems(
             SolverPre,
             (
-                register_dynamic_bus_borders_system.in_set(PreSet::RegisterVmBorders),
-                emit_dynamic_bus_borders_system.in_set(PreSet::EmitDynamicBuses),
+                register_dynamic_bus_borders_system
+                    .in_set(PreSet::RegisterVmBorders)
+                    .run_if(not(is_native_global)),
+                emit_dynamic_bus_borders_system
+                    .in_set(PreSet::EmitDynamicBuses)
+                    .run_if(not(is_native_global)),
             ),
         );
     }

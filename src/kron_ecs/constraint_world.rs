@@ -47,6 +47,7 @@ use super::{
     contract::*,
     extract::ensure_prepared_powerflow_mat,
     global::GlobalAssemblyWorkspace,
+    global_native::NativeGlobalWorkspace,
     host::{KronHost, KronHostBuilder},
     kernel::MatrixWorkspace,
     plugins::*,
@@ -950,6 +951,9 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     world.insert_resource(PortStampTable::new(n_bus));
     world.insert_resource(BorderTable::new(n_bus));
     world.resource_mut::<CustomBorderRegistry>().dirty = true;
+    if let Some(mut native) = world.get_resource_mut::<NativeGlobalWorkspace>() {
+        native.invalidate();
+    }
     world.resource_mut::<ConstraintTopology>().last_fingerprint = Some(fp);
 }
 
