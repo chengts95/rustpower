@@ -17,9 +17,9 @@ use crate::qlim::model::PreparedRemoteGroup;
 
 use super::kernel::assemble_host_jacobian_into;
 use super::{
-    BorderTable, CpfBorderState, HostGrid, HostState, MatrixWorkspace, MeshedPvSpec,
-    PoiRvcStarSpec, PortStampTable, RemoteRvcSpec, RemoteRvcState, SolveMode, SolverUpdate,
-    VirtualPowerPlantMesh,
+    BorderTable, CpfBorderState, CustomBorderRegistry, CustomBorderReservation, HostGrid,
+    HostState, MatrixWorkspace, MeshedPvSpec, PoiRvcStarSpec, PortStampTable, RemoteRvcSpec,
+    RemoteRvcState, SolveMode, SolverUpdate, VirtualPowerPlantMesh,
 };
 
 #[derive(Clone, Debug)]
@@ -27,6 +27,7 @@ struct FixedPortLayout {
     host_buses: Vec<usize>,
     host_slots: Vec<usize>,
     remote_slots: Vec<usize>,
+    custom_slots: Vec<usize>,
     cpf_slot: Option<usize>,
     len: usize,
 }
@@ -36,6 +37,7 @@ impl FixedPortLayout {
         n_host: usize,
         mut host_buses: Vec<usize>,
         mut remote_ids: Vec<usize>,
+        custom_count: usize,
         has_cpf: bool,
     ) -> Self {
         host_buses.sort_unstable();
@@ -52,12 +54,15 @@ impl FixedPortLayout {
         for (offset, &id) in remote_ids.iter().enumerate() {
             remote_slots[id] = remote_offset + offset;
         }
-        let cpf_slot = has_cpf.then_some(remote_offset + remote_ids.len());
-        let len = remote_offset + remote_ids.len() + usize::from(has_cpf);
+        let custom_offset = remote_offset + remote_ids.len();
+        let custom_slots: Vec<usize> = (0..custom_count).map(|i| custom_offset + i).collect();
+        let cpf_slot = has_cpf.then_some(custom_offset + custom_count);
+        let len = custom_offset + custom_count + usize::from(has_cpf);
         Self {
             host_buses,
             host_slots,
             remote_slots,
+            custom_slots,
             cpf_slot,
             len,
         }
@@ -126,11 +131,18 @@ impl GlobalAssemblyWorkspace {
         grid: &HostGrid,
         host_buses: Vec<usize>,
         remote_groups: &[(usize, &PreparedRemoteGroup)],
+        custom_ports: &[CustomBorderReservation],
         has_cpf: bool,
         ws: &mut MatrixWorkspace<S>,
     ) {
         let remote_ids = remote_groups.iter().map(|&(id, _)| id).collect();
-        let layout = FixedPortLayout::new(grid.n_host, host_buses, remote_ids, has_cpf);
+        let layout = FixedPortLayout::new(
+            grid.n_host,
+            host_buses,
+            remote_ids,
+            custom_ports.len(),
+            has_cpf,
+        );
         let n0 = grid.n_state();
         let k = layout.len;
         let n = n0 + k;
@@ -156,6 +168,11 @@ impl GlobalAssemblyWorkspace {
                     if other != usize::MAX {
                         border_cols[other].push(n0 + slot);
                     }
+                } else {
+                    let other = layout.host_slots[i];
+                    if other != usize::MAX {
+                        border_cols[other].push(n0 + slot);
+                    }
                 }
             }
             if let Some(cpf) = layout.cpf_slot {
@@ -173,8 +190,27 @@ impl GlobalAssemblyWorkspace {
             let target = group.target_perm_bus;
             if target < grid.npq {
                 w_by_col[n_active + target].push(n0 + slot);
-            } else if target < n_active && layout.host_slots[target] != usize::MAX {
+            } else if target < grid.n_host && layout.host_slots[target] != usize::MAX {
                 border_cols[layout.host_slots[target]].push(n0 + slot);
+            }
+        }
+
+        for res in custom_ports {
+            let slot = layout.custom_slots[res.slot_id];
+            for &r in &res.u_rows {
+                if r < n0 {
+                    border_cols[slot].push(r);
+                }
+            }
+            for &c in &res.w_cols {
+                if c < n0 {
+                    w_by_col[c].push(n0 + slot);
+                }
+            }
+            for &vm_bus in &res.c_vm_buses {
+                if vm_bus < grid.n_host && layout.host_slots[vm_bus] != usize::MAX {
+                    border_cols[layout.host_slots[vm_bus]].push(n0 + slot);
+                }
             }
         }
 
@@ -276,6 +312,12 @@ impl GlobalAssemblyWorkspace {
                 let fixed = layout.host_slots[bus];
                 if fixed == usize::MAX {
                     return Err(format!("host PV port {bus} was not reserved"));
+                }
+                self.active_to_fixed[active] = fixed;
+            } else if let Some(cid) = port.custom_slot {
+                let fixed = layout.custom_slots.get(cid).copied().unwrap_or(usize::MAX);
+                if fixed == usize::MAX {
+                    return Err(format!("custom border port {cid} was not reserved"));
                 }
                 self.active_to_fixed[active] = fixed;
             }
@@ -410,6 +452,7 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
     grid: Res<HostGrid>,
     ports: Res<PortStampTable>,
     border: Res<BorderTable>,
+    mut custom_reg: ResMut<CustomBorderRegistry>,
     vpps: Query<&VirtualPowerPlantMesh<S>>,
     poi: Query<&PoiRvcStarSpec>,
     meshed: Query<&MeshedPvSpec>,
@@ -432,7 +475,7 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
 
     let t_asm = Instant::now();
     let n0 = grid.n_state();
-    if global.layout.is_none() {
+    if global.layout.is_none() || custom_reg.dirty {
         let host_buses = poi
             .iter()
             .map(|spec| spec.host_perm_s)
@@ -442,7 +485,15 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
             .iter()
             .map(|(spec, _)| (spec.rvc_group_idx, &spec.group))
             .collect();
-        global.rebuild(&grid, host_buses, &remote_groups, cpf.is_some(), &mut ws);
+        global.rebuild(
+            &grid,
+            host_buses,
+            &remote_groups,
+            &custom_reg.entries,
+            cpf.is_some(),
+            &mut ws,
+        );
+        custom_reg.dirty = false;
     }
     if let Err(err) = global.map_active_ports(&border, &remote, cpf.as_deref()) {
         state.last_error = Some(err);

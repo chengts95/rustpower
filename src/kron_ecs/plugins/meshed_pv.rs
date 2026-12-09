@@ -24,11 +24,19 @@ use super::{
     condense_terminal_unit, stamp_delta,
 };
 
-/// Immutable spec component for one meshed host PV bus (`perm_bus in npq..n_active`).
+/// Immutable spec component for one meshed host PV or Slack bus (`perm_bus >= npq`).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct MeshedPvSpec {
     pub(crate) local: LocalPvSpec,
     pub bus_entity: Option<Entity>,
+}
+
+impl MeshedPvSpec {
+    /// Construct a [`MeshedPvSpec`] for a host PV or Slack bus (enables bidirectional `Q_lim`
+    /// including `Vtheta <-> Qtheta` on Slack buses without modifying `J_0`).
+    pub(crate) fn new(local: LocalPvSpec, bus_entity: Option<Entity>) -> Self {
+        Self { local, bus_entity }
+    }
 }
 
 /// Mutable state component for one [`MeshedPvSpec`] entity.
@@ -62,11 +70,20 @@ pub fn emit_host_pv_border_pure(
     phi: f64,
 ) {
     let start = grid.y_host.col_offsets()[g_perm];
+    let end = grid.y_host.col_offsets()[g_perm + 1];
+    let col_len = end - start;
     let ri = grid.y_host.row_indices();
     let y = grid.y_host.values();
     let n_active = grid.n_active();
-    let pq = grid.j_pat.pq_ends[g_perm];
-    let active = grid.j_pat.active_ends[g_perm];
+    let (pq, active) = if g_perm < n_active {
+        (grid.j_pat.pq_ends[g_perm], grid.j_pat.active_ends[g_perm])
+    } else {
+        let col_rows = &ri[start..end];
+        (
+            col_rows.partition_point(|&i| i < grid.npq),
+            col_rows.partition_point(|&i| i < n_active),
+        )
+    };
 
     let ek = state.v[g_perm].re;
     let fk_pos = state.v[g_perm].im;
@@ -127,6 +144,21 @@ pub fn emit_host_pv_border_pure(
 
         let b_col = perm_to_vm[i];
         if b_col != usize::MAX {
+            let mut c_val = j11_w * state.inv_vmag[i];
+            if i == g_perm {
+                c_val += state.s_calc_grid[g_perm].im * inv_k + dj11;
+            }
+            port.c_row.push((b_col, c_val));
+        }
+    }
+    // Slack neighbors (including `i == g_perm` itself when a Slack bus clamps at Q_lim -> Qtheta!)
+    for t in active..col_len {
+        let p = start + t;
+        let i = ri[p];
+        let b_col = perm_to_vm[i];
+        if b_col != usize::MAX {
+            let vi = state.v[i];
+            let (j11_w, _) = row_q_pair(y[grid.mirror[p]], ek, fk_neg, vi);
             let mut c_val = j11_w * state.inv_vmag[i];
             if i == g_perm {
                 c_val += state.s_calc_grid[g_perm].im * inv_k + dj11;

@@ -10,6 +10,7 @@
 pub mod meshed_pv;
 pub mod poi_rvc;
 pub mod remote_rvc;
+pub mod slack_constraints;
 pub mod storage;
 pub mod terminal;
 pub mod vsc;
@@ -20,6 +21,12 @@ pub use poi_rvc::{
 };
 pub use remote_rvc::{
     RemoteRvcCommand, RemoteRvcCommandPipe, RemoteRvcPlugin, RemoteRvcSpec, RemoteRvcState,
+};
+pub use slack_constraints::{
+    ConstraintValidationPlugin, CoordP, CoordPAnchor, CoordQ, CoordQAnchor, CoordValue, HardFixedP,
+    HardFixedQ, HostBusEntities, HostBusIndex, HostIslandId, HostOrigBus, LocalActiveSlack,
+    LocalPReaction, LocalQReaction, LocalReactiveCtrl, PinVa, PinVm, ShareActive, ShareReactive,
+    SlackControlPlugin,
 };
 pub use storage::{
     InverterPriority, PiecewiseDroop, Storage, StorageEval, StorageLimitStatus, StoragePlugin,
@@ -93,7 +100,8 @@ pub fn host_bus_increment(
 ) -> (f64, f64) {
     let n_active = grid.n_active();
     if s >= n_active {
-        return (0.0, 0.0);
+        let dvm = border.vm_border_of(s).map_or(0.0, |b_idx| state.du[b_idx]);
+        return (0.0, dvm);
     }
     let dva = state.dx_0[s];
     let dvm = if s < grid.npq {
@@ -290,7 +298,9 @@ pub fn collect_bus_status(world: &mut World) -> Vec<BusQStatus> {
     {
         let mut q = world.query::<(&MeshedPvSpec, &MeshedPvState)>();
         for (spec, st) in q.iter(world) {
-            status[spec.local.orig_bus] = map_mode(st.mode);
+            if status[spec.local.orig_bus] != BusQStatus::Slack || st.mode != LocalPvMode::Pv {
+                status[spec.local.orig_bus] = map_mode(st.mode);
+            }
         }
     }
     {

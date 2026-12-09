@@ -26,6 +26,11 @@ pub const NO_PORT_ENTRY: u32 = u32::MAX;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SolverReset;
 
+/// Schedule Phase 0b (pre-solve validation): pure ECS `Query` conflict & DOF gatekeepers
+/// halt execution before the Newton loop starts by writing `HostState.last_error`.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverValidate;
+
 /// Schedule Phase 1: archetypes, constraint plugins, and nested VPP meshes read
 /// `HostGrid` + `HostState` and emit pure numeric contributions into
 /// [`PortStampTable`] and [`BorderTable`].
@@ -433,8 +438,54 @@ pub struct BorderPort {
     pub phi: f64,
     /// Loading-direction sensitivity `b_u[p]` for CPF / tangent mode.
     pub b_u: f64,
-    /// If this port controls `|V_g|` of a host PV bus `g_perm`, records `Some(g_perm)`.
+    /// If this port controls `|V_g|` of a host PV/Slack bus `g_perm`, records `Some(g_perm)`.
     pub host_pv_bus: Option<usize>,
+    /// Optional reservation slot ID for generic modular border plugins (used by `GlobalAugmentedMatrixPlugin`).
+    pub custom_slot: Option<usize>,
+}
+
+/// Sparsity reservation for one custom border port emitted by a modular plugin into [`BorderTable`].
+#[derive(Clone, Debug, Default)]
+pub struct CustomBorderReservation {
+    pub slot_id: usize,
+    /// Host equation rows (`0..n0`) touched by this port's column `U[:, slot]`.
+    pub u_rows: Vec<usize>,
+    /// Host state columns (`0..n0`) read by this port's row `W[slot, :]`.
+    pub w_cols: Vec<usize>,
+    /// Host PV/Slack bus indices whose `|V|` border ports this port's row `C[slot, :]` may read.
+    pub c_vm_buses: Vec<usize>,
+}
+
+/// Registry of modular custom border reservations so `GlobalAugmentedMatrixPlugin` can reserve
+/// fixed CSC slots for any plugin without hard-coding plugin types.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct CustomBorderRegistry {
+    pub entries: Vec<CustomBorderReservation>,
+    pub dirty: bool,
+}
+
+impl CustomBorderRegistry {
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.dirty = true;
+    }
+
+    pub fn push(
+        &mut self,
+        u_rows: Vec<usize>,
+        w_cols: Vec<usize>,
+        c_vm_buses: Vec<usize>,
+    ) -> usize {
+        let slot_id = self.entries.len();
+        self.entries.push(CustomBorderReservation {
+            slot_id,
+            u_rows,
+            w_cols,
+            c_vm_buses,
+        });
+        self.dirty = true;
+        slot_id
+    }
 }
 
 /// Channel B: Outward `k`-port On-Demand Wavefront Schur table.
@@ -470,6 +521,7 @@ impl BorderTable {
             p.c_row.clear();
             p.phi = 0.0;
             p.b_u = 0.0;
+            p.custom_slot = None;
         }
         self.active_len = 0;
     }
@@ -518,11 +570,20 @@ impl BorderTable {
         port.phi = 0.0;
         port.b_u = 0.0;
         port.host_pv_bus = host_pv_bus;
+        port.custom_slot = None;
         if let Some(g) = host_pv_bus {
             self.perm_to_vm_border[g] = idx;
         }
         self.active_len += 1;
         BorderHandle(idx)
+    }
+
+    /// Allocate one border port tagged with a plugin-reserved `custom_slot` for Global matrix mapping.
+    #[inline]
+    pub fn alloc_custom_port(&mut self, custom_slot: usize) -> BorderHandle {
+        let handle = self.alloc_port(None);
+        self.ports[handle.0].custom_slot = Some(custom_slot);
+        handle
     }
 
     /// O(1) lookup: returns the border port index controlling `|V_g|` for host PV bus `g_perm`, if active.

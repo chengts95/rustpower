@@ -28,8 +28,9 @@ use crate::basic::{
 
 use super::{
     contract::{
-        BorderTable, HostCommand, HostCommandPipe, HostEntityCatalog, HostGrid, HostSolveOptions,
-        HostState, HostTimings, PortStampTable, SolverPost, SolverPre, SolverReset, SolverUpdate,
+        BorderTable, CustomBorderRegistry, HostCommand, HostCommandPipe, HostEntityCatalog,
+        HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, SolverPost, SolverPre,
+        SolverReset, SolverUpdate, SolverValidate,
     },
     kernel::{
         HostMatrixPlugin, MatrixWorkspace, assemble_host_residual, compute_grid_power_and_inv_vmag,
@@ -148,6 +149,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
     pub fn new(grid: HostGrid, catalog: HostEntityCatalog) -> Self {
         let mut app = App::new();
         app.add_schedule(Schedule::new(SolverReset));
+        app.add_schedule(Schedule::new(SolverValidate));
         app.add_schedule(Schedule::new(SolverPre));
         app.add_schedule(Schedule::new(SolverUpdate));
         app.add_schedule(Schedule::new(SolverPost));
@@ -161,6 +163,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
         app.insert_resource(state);
         app.insert_resource(PortStampTable::new(n_host));
         app.insert_resource(BorderTable::new(n_host));
+        app.insert_resource(CustomBorderRegistry::default());
         app.insert_resource(HostCommandPipe::default());
         app.insert_resource(HostSolveOptions::default());
         app.insert_resource(ws);
@@ -364,6 +367,35 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             self.world.run_schedule(SolverReset);
         }
 
+        // Phase 0b: pure ECS Query validation gatekeepers (zero cost if no validation plugin installed).
+        self.world.resource_mut::<HostState>().last_error = None;
+        self.world.run_schedule(SolverValidate);
+        if let Some(val_err) = self.world.resource::<HostState>().last_error.clone() {
+            let grid = self.world.resource::<HostGrid>();
+            let state = self.world.resource::<HostState>();
+            let ws = self.world.resource::<MatrixWorkspace<S>>();
+            let mut v_orig = DVector::from_element(grid.n_orig_buses, Complex64::new(1.0, 0.0));
+            for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
+                if orig < v_orig.len() {
+                    v_orig[orig] = state.v[perm];
+                }
+            }
+            return HostSolveReport {
+                converged: false,
+                iterations: 0,
+                max_mismatch: f64::INFINITY,
+                v_host: state.v.clone(),
+                v_orig,
+                factorizations: ws.factorizations,
+                resolves: ws.resolves,
+                symbolic_builds: ws.symbolic_builds,
+                k_max: ws.k_max,
+                timings: ws.timings,
+                elapsed: started.elapsed(),
+                error: Some(val_err),
+            };
+        }
+
         let mut converged = false;
         let mut iterations = 0usize;
         let mut max_mismatch = f64::INFINITY;
@@ -372,6 +404,11 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         for iter in 0..opts.max_iter {
             self.prepare_iteration(iter);
             self.run_pre();
+            if let Some(pre_err) = self.world.resource::<HostState>().last_error.clone() {
+                error = Some(pre_err);
+                iterations = iter;
+                break;
+            }
             max_mismatch = self.assemble_residual();
 
             let force_continue = self.world.resource::<HostState>().force_continue;

@@ -693,6 +693,16 @@ pub fn host_voltage_post_update_system(
         let (sin, cos) = va.sin_cos();
         s.v[i] = Complex64::new(vm * cos, vm * sin);
     }
+    for i in n_active..grid.n_host {
+        let b_idx = perm_to_vm[i];
+        if b_idx != usize::MAX {
+            let new_vm = (s.v_m[i] + damp * s.du[b_idx]).max(1e-4);
+            s.v_m[i] = new_vm;
+            s.inv_vmag[i] = 1.0 / new_vm;
+            let (sin, cos) = s.v_a[i].sin_cos();
+            s.v[i] = Complex64::new(new_vm * cos, new_vm * sin);
+        }
+    }
 }
 
 /// Core matrix solver plugin installed automatically by [`super::host::KronHostBuilder`].
