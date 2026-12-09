@@ -67,13 +67,15 @@ fn solve_pair_and_assert_parity(
         "{label}: Schur vs Global voltage mismatch {dv:.3e}"
     );
     println!(
-        "[{label}] Schur(iter={}, k={}, npq={}, npv={}) vs Global(iter={}, k={}) -> max|dV|={dv:.3e}",
+        "[{label}] Schur(iter={}, k={}, npq={}, npv={}) vs Global-Dyn(iter={}, k={}, npq={}, npv={}) -> max|dV|={dv:.3e}",
         rs.iterations,
         rs.k_max,
         schur.grid().npq,
         schur.grid().npv,
         rg.iterations,
-        rg.k_max
+        rg.k_max,
+        global.grid().npq,
+        global.grid().npv,
     );
     (rs, rg)
 }
@@ -88,9 +90,17 @@ fn subworld_dataframe_parity_ieee39_and_ieee118() {
     let (rs39, rg39) = solve_pair_and_assert_parity("SubWorld-IEEE39", &mut schur39, &mut global39);
     assert_eq!(
         rs39.k_max, 0,
-        "baseline static pins must reduce into J0 (k=0)"
+        "Schur path must keep baseline static pins reduced in J0 (k=0)"
     );
-    assert_eq!(rg39.k_max, 0);
+    assert_eq!(
+        global39.grid().npv,
+        0,
+        "Global Dynamic path must put ALL generators into Augmented Region (npv=0)"
+    );
+    assert_eq!(
+        rg39.k_max, 20,
+        "IEEE 39 has 10 generator/Slack buses -> 20 augmented (va, vm) ports in Global"
+    );
     let dv39 = rs39
         .v_orig
         .iter()
@@ -258,10 +268,12 @@ fn subworld_multi_slack_static_dimension_reduction_zero_border() {
         host.pin_pq_voltage(22, base_rep.v_orig[22].norm());
     }
     let (rs, rg) = solve_pair_and_assert_parity("SubWorld-3Slack-Reduced", &mut schur, &mut global);
-    // All 3 unbounded fixed-angle Slacks + Bus 22 voltage pin reduced statically into J_0!
+    // Schur: all 3 unbounded fixed-angle Slacks + Bus 22 voltage pin reduced statically into J_0!
+    // Global Dynamic: npv == 0, all 13 controlled/generator buses live cleanly in Augmented Region!
     assert_eq!(rs.k_max, 0);
-    assert_eq!(rg.k_max, 0);
     assert_eq!(schur.grid().n_host - schur.grid().n_active(), 3);
+    assert_eq!(global.grid().npv, 0);
+    assert_eq!(rg.k_max, 26);
 
     let dv = max_v_diff(&rs.v_orig, &base_rep.v_orig);
     assert!(dv < 1e-11, "3-slack static reduction max|dV|={dv:.3e}");

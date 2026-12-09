@@ -212,6 +212,11 @@ impl GlobalAssemblyWorkspace {
                     border_cols[layout.host_slots[vm_bus]].push(n0 + slot);
                 }
             }
+            for &other_cid in &res.c_custom_cols {
+                if let Some(&other_slot) = layout.custom_slots.get(other_cid) {
+                    border_cols[other_slot].push(n0 + slot);
+                }
+            }
         }
 
         if let Some(cpf) = layout.cpf_slot {
@@ -508,7 +513,9 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
             base: 0,
             prefix: 0,
         };
-        assemble_host_jacobian_into(&grid, &ports, &state, block, j_values);
+        if n0 > 0 {
+            assemble_host_jacobian_into(&grid, &ports, &state, block, j_values);
+        }
         if let Err(err) = global.scatter_borders(&border, j_values) {
             state.last_error = Some(err);
             return;

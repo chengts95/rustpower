@@ -135,7 +135,7 @@ fn host_positivity_guard_system(
         damp = tighten_vm_damping(damp, state.v_m[i], state.dx_0[n_active + i], 0.1, None);
     }
     for (b_idx, port) in border.ports().iter().enumerate() {
-        if let Some(s) = port.host_pv_bus {
+        if let Some(s) = port.host_pv_bus.or(port.dynamic_vm_bus) {
             damp = tighten_vm_damping(damp, state.v_m[s], state.du[b_idx], 0.1, None);
         }
     }
@@ -277,6 +277,25 @@ pub fn collect_bus_status(world: &mut World) -> Vec<BusQStatus> {
         LocalPvMode::QMax => BusQStatus::QMax,
         LocalPvMode::QMin => BusQStatus::QMin,
     };
+    {
+        let mut q = world.query::<(
+            &HostOrigBus,
+            &super::constraint_world::DynamicAugmentedBus,
+            Option<&PinVa>,
+        )>();
+        for (orig, db, pin_va) in q.iter(world) {
+            if orig.0 < n_orig {
+                status[orig.0] = match db.q_mode {
+                    Some(LocalPvMode::QMax) => BusQStatus::QMax,
+                    Some(LocalPvMode::QMin) => BusQStatus::QMin,
+                    Some(LocalPvMode::Pv) if pin_va.is_some() => BusQStatus::Slack,
+                    Some(LocalPvMode::Pv) => BusQStatus::Pv,
+                    None if pin_va.is_some() => BusQStatus::Slack,
+                    None => BusQStatus::Pq,
+                };
+            }
+        }
+    }
     {
         let mut q = world.query::<(&MeshedPvSpec, &MeshedPvState)>();
         for (spec, st) in q.iter(world) {

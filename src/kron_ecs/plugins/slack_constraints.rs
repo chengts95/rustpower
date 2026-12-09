@@ -22,11 +22,11 @@ use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use num_complex::Complex64;
 
-use crate::qlim::model::LocalPvSpec;
+use crate::qlim::{kernels::LocalPvMode, model::LocalPvSpec};
 
 use super::{
     super::{
-        constraint_world::{BusNodalBase, ConstraintTopology},
+        constraint_world::{BusNodalBase, ConstraintTopology, DynamicAugmentedBus},
         contract::{
             BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, HostGrid, HostState,
             PortStampEntry, PortStampTable, PostSet, PreSet, SolveMode, SolverCompile, SolverPost,
@@ -755,6 +755,7 @@ fn slack_control_reset_system(
     mut q_lp: Query<&mut LocalPReaction>,
     mut q_lq: Query<&mut LocalQReaction>,
     mut q_cv: Query<&mut CoordValue>,
+    mut q_dyn: Query<&mut DynamicAugmentedBus>,
 ) {
     for mut r in &mut q_lp {
         r.value = 0.0;
@@ -768,6 +769,11 @@ fn slack_control_reset_system(
         c.value = 0.0;
         c.border_handle = None;
     }
+    for mut d in &mut q_dyn {
+        d.va_border_handle = None;
+        d.vm_border_handle = None;
+        d.q_mode = None;
+    }
 }
 
 /// Reserve fixed CSC slots in `CustomBorderRegistry` for `GlobalAugmentedMatrixPlugin`.
@@ -776,44 +782,154 @@ fn sync_custom_border_reservations_system(
     grid: Res<HostGrid>,
     state: Res<HostState>,
     mut reg: ResMut<CustomBorderRegistry>,
-    mut q_lp: Query<(&HostBusIndex, &mut LocalPReaction), (With<PinVa>, With<LocalActiveSlack>)>,
-    mut q_lq: Query<(&HostBusIndex, &mut LocalQReaction), (With<PinVm>, With<LocalReactiveCtrl>)>,
+    mut q_dyn: Query<(&HostBusIndex, &mut DynamicAugmentedBus)>,
+    mut q_lp: Query<
+        (&HostBusIndex, &mut LocalPReaction),
+        (
+            With<PinVa>,
+            With<LocalActiveSlack>,
+            Without<DynamicAugmentedBus>,
+        ),
+    >,
+    mut q_lq: Query<
+        (&HostBusIndex, &mut LocalQReaction),
+        (
+            With<PinVm>,
+            With<LocalReactiveCtrl>,
+            Without<DynamicAugmentedBus>,
+        ),
+    >,
     mut q_ds: Query<(&DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
 ) {
     if state.last_error.is_some() {
         return;
     }
+    let n_host = grid.n_host;
     let n_active = grid.n_active();
     let npq = grid.npq;
 
-    let mut new_entries = Vec::new();
+    // Pass 1: assign deterministic custom slot IDs first so cross-slot `c_custom_cols` are known.
+    let mut perm_to_va_slot = vec![usize::MAX; n_host];
+    let mut perm_to_vm_slot = vec![usize::MAX; n_host];
+    let mut next_id = 0usize;
 
-    // 1. LocalActiveSlack (only active buses `perm < n_active`; statically reduced Slacks need 0 border slots!)
+    let mut dyn_buses: Vec<(usize, usize, usize)> = Vec::new();
+    for (perm, mut db) in &mut q_dyn {
+        let g = perm.0;
+        if g < n_active || g >= n_host {
+            db.va_custom_slot = None;
+            db.vm_custom_slot = None;
+            continue;
+        }
+        let va_id = next_id;
+        let vm_id = next_id + 1;
+        next_id += 2;
+        db.va_custom_slot = Some(va_id);
+        db.vm_custom_slot = Some(vm_id);
+        perm_to_va_slot[g] = va_id;
+        perm_to_vm_slot[g] = vm_id;
+        dyn_buses.push((g, va_id, vm_id));
+    }
+
+    let mut lp_slots: Vec<(usize, usize)> = Vec::new();
     for (perm, mut react) in &mut q_lp {
         if perm.0 >= n_active {
             react.custom_slot = None;
             continue;
         }
-        let id = new_entries.len();
-        new_entries.push((vec![perm.0], vec![perm.0], Vec::new()));
+        let id = next_id;
+        next_id += 1;
         react.custom_slot = Some(id);
+        lp_slots.push((perm.0, id));
     }
 
-    // 2. LocalReactiveCtrl (only full-DOF buses `perm < npq`; statically reduced PV/Slacks use MeshedPvPlugin!)
+    let mut lq_slots: Vec<(usize, usize)> = Vec::new();
     for (perm, mut react) in &mut q_lq {
         if perm.0 >= npq {
             react.custom_slot = None;
             continue;
         }
-        let id = new_entries.len();
-        let r = n_active + perm.0;
-        new_entries.push((vec![r], vec![r], Vec::new()));
+        let id = next_id;
+        next_id += 1;
         react.custom_slot = Some(id);
+        lq_slots.push((perm.0, id));
     }
 
-    // 3. External Augmented Node: DistributedSlack
+    let mut ds_member_to_slot = vec![usize::MAX; n_host];
+    let mut ds_slots: Vec<usize> = Vec::new();
     for (ds, mut val) in &mut q_ds {
+        let id = next_id;
+        next_id += 1;
+        val.custom_slot = Some(id);
+        ds_slots.push(id);
+        for m in &ds.members {
+            if m.perm < n_host {
+                ds_member_to_slot[m.perm] = id;
+            }
+        }
+    }
+
+    let mut rvc_member_to_slot = vec![usize::MAX; n_host];
+    let mut rvc_slots: Vec<usize> = Vec::new();
+    for (rvc, mut val) in &mut q_rvc {
+        let id = next_id;
+        next_id += 1;
+        val.custom_slot = Some(id);
+        rvc_slots.push(id);
+        for m in &rvc.members {
+            if m.perm < n_host {
+                rvc_member_to_slot[m.perm] = id;
+            }
+        }
+    }
+
+    // Pass 2: build each custom slot's exact `(u_rows, w_cols, c_vm_buses, c_custom_cols)`.
+    let mut new_entries: Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)> =
+        vec![(Vec::new(), Vec::new(), Vec::new(), Vec::new()); next_id];
+
+    for &(g, va_id, vm_id) in &dyn_buses {
+        let mut u_rows = Vec::new();
+        let mut w_cols = Vec::new();
+        let mut c_cols = Vec::new();
+        let start = grid.y_host.col_offsets()[g];
+        let end = grid.y_host.col_offsets()[g + 1];
+        for p in start..end {
+            let i = grid.y_host.row_indices()[p];
+            if i < npq {
+                u_rows.push(i);
+                u_rows.push(n_active + i);
+                w_cols.push(i);
+                w_cols.push(n_active + i);
+            } else if i < n_active {
+                u_rows.push(i);
+                w_cols.push(i);
+            } else if perm_to_va_slot[i] != usize::MAX {
+                c_cols.push(perm_to_va_slot[i]);
+                c_cols.push(perm_to_vm_slot[i]);
+            }
+        }
+        let mut va_c_cols = c_cols.clone();
+        if ds_member_to_slot[g] != usize::MAX {
+            va_c_cols.push(ds_member_to_slot[g]);
+        }
+        let mut vm_c_cols = c_cols;
+        if rvc_member_to_slot[g] != usize::MAX {
+            vm_c_cols.push(rvc_member_to_slot[g]);
+        }
+        new_entries[va_id] = (u_rows.clone(), w_cols.clone(), Vec::new(), va_c_cols);
+        new_entries[vm_id] = (u_rows, w_cols, Vec::new(), vm_c_cols);
+    }
+
+    for &(p, id) in &lp_slots {
+        new_entries[id] = (vec![p], vec![p], Vec::new(), Vec::new());
+    }
+    for &(p, id) in &lq_slots {
+        let r = n_active + p;
+        new_entries[id] = (vec![r], vec![r], Vec::new(), Vec::new());
+    }
+
+    for ((ds, _), &id) in q_ds.iter().zip(ds_slots.iter()) {
         let r = ds.sensor_perm;
         let mut u_rows = Vec::new();
         for m in &ds.members {
@@ -821,29 +937,31 @@ fn sync_custom_border_reservations_system(
                 u_rows.push(m.perm);
             }
         }
-        let mut w_cols = Vec::new();
-        let mut c_vm_buses = Vec::new();
-        let start = grid.y_host.col_offsets()[r];
-        let end = grid.y_host.col_offsets()[r + 1];
-        for p in start..end {
-            let i = grid.y_host.row_indices()[p];
-            if i < npq {
-                w_cols.push(i);
-                w_cols.push(n_active + i);
-            } else if i < n_active {
-                w_cols.push(i);
-                c_vm_buses.push(i);
-            } else {
-                c_vm_buses.push(i);
+        if r < n_host && perm_to_va_slot[r] != usize::MAX {
+            // Global Dynamic mode: DistributedSlack row is pure `e_r^T` reading `va_slot[r]`!
+            new_entries[id] = (u_rows, Vec::new(), Vec::new(), vec![perm_to_va_slot[r]]);
+        } else {
+            let mut w_cols = Vec::new();
+            let mut c_vm_buses = Vec::new();
+            let start = grid.y_host.col_offsets()[r];
+            let end = grid.y_host.col_offsets()[r + 1];
+            for p in start..end {
+                let i = grid.y_host.row_indices()[p];
+                if i < npq {
+                    w_cols.push(i);
+                    w_cols.push(n_active + i);
+                } else if i < n_active {
+                    w_cols.push(i);
+                    c_vm_buses.push(i);
+                } else {
+                    c_vm_buses.push(i);
+                }
             }
+            new_entries[id] = (u_rows, w_cols, c_vm_buses, Vec::new());
         }
-        let id = new_entries.len();
-        new_entries.push((u_rows, w_cols, c_vm_buses));
-        val.custom_slot = Some(id);
     }
 
-    // 4. External Augmented Node: CoordinatedRvc
-    for (rvc, mut val) in &mut q_rvc {
+    for ((rvc, _), &id) in q_rvc.iter().zip(rvc_slots.iter()) {
         let t = rvc.sensor_perm;
         let mut u_rows = Vec::new();
         for m in &rvc.members {
@@ -853,14 +971,15 @@ fn sync_custom_border_reservations_system(
         }
         let mut w_cols = Vec::new();
         let mut c_vm_buses = Vec::new();
+        let mut c_cols = Vec::new();
         if t < npq {
             w_cols.push(n_active + t);
+        } else if t < n_host && perm_to_vm_slot[t] != usize::MAX {
+            c_cols.push(perm_to_vm_slot[t]);
         } else {
             c_vm_buses.push(t);
         }
-        let id = new_entries.len();
-        new_entries.push((u_rows, w_cols, c_vm_buses));
-        val.custom_slot = Some(id);
+        new_entries[id] = (u_rows, w_cols, c_vm_buses, c_cols);
     }
 
     let unchanged = reg.entries.len() == new_entries.len()
@@ -868,11 +987,16 @@ fn sync_custom_border_reservations_system(
             .entries
             .iter()
             .zip(new_entries.iter())
-            .all(|(old, (u, w, c))| old.u_rows == *u && old.w_cols == *w && old.c_vm_buses == *c);
+            .all(|(old, (u, w, cv, cc))| {
+                old.u_rows == *u
+                    && old.w_cols == *w
+                    && old.c_vm_buses == *cv
+                    && old.c_custom_cols == *cc
+            });
     if !unchanged {
         reg.clear();
-        for (u, w, c) in new_entries {
-            reg.push(u, w, c);
+        for (u, w, cv, cc) in new_entries {
+            reg.push_with_custom_cols(u, w, cv, cc);
         }
     }
 }
@@ -950,6 +1074,9 @@ fn slack_pre_inject_system(
     for (rvc, val) in &q_rvc {
         let enforce = rvc.enforce_limits && iter >= 1;
         for m in &rvc.members {
+            if m.perm >= npq {
+                continue; // DynamicAugmentedBus members read RVC injection directly in EmitBorders
+            }
             let raw = m.base_pu + m.weight * val.value;
             let q_inj = if enforce {
                 raw.clamp(m.min_pu, m.max_pu)
@@ -974,28 +1101,67 @@ fn slack_emit_borders_system(
     buses: Res<HostBusEntities>,
     mut border: ResMut<BorderTable>,
     mut state: ResMut<HostState>,
-    mut q_lp: Query<(
+    mut q_dyn: Query<(
         &HostBusIndex,
-        &PinVa,
-        &LocalActiveSlack,
-        &mut LocalPReaction,
+        &mut DynamicAugmentedBus,
+        Option<&PinVa>,
+        Option<&LocalActiveSlack>,
+        Option<&mut LocalPReaction>,
+        Option<&PinVm>,
+        Option<&LocalReactiveCtrl>,
+        Option<&mut LocalQReaction>,
     )>,
-    mut q_lq: Query<(
-        &HostBusIndex,
-        &PinVm,
-        &LocalReactiveCtrl,
-        &mut LocalQReaction,
-    )>,
+    mut q_lp: Query<
+        (
+            &HostBusIndex,
+            &PinVa,
+            &LocalActiveSlack,
+            &mut LocalPReaction,
+        ),
+        Without<DynamicAugmentedBus>,
+    >,
+    mut q_lq: Query<
+        (
+            &HostBusIndex,
+            &PinVm,
+            &LocalReactiveCtrl,
+            &mut LocalQReaction,
+        ),
+        Without<DynamicAugmentedBus>,
+    >,
     mut q_ds: Query<(&DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
 ) {
+    let n_host = grid.n_host;
     let n_active = grid.n_active();
     let npq = grid.npq;
     let iter = state.iter;
     let alpha_load = state.loading_alpha;
     let mut extra = 0.0_f64;
 
-    // 1. LocalActiveSlack (active buses emit border; statically reduced Slacks refresh exact reaction power)
+    // 0. Global Dynamic Augmented Buses: pre-allocate `(va_handle, vm_handle)` so cross-links know every port ID.
+    let mut perm_to_va_handle = vec![usize::MAX; n_host];
+    let mut perm_to_vm_handle = vec![usize::MAX; n_host];
+    let mut has_dynamic_buses = false;
+    for (perm, mut db, ..) in &mut q_dyn {
+        let g = perm.0;
+        if g < n_active || g >= n_host {
+            db.va_border_handle = None;
+            db.vm_border_handle = None;
+            continue;
+        }
+        has_dynamic_buses = true;
+        let va_h = border.alloc_custom_port(db.va_custom_slot.unwrap_or(0));
+        let vm_h = border.alloc_custom_port(db.vm_custom_slot.unwrap_or(0));
+        border.port_mut(va_h).dynamic_va_bus = Some(g);
+        border.port_mut(vm_h).dynamic_vm_bus = Some(g);
+        db.va_border_handle = Some(va_h);
+        db.vm_border_handle = Some(vm_h);
+        perm_to_va_handle[g] = va_h.0;
+        perm_to_vm_handle[g] = vm_h.0;
+    }
+
+    // 1. LocalActiveSlack (non-dynamic Schur path)
     for (perm, pin, act, mut react) in &mut q_lp {
         let p = perm.0;
         if p >= n_active {
@@ -1046,7 +1212,7 @@ fn slack_emit_borders_system(
         extra = extra.max(port.phi.abs());
     }
 
-    // 2. LocalReactiveCtrl (full-DOF buses emit border; statically reduced PV/Slacks refresh exact reaction Q)
+    // 2. LocalReactiveCtrl (non-dynamic Schur path)
     for (perm, pin, act, mut react) in &mut q_lq {
         let p = perm.0;
         if p >= npq {
@@ -1087,6 +1253,28 @@ fn slack_emit_borders_system(
         extra = extra.max(port.phi.abs());
     }
 
+    // Per-bus dynamic coordination injections & unsaturated `(coord_handle, -weight)` links
+    let mut dyn_dist_p = if has_dynamic_buses {
+        vec![0.0_f64; n_host]
+    } else {
+        Vec::new()
+    };
+    let mut dyn_dist_link: Vec<Option<(usize, f64)>> = if has_dynamic_buses {
+        vec![None; n_host]
+    } else {
+        Vec::new()
+    };
+    let mut dyn_rvc_q = if has_dynamic_buses {
+        vec![0.0_f64; n_host]
+    } else {
+        Vec::new()
+    };
+    let mut dyn_rvc_link: Vec<Option<(usize, f64)>> = if has_dynamic_buses {
+        vec![None; n_host]
+    } else {
+        Vec::new()
+    };
+
     // 3. External Augmented Node: DistributedSlack (1 row + 1 col in BorderTable)
     for (ds, mut val) in &mut q_ds {
         let r = ds.sensor_perm;
@@ -1099,6 +1287,7 @@ fn slack_emit_borders_system(
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
         val.border_handle = Some(handle);
 
+        let r_is_dynamic = r < n_host && perm_to_va_handle[r] != usize::MAX;
         let mut p_act_r = 0.0_f64;
         let mut r_unsat_weight = 0.0_f64;
         let mut any_unsat = false;
@@ -1115,7 +1304,13 @@ fn slack_emit_borders_system(
             } else {
                 (raw, false)
             };
-            if m.perm == r {
+            if r_is_dynamic && m.perm < n_host && perm_to_va_handle[m.perm] != usize::MAX {
+                dyn_dist_p[m.perm] += p_val;
+                if !clamped {
+                    dyn_dist_link[m.perm] = Some((handle.0, -m.weight));
+                    any_unsat = true;
+                }
+            } else if m.perm == r {
                 p_act_r += p_val;
                 if !clamped {
                     r_unsat_weight += m.weight;
@@ -1135,56 +1330,65 @@ fn slack_emit_borders_system(
             return;
         }
 
-        let p_fixed_r = grid.effective_s_inj(r, alpha_load).re;
-        let phi_r = state.s_calc_total[r].re - p_fixed_r - p_act_r;
+        if r_is_dynamic {
+            // Global Dynamic mode: pure `e_r^T` phase-angle reference row!
+            let port = border.port_mut(handle);
+            port.u_col.extend(u_entries);
+            port.c_row.push((perm_to_va_handle[r], 1.0));
+            port.phi = state.v_a[r] - ds.target_va_rad;
+            extra = extra.max(port.phi.abs());
+        } else {
+            let p_fixed_r = grid.effective_s_inj(r, alpha_load).re;
+            let phi_r = state.s_calc_total[r].re - p_fixed_r - p_act_r;
 
-        let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
-        port.u_col.extend(u_entries);
+            let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
+            port.u_col.extend(u_entries);
 
-        // Emit exact W_row = dP_r / dx_0 and cross-coupling C_row = dP_r / d|V|_j via conjugate mirror
-        let vr = state.v[r];
-        let start = grid.y_host.col_offsets()[r];
-        let end = grid.y_host.col_offsets()[r + 1];
-        let ri = grid.y_host.row_indices();
-        let y = grid.y_host.values();
-        for p in start..end {
-            let i = ri[p];
-            let y_ri = y[grid.mirror[p]];
-            if i == r {
-                let b_col = perm_to_vm[r];
-                if b_col != usize::MAX {
-                    let dj01 = ports.get_by_host(r).map_or(0.0, |e| e.dj[0][1]);
-                    let dp_dvr = (state.s_calc_grid[r].re + state.v_m[r] * state.v_m[r] * y_ri.re)
-                        * state.inv_vmag[r]
-                        + dj01;
-                    port.c_row.push((b_col, dp_dvr));
-                }
-            } else {
-                let c_ri = vr * (y_ri * state.v[i]).conj();
-                let dp_dtheta = c_ri.im;
-                let dp_dv = c_ri.re * state.inv_vmag[i];
-                if i < npq {
-                    port.w_row.push((i, dp_dtheta));
-                    port.w_row.push((n_active + i, dp_dv));
-                } else if i < n_active {
-                    port.w_row.push((i, dp_dtheta));
-                    let b_col = perm_to_vm[i];
+            let vr = state.v[r];
+            let start = grid.y_host.col_offsets()[r];
+            let end = grid.y_host.col_offsets()[r + 1];
+            let ri = grid.y_host.row_indices();
+            let y = grid.y_host.values();
+            for p in start..end {
+                let i = ri[p];
+                let y_ri = y[grid.mirror[p]];
+                if i == r {
+                    let b_col = perm_to_vm[r];
                     if b_col != usize::MAX {
-                        port.c_row.push((b_col, dp_dv));
+                        let dj01 = ports.get_by_host(r).map_or(0.0, |e| e.dj[0][1]);
+                        let dp_dvr = (state.s_calc_grid[r].re
+                            + state.v_m[r] * state.v_m[r] * y_ri.re)
+                            * state.inv_vmag[r]
+                            + dj01;
+                        port.c_row.push((b_col, dp_dvr));
                     }
                 } else {
-                    let b_col = perm_to_vm[i];
-                    if b_col != usize::MAX {
-                        port.c_row.push((b_col, dp_dv));
+                    let c_ri = vr * (y_ri * state.v[i]).conj();
+                    let dp_dtheta = c_ri.im;
+                    let dp_dv = c_ri.re * state.inv_vmag[i];
+                    if i < npq {
+                        port.w_row.push((i, dp_dtheta));
+                        port.w_row.push((n_active + i, dp_dv));
+                    } else if i < n_active {
+                        port.w_row.push((i, dp_dtheta));
+                        let b_col = perm_to_vm[i];
+                        if b_col != usize::MAX {
+                            port.c_row.push((b_col, dp_dv));
+                        }
+                    } else {
+                        let b_col = perm_to_vm[i];
+                        if b_col != usize::MAX {
+                            port.c_row.push((b_col, dp_dv));
+                        }
                     }
                 }
             }
+            if r_unsat_weight != 0.0 {
+                port.c_row.push((handle.0, -r_unsat_weight));
+            }
+            port.phi = phi_r;
+            extra = extra.max(phi_r.abs());
         }
-        if r_unsat_weight != 0.0 {
-            port.c_row.push((handle.0, -r_unsat_weight));
-        }
-        port.phi = phi_r;
-        extra = extra.max(phi_r.abs());
     }
 
     // 4. External Augmented Node: CoordinatedRvc (1 row + 1 col in BorderTable)
@@ -1199,13 +1403,17 @@ fn slack_emit_borders_system(
         let mut m_min = f64::INFINITY;
         let mut m_max = f64::NEG_INFINITY;
         let mut u_entries: Vec<(usize, f64)> = Vec::with_capacity(rvc.members.len());
+        let mut any_unsat = false;
         for m in &rvc.members {
             m_min = m_min.min((m.min_pu - m.base_pu) / m.weight);
             m_max = m_max.max((m.max_pu - m.base_pu) / m.weight);
             let raw = m.base_pu + m.weight * rho_q;
             let clamped = enforce && (raw > m.max_pu || raw < m.min_pu);
-            if !clamped && m.perm < npq {
-                u_entries.push((n_active + m.perm, -m.weight));
+            if !clamped {
+                any_unsat = true;
+                if m.perm < npq {
+                    u_entries.push((n_active + m.perm, -m.weight));
+                }
             }
         }
         let gamma = (cfg.gamma_scale * diag_abs_b(&grid, t)).max(1.0);
@@ -1221,11 +1429,34 @@ fn slack_emit_borders_system(
 
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
         val.border_handle = Some(handle);
+        if has_dynamic_buses {
+            for m in &rvc.members {
+                if m.perm < n_host && perm_to_vm_handle[m.perm] != usize::MAX {
+                    let raw = m.base_pu + m.weight * rho_q;
+                    let (q_val, clamped) = if !enforce {
+                        (raw, false)
+                    } else if raw > m.max_pu {
+                        (m.max_pu, true)
+                    } else if raw < m.min_pu {
+                        (m.min_pu, true)
+                    } else {
+                        (raw, false)
+                    };
+                    dyn_rvc_q[m.perm] += q_val;
+                    if regulating && any_unsat && !clamped {
+                        dyn_rvc_link[m.perm] = Some((handle.0, -m.weight));
+                    }
+                }
+            }
+        }
+
         let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
-        if regulating && !u_entries.is_empty() {
+        if regulating && any_unsat {
             port.u_col.extend(u_entries);
             if t < npq {
                 port.w_row.push((n_active + t, 1.0));
+            } else if t < n_host && perm_to_vm_handle[t] != usize::MAX {
+                port.c_row.push((perm_to_vm_handle[t], 1.0));
             } else if perm_to_vm[t] != usize::MAX {
                 port.c_row.push((perm_to_vm[t], 1.0));
             }
@@ -1235,6 +1466,206 @@ fn slack_emit_borders_system(
             port.phi = rho_q - m_lim;
         }
         extra = extra.max(port.phi.abs());
+    }
+
+    // 5. Emit all Global Dynamic Augmented Buses (`g >= n_active`): ZERO `dQ/dx` or `dP/dx` when pinned!
+    if has_dynamic_buses {
+        let cp = grid.y_host.col_offsets();
+        let ri = grid.y_host.row_indices();
+        let y = grid.y_host.values();
+
+        for (perm, mut db, pin_va, act_p, react_p, pin_vm, act_q, react_q) in &mut q_dyn {
+            let g = perm.0;
+            let (Some(va_h), Some(vm_h)) = (db.va_border_handle, db.vm_border_handle) else {
+                continue;
+            };
+            let vg = state.v[g];
+            let vmg = state.v_m[g];
+            let inv_vg = state.inv_vmag[g];
+            let s_grid_g = state.s_calc_grid[g];
+            let start = cp[g];
+            let end = cp[g + 1];
+
+            // 5a. Emit coupling columns `U_va(g)` and `U_vm(g)` into static rows `0..n_active`.
+            for p in start..end {
+                let i = ri[p];
+                if i < n_active {
+                    let c_ig = state.v[i] * (y[p] * vg).conj();
+                    let va_port = border.port_mut(va_h);
+                    va_port.u_col.push((i, c_ig.im));
+                    if i < npq {
+                        va_port.u_col.push((n_active + i, -c_ig.re));
+                    }
+                    let vm_port = border.port_mut(vm_h);
+                    vm_port.u_col.push((i, c_ig.re * inv_vg));
+                    if i < npq {
+                        vm_port.u_col.push((n_active + i, c_ig.im * inv_vg));
+                    }
+                }
+            }
+
+            // 5b. Active-power / phase-angle row (`va_h`)
+            let p_fixed = grid.effective_s_inj(g, alpha_load).re;
+            let p_gen = state.s_calc_total[g].re - p_fixed;
+            let mut emit_phys_p = true;
+            let mut p_spec_extra = dyn_dist_p[g];
+            if let (Some(pin), Some(act)) = (pin_va, act_p) {
+                if let Some(mut rp) = react_p {
+                    rp.value = p_gen - act.base_pu;
+                    rp.border_handle = None;
+                }
+                if act.enforce_limits && iter == 0 {
+                    state.force_continue = true;
+                }
+                let enforce_p = act.enforce_limits && iter >= 1;
+                if db.sole_va_on_island {
+                    if act.enforce_limits
+                        && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7)
+                    {
+                        if iter >= 2 {
+                            state.last_error = Some(format!(
+                                "ActivePowerExhausted: sole bounded Slack on island {} exceeded P_lim ({p_gen:.4} not in [{:.4}, {:.4}])",
+                                buses.island_of_perm[g], act.min_pu, act.max_pu
+                            ));
+                            return;
+                        }
+                        state.force_continue = true;
+                    }
+                    emit_phys_p = false;
+                    let va_port = border.port_mut(va_h);
+                    va_port.c_row.push((va_h.0, 1.0));
+                    va_port.phi = state.v_a[g] - pin.target_va_rad;
+                    extra = extra.max(va_port.phi.abs());
+                } else {
+                    let gamma = (cfg.gamma_scale * diag_abs_b(&grid, g)).max(1.0);
+                    let (reg_p, p_lim) = eval_box_mcp_stateless(
+                        p_gen,
+                        state.v_a[g],
+                        pin.target_va_rad,
+                        act.min_pu,
+                        act.max_pu,
+                        gamma,
+                        enforce_p,
+                    );
+                    if reg_p {
+                        emit_phys_p = false;
+                        let va_port = border.port_mut(va_h);
+                        va_port.c_row.push((va_h.0, 1.0));
+                        va_port.phi = state.v_a[g] - pin.target_va_rad;
+                        extra = extra.max(va_port.phi.abs());
+                    } else {
+                        p_spec_extra = p_lim;
+                    }
+                }
+            }
+            if emit_phys_p {
+                let va_port = border.port_mut(va_h);
+                for p in start..end {
+                    let j = ri[p];
+                    let y_gj = y[grid.mirror[p]];
+                    if j == g {
+                        let dp_dth = -s_grid_g.im - vmg * vmg * y_gj.im;
+                        let dp_dv = (s_grid_g.re + vmg * vmg * y_gj.re) * inv_vg;
+                        va_port.c_row.push((va_h.0, dp_dth));
+                        va_port.c_row.push((vm_h.0, dp_dv));
+                    } else {
+                        let c_gj = vg * (y_gj * state.v[j]).conj();
+                        let dp_dth = c_gj.im;
+                        let dp_dv = c_gj.re * state.inv_vmag[j];
+                        if j < npq {
+                            va_port.w_row.push((j, dp_dth));
+                            va_port.w_row.push((n_active + j, dp_dv));
+                        } else if j < n_active {
+                            va_port.w_row.push((j, dp_dth));
+                        } else if perm_to_va_handle[j] != usize::MAX {
+                            va_port.c_row.push((perm_to_va_handle[j], dp_dth));
+                            va_port.c_row.push((perm_to_vm_handle[j], dp_dv));
+                        }
+                    }
+                }
+                if let Some((ds_h, neg_w)) = dyn_dist_link[g] {
+                    va_port.c_row.push((ds_h, neg_w));
+                }
+                va_port.phi = p_gen - p_spec_extra;
+                extra = extra.max(va_port.phi.abs());
+            }
+
+            // 5c. Reactive-power / voltage-magnitude row (`vm_h`)
+            let q_fixed = grid.effective_s_inj(g, alpha_load).im;
+            let q_gen = state.s_calc_total[g].im - q_fixed;
+            let mut emit_phys_q = true;
+            let mut q_spec_extra = dyn_rvc_q[g];
+            if let (Some(pin), Some(act)) = (pin_vm, act_q) {
+                if let Some(mut rq) = react_q {
+                    rq.value = q_gen - act.base_pu;
+                    rq.border_handle = None;
+                }
+                let enforce_q = act.enforce_limits && cfg.enable_local_qlim && cfg.qlim_active;
+                if act.enforce_limits && cfg.enable_local_qlim && !cfg.qlim_active {
+                    state.force_continue = true;
+                }
+                let gamma = (cfg.gamma_scale * diag_abs_b(&grid, g)).max(1.0);
+                let (reg_q, q_lim) = eval_box_mcp_stateless(
+                    q_gen,
+                    vmg,
+                    pin.target_vm_pu,
+                    act.min_pu,
+                    act.max_pu,
+                    gamma,
+                    enforce_q,
+                );
+                if reg_q {
+                    emit_phys_q = false;
+                    db.q_mode = Some(LocalPvMode::Pv);
+                    let vm_port = border.port_mut(vm_h);
+                    vm_port.c_row.push((vm_h.0, 1.0));
+                    vm_port.phi = vmg - pin.target_vm_pu;
+                    extra = extra.max(vm_port.phi.abs());
+                } else {
+                    q_spec_extra = q_lim;
+                    db.q_mode = Some(
+                        if (q_lim - act.max_pu).abs() <= (q_lim - act.min_pu).abs() {
+                            LocalPvMode::QMax
+                        } else {
+                            LocalPvMode::QMin
+                        },
+                    );
+                }
+            } else {
+                db.q_mode = None;
+            }
+            if emit_phys_q {
+                let vm_port = border.port_mut(vm_h);
+                for p in start..end {
+                    let j = ri[p];
+                    let y_gj = y[grid.mirror[p]];
+                    if j == g {
+                        let dq_dth = s_grid_g.re - vmg * vmg * y_gj.re;
+                        let dq_dv = (s_grid_g.im - vmg * vmg * y_gj.im) * inv_vg;
+                        vm_port.c_row.push((va_h.0, dq_dth));
+                        vm_port.c_row.push((vm_h.0, dq_dv));
+                    } else {
+                        let c_gj = vg * (y_gj * state.v[j]).conj();
+                        let dq_dth = -c_gj.re;
+                        let dq_dv = c_gj.im * state.inv_vmag[j];
+                        if j < npq {
+                            vm_port.w_row.push((j, dq_dth));
+                            vm_port.w_row.push((n_active + j, dq_dv));
+                        } else if j < n_active {
+                            vm_port.w_row.push((j, dq_dth));
+                        } else if perm_to_va_handle[j] != usize::MAX {
+                            vm_port.c_row.push((perm_to_va_handle[j], dq_dth));
+                            vm_port.c_row.push((perm_to_vm_handle[j], dq_dv));
+                        }
+                    }
+                }
+                if let Some((rvc_h, neg_w)) = dyn_rvc_link[g] {
+                    vm_port.c_row.push((rvc_h, neg_w));
+                }
+                vm_port.phi = q_gen - q_spec_extra;
+                extra = extra.max(vm_port.phi.abs());
+            }
+        }
     }
 
     state.extra_mismatch = state.extra_mismatch.max(extra);

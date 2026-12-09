@@ -475,6 +475,10 @@ pub struct BorderPort {
     pub b_u: f64,
     /// If this port controls `|V_g|` of a host PV/Slack bus `g_perm`, records `Some(g_perm)`.
     pub host_pv_bus: Option<usize>,
+    /// If this port updates `theta[g]` of a dynamic augmented bus `g_perm >= n_active`, records `Some(g_perm)`.
+    pub dynamic_va_bus: Option<usize>,
+    /// If this port updates `|V[g]|` of a dynamic augmented bus `g_perm >= n_active`, records `Some(g_perm)`.
+    pub dynamic_vm_bus: Option<usize>,
     /// Optional reservation slot ID for generic modular border plugins (used by `GlobalAugmentedMatrixPlugin`).
     pub custom_slot: Option<usize>,
 }
@@ -489,6 +493,8 @@ pub struct CustomBorderReservation {
     pub w_cols: Vec<usize>,
     /// Host PV/Slack bus indices whose `|V|` border ports this port's row `C[slot, :]` may read.
     pub c_vm_buses: Vec<usize>,
+    /// Other custom-port slot IDs whose columns this port's row `C[slot, :]` may read.
+    pub c_custom_cols: Vec<usize>,
 }
 
 /// Registry of modular custom border reservations so `GlobalAugmentedMatrixPlugin` can reserve
@@ -511,12 +517,23 @@ impl CustomBorderRegistry {
         w_cols: Vec<usize>,
         c_vm_buses: Vec<usize>,
     ) -> usize {
+        self.push_with_custom_cols(u_rows, w_cols, c_vm_buses, Vec::new())
+    }
+
+    pub fn push_with_custom_cols(
+        &mut self,
+        u_rows: Vec<usize>,
+        w_cols: Vec<usize>,
+        c_vm_buses: Vec<usize>,
+        c_custom_cols: Vec<usize>,
+    ) -> usize {
         let slot_id = self.entries.len();
         self.entries.push(CustomBorderReservation {
             slot_id,
             u_rows,
             w_cols,
             c_vm_buses,
+            c_custom_cols,
         });
         self.dirty = true;
         slot_id
@@ -556,6 +573,8 @@ impl BorderTable {
             p.c_row.clear();
             p.phi = 0.0;
             p.b_u = 0.0;
+            p.dynamic_va_bus = None;
+            p.dynamic_vm_bus = None;
             p.custom_slot = None;
         }
         self.active_len = 0;

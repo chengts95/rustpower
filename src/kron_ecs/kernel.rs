@@ -704,6 +704,23 @@ pub fn host_voltage_post_update_system(
             s.v[i] = Complex64::new(new_vm * cos, new_vm * sin);
         }
     }
+    // Dynamic augmented buses (`g >= n_active`) whose `(va, vm)` DOFs live in the Global Augmented Region.
+    for (b_idx, port) in border.ports().iter().enumerate() {
+        if let Some(g) = port.dynamic_va_bus {
+            let va = s.v_a[g] + damp * s.du[b_idx];
+            s.v_a[g] = va;
+            let vm = s.v_m[g];
+            let (sin, cos) = va.sin_cos();
+            s.v[g] = Complex64::new(vm * cos, vm * sin);
+        }
+        if let Some(g) = port.dynamic_vm_bus {
+            let vm = (s.v_m[g] + damp * s.du[b_idx]).max(1e-4);
+            s.v_m[g] = vm;
+            s.inv_vmag[g] = 1.0 / vm;
+            let (sin, cos) = s.v_a[g].sin_cos();
+            s.v[g] = Complex64::new(vm * cos, vm * sin);
+        }
+    }
 }
 
 /// Core matrix solver plugin installed automatically by [`super::host::KronHostBuilder`].
