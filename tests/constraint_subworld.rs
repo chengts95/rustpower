@@ -391,19 +391,20 @@ fn subworld_distributed_slack_coupled_q_lim_and_live_recompilation() {
         .get::<LocalQReaction>(schur.bus_entity(30).unwrap())
         .unwrap()
         .value;
-    let fp_after_1 = schur
+    let gen_after_1 = schur
         .world()
         .resource::<ConstraintTopology>()
-        .last_fingerprint();
+        .compile_generation();
+    assert_eq!(gen_after_1, 1);
 
-    // Solve 2: unchanged re-solve skips recompilation (identical fingerprint!)
+    // Solve 2: unchanged re-solve skips recompilation (empty CommandPipe -> identical generation!)
     solve_pair_and_assert_parity("Live-Step2-Unchanged", &mut schur, &mut global);
     assert_eq!(
         schur
             .world()
             .resource::<ConstraintTopology>()
-            .last_fingerprint(),
-        fp_after_1
+            .compile_generation(),
+        gen_after_1
     );
 
     // Solve 3: mutate IN-PLACE on the SAME hosts -> +1.5 p.u. load at Bus 3, replace Bus 30 local
@@ -527,6 +528,7 @@ fn subworld_static_and_dynamic_node_archetype_tags_preserve_static_pv() {
     // (b) bounded `LocalReactiveCtrl` on a `StaticNode` -> `StaticNodeDynamicLimitConflict`
     let e30 = global_mixed.bus_entity(30).unwrap();
     global_mixed.world_mut().entity_mut(e30).insert(StaticNode);
+    global_mixed.request_recompile();
     let bad1 = global_mixed.solve(&HostSolveOptions::default());
     assert!(!bad1.converged && bad1.iterations == 0);
     assert!(
@@ -793,4 +795,620 @@ fn subworld_unconstrained_all_static_and_5segment_perm_idx_layout() {
     assert!(grid.is_aux_perm(p_rvc));
     assert_eq!(grid.global_aux_idx(p_rvc), grid.global_mat_dim() - 1);
     assert_eq!(g5.world().resource::<HostState>().z.len(), 1);
+}
+
+/// 10. Automatic 1-port degree-1 GSU leaf condensation (Channel A `TerminalUnitSpec`) inside
+///     `ConstraintSubWorld`: shrinks `HostGrid` (`n_host < n_orig_buses`), absorbs leaf `Q_lim`
+///     locally with zero Schur borders / zero Global tail rows, and matches uncondensed solutions
+///     across all `n_orig_buses` (including recovered leaf voltages) to `< 1e-12`!
+#[test]
+fn subworld_1port_leaf_generator_kron_condensation_parity() {
+    // IEEE 39 has 9 degree-1 GSU PV leaves -> n_host shrinks from 39 to 30!
+    let mut app39 = load_ieee39_app();
+    let (mut ref_s, mut ref_g) = build_subworld_pair(
+        &mut app39,
+        PandapowerImportOptions {
+            import_q_limits: true,
+            condense_leaf_generators: false,
+        },
+    );
+    let (mut kron_s, mut kron_g) = build_subworld_pair(
+        &mut app39,
+        PandapowerImportOptions {
+            import_q_limits: true,
+            condense_leaf_generators: true,
+        },
+    );
+
+    let (r_ref, _) =
+        solve_pair_and_assert_parity("Leaf-Uncondensed-IEEE39", &mut ref_s, &mut ref_g);
+    let (r_ks, r_kg) =
+        solve_pair_and_assert_parity("Leaf-Condensed-IEEE39", &mut kron_s, &mut kron_g);
+
+    assert!(
+        kron_s.grid().n_host < 39 && kron_g.grid().n_host == kron_s.grid().n_host,
+        "IEEE 39 degree-1 GSU leaves must be condensed off HostGrid (got n_host={})",
+        kron_s.grid().n_host
+    );
+    assert!(
+        kron_g.grid().n_dyn < ref_g.grid().n_dyn,
+        "condensed leaf gens must leave DynamicNode tail (got {} vs {})",
+        kron_g.grid().n_dyn,
+        ref_g.grid().n_dyn
+    );
+    let dv_s = max_v_diff(&r_ref.v_orig, &r_ks.v_orig);
+    let dv_g = max_v_diff(&r_ref.v_orig, &r_kg.v_orig);
+    assert!(dv_s < 1e-11, "IEEE39 condensed Schur diff {dv_s:.3e}");
+    assert!(dv_g < 1e-11, "IEEE39 condensed Global diff {dv_g:.3e}");
+
+    // Live uncondense when a leaf generator joins a cross-bus CoordinatedRvc!
+    let leaf_bus = kron_g
+        .world_mut()
+        .query::<&TerminalUnitSpec>()
+        .iter(kron_g.world())
+        .next()
+        .unwrap()
+        .orig_g;
+    let prev_host = kron_g.grid().n_host;
+    kron_g.clear_bus_voltage_pin(leaf_bus);
+    kron_g.spawn_coordinated_rvc(15, 1.03, &[(leaf_bus, 1.0, 0.0, -5.0, 5.0)], true);
+    let live_rep = kron_g.solve(&HostSolveOptions {
+        tol: 1e-11,
+        max_iter: 30,
+        ..Default::default()
+    });
+    assert!(
+        live_rep.converged,
+        "live uncondense failed: {:?}",
+        live_rep.error
+    );
+    assert_eq!(
+        kron_g.grid().n_host,
+        prev_host + 1,
+        "leaf bus attached to CoordinatedRvc must automatically uncondense back onto HostGrid"
+    );
+}
+
+/// 11. Explicit cold-path `ConstraintCommandPipe` numeric diffs (`SetBusFixedPower`,
+///     `SetBusVoltageTarget`, `SetBusQLimits`) execute in-place with **0 recompiles**
+///     (`compile_generation == 1`) and **`symbolic_builds == 1`** on BOTH meshed buses and
+///     condensed 1-port GSU leaf `TerminalUnit`s, matching fresh-compiled hosts to `< 1e-12`!
+#[test]
+fn subworld_explicit_command_pipe_numeric_diffs_zero_symbolic_rebuild() {
+    let mut app = load_ieee39_app();
+    let import_opts = PandapowerImportOptions {
+        import_q_limits: true,
+        condense_leaf_generators: true,
+    };
+    let solve_opts = HostSolveOptions {
+        tol: 1e-11,
+        max_iter: 30,
+        ..Default::default()
+    };
+
+    // Uncondensed reference to verify condensed leaf `LocalQReaction` backfill parity
+    let (mut ref_un_s, mut ref_un_g) = build_subworld_pair(
+        &mut app,
+        PandapowerImportOptions {
+            import_q_limits: true,
+            condense_leaf_generators: false,
+        },
+    );
+    solve_pair_and_assert_parity("Diff-RefUncond", &mut ref_un_s, &mut ref_un_g);
+
+    let (mut schur, mut global) = build_subworld_pair(&mut app, import_opts);
+    let (rs0, rg0) = solve_pair_and_assert_parity("Diff-Step0-Cold", &mut schur, &mut global);
+    assert_eq!(
+        schur
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(
+        global
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(rs0.symbolic_builds, 1);
+    assert_eq!(rg0.symbolic_builds, 1);
+
+    // Pick an unsaturated condensed 1-port leaf generator (with Q headroom) and verify
+    // `LocalQReaction` backfill matches uncondensed!
+    let leaf_bus = global
+        .world_mut()
+        .query::<&TerminalUnitSpec>()
+        .iter(global.world())
+        .find(|s| s.q_max_pu > 1.0 && s.q_min_pu < -0.5)
+        .expect("IEEE 39 must have an unsaturated condensed GSU leaf")
+        .orig_g;
+    let q_leaf_ref = ref_un_g
+        .world()
+        .get::<LocalQReaction>(ref_un_g.bus_entity(leaf_bus).unwrap())
+        .unwrap()
+        .value;
+    let q_leaf_kron = global
+        .world()
+        .get::<LocalQReaction>(global.bus_entity(leaf_bus).unwrap())
+        .unwrap()
+        .value;
+    assert!(
+        (q_leaf_kron - q_leaf_ref).abs() < 1e-11,
+        "condensed leaf LocalQReaction backfill mismatch: {q_leaf_kron} vs {q_leaf_ref}"
+    );
+
+    // Warm solve with empty CommandPipe -> 0 recompiles, 0 extra symbolic builds!
+    let (rs_w, rg_w) = solve_pair_and_assert_parity("Diff-Step1-Warm", &mut schur, &mut global);
+    assert_eq!(
+        global
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(rs_w.symbolic_builds, 1);
+    assert_eq!(rg_w.symbolic_builds, 1);
+
+    // Numeric Diff 1: Load increase at PQ Bus 3 + P shift on condensed leaf generator
+    let s3_new = schur
+        .world()
+        .get::<BusNodalBase>(schur.bus_entity(3).unwrap())
+        .unwrap()
+        .s_fixed_pu
+        - Complex64::new(0.8, 0.3);
+    let s_leaf_new = schur
+        .world()
+        .get::<BusNodalBase>(schur.bus_entity(leaf_bus).unwrap())
+        .unwrap()
+        .s_fixed_pu
+        + Complex64::new(0.25, 0.0);
+    for host in [&mut schur, &mut global] {
+        host.push_constraint_command(ConstraintCommand::SetBusFixedPower {
+            orig_bus: 3,
+            s_fixed_pu: s3_new,
+        });
+        host.push_constraint_command(ConstraintCommand::SetBusFixedPower {
+            orig_bus: leaf_bus,
+            s_fixed_pu: s_leaf_new,
+        });
+    }
+    let (rs1, rg1) = solve_pair_and_assert_parity("Diff-Step2-Load", &mut schur, &mut global);
+    assert_eq!(
+        schur
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(
+        global
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(rs1.symbolic_builds, 1);
+    assert_eq!(rg1.symbolic_builds, 1);
+
+    // Numeric Diff 2: Voltage setpoint shift on meshed Bus 30 + condensed leaf generator
+    let v30_new = 0.995;
+    let v_leaf_base = global
+        .world()
+        .get::<PinVm>(global.bus_entity(leaf_bus).unwrap())
+        .unwrap()
+        .target_vm_pu;
+    let v_leaf_new = v_leaf_base + 0.005;
+    for host in [&mut schur, &mut global] {
+        host.push_constraint_command(ConstraintCommand::SetBusVoltageTarget {
+            orig_bus: 30,
+            target_vm_pu: v30_new,
+        });
+        host.push_constraint_command(ConstraintCommand::SetBusVoltageTarget {
+            orig_bus: leaf_bus,
+            target_vm_pu: v_leaf_new,
+        });
+    }
+    let (rs2, rg2) = solve_pair_and_assert_parity("Diff-Step3-Vset", &mut schur, &mut global);
+    assert_eq!(
+        global
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(rs2.symbolic_builds, 1);
+    assert_eq!(rg2.symbolic_builds, 1);
+    assert!((rg2.v_orig[30].norm() - v30_new).abs() < 1e-11);
+    assert!((rg2.v_orig[leaf_bus].norm() - v_leaf_new).abs() < 1e-11);
+
+    // Numeric Diff 3: Tighten Q_max on condensed leaf generator to force Q_max clamp (0 symbolic rebuilds!)
+    let q_leaf_pre = global
+        .world()
+        .get::<LocalQReaction>(global.bus_entity(leaf_bus).unwrap())
+        .unwrap()
+        .value;
+    let q_leaf_cap = q_leaf_pre - 0.35;
+    for host in [&mut schur, &mut global] {
+        host.push_constraint_command(ConstraintCommand::SetBusQLimits {
+            orig_bus: leaf_bus,
+            min_pu: -5.0,
+            max_pu: q_leaf_cap,
+            enforce_limits: true,
+        });
+    }
+    let (rs3, rg3) = solve_pair_and_assert_parity("Diff-Step4-Qlim", &mut schur, &mut global);
+    assert_eq!(
+        schur
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(
+        global
+            .world()
+            .resource::<ConstraintTopology>()
+            .compile_generation(),
+        1
+    );
+    assert_eq!(rs3.symbolic_builds, 1);
+    assert_eq!(rg3.symbolic_builds, 1);
+    assert!(rg3.v_orig[leaf_bus].norm() < v_leaf_new - 1e-4);
+    let q_leaf_clamped = global
+        .world()
+        .get::<LocalQReaction>(global.bus_entity(leaf_bus).unwrap())
+        .unwrap()
+        .value;
+    assert!((q_leaf_clamped - q_leaf_cap).abs() < 1e-10);
+
+    // Compare final incremental state against a brand-new fresh-compiled host!
+    let mut fresh =
+        KronHostBuilder::<DefaultSolver>::from_pandapower_world(app.world_mut(), import_opts)
+            .unwrap()
+            .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+            .build();
+    fresh.push_constraint_command(ConstraintCommand::SetBusFixedPower {
+        orig_bus: 3,
+        s_fixed_pu: s3_new,
+    });
+    fresh.push_constraint_command(ConstraintCommand::SetBusFixedPower {
+        orig_bus: leaf_bus,
+        s_fixed_pu: s_leaf_new,
+    });
+    fresh.push_constraint_command(ConstraintCommand::SetBusVoltageTarget {
+        orig_bus: 30,
+        target_vm_pu: v30_new,
+    });
+    fresh.push_constraint_command(ConstraintCommand::SetBusVoltageTarget {
+        orig_bus: leaf_bus,
+        target_vm_pu: v_leaf_new,
+    });
+    fresh.push_constraint_command(ConstraintCommand::SetBusQLimits {
+        orig_bus: leaf_bus,
+        min_pu: -5.0,
+        max_pu: q_leaf_cap,
+        enforce_limits: true,
+    });
+    let r_fresh = fresh.solve(&solve_opts);
+    assert!(r_fresh.converged);
+    let dv = max_v_diff(&rg3.v_orig, &r_fresh.v_orig);
+    assert!(
+        dv < 1e-12,
+        "zero-rebuild numeric diffs must match fresh compile exactly, got max|dV|={dv:.3e}"
+    );
+}
+
+/// 12. Full composite SubWorld disk archive roundtrip (`AuroraWorldManifest` TOML, `MsgPackArchive`,
+///     and `WorldArrowSnapshot` Parquet `.zip`): combines `StaticNode`, `DynamicNode`, bounded
+///     `PinVm`, 1-port leaf Kron condensation, `DistributedSlack`, `CoordinatedRvc`, GFM & GFL
+///     `Vsc` (with `f64::INFINITY` valve limit + DC envelope), `Storage` BESS (`PiecewiseDroop`),
+///     and `HardFixedQ` — verifying bit-accurate parity on fresh Schur & Native Global hosts plus
+///     post-load differential & structural edits!
+#[cfg(feature = "archive")]
+#[test]
+fn subworld_disk_archive_roundtrip_manifest_msgpack_and_arrow() {
+    let mut app = load_ieee39_app();
+    let import_opts = PandapowerImportOptions {
+        import_q_limits: true,
+        condense_leaf_generators: true,
+    };
+    let solve_opts = HostSolveOptions {
+        tol: 1e-11,
+        max_iter: 30,
+        ..Default::default()
+    };
+
+    let mut base_s =
+        KronHostBuilder::<DefaultSolver>::from_pandapower_world(app.world_mut(), import_opts)
+            .unwrap()
+            .add_plugin(VscPlugin::default())
+            .add_plugin(StoragePlugin)
+            .build();
+    let mut base_g =
+        KronHostBuilder::<DefaultSolver>::from_pandapower_world(app.world_mut(), import_opts)
+            .unwrap()
+            .add_plugin(VscPlugin::default())
+            .add_plugin(StoragePlugin)
+            .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+            .build();
+
+    let gfm_conv = VscConverter {
+        in_service: true,
+        r_pu: 0.002,
+        x_pu: 0.04,
+        b_filter_pu: 0.01,
+        r_loss_pu: 0.001,
+        p_loss_0_pu: 0.001,
+        v_dc_pu: 1.0,
+    };
+    let gfm_ctrl = VscControl {
+        active: VscActiveControl::GfmAngle {
+            p_ref_pu: 0.6,
+            k_droop_rad_per_pu: 0.02,
+            delta_ref_rad: 0.0,
+        },
+        reactive: VscReactiveControl::InternalEmf {
+            e_set_pu: 1.04,
+            k_q_droop: 0.01,
+        },
+    };
+    let gfl_conv = VscConverter {
+        in_service: true,
+        r_pu: 0.005,
+        x_pu: 0.08,
+        b_filter_pu: 0.0,
+        r_loss_pu: 0.002,
+        p_loss_0_pu: 0.001,
+        v_dc_pu: 1.0,
+    };
+    let gfl_ctrl = VscControl {
+        active: VscActiveControl::AcPower { p_inj_pu: 0.45 },
+        reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.02 },
+    };
+    let gfl_valve = VscValveLimits {
+        i_max_pu: 2.5,
+        e_max_pu: f64::INFINITY,
+        priority: VscPriority::ActiveFirst,
+    };
+    let gfl_dc = VscDcEnvelope {
+        p_dc_min_pu: -2.5,
+        p_dc_max_pu: 2.5,
+    };
+    let mut bess = Storage::from_physical(100.0, 100.0, 100.0, 1.0);
+    bess.p_set_pu = -0.35;
+    bess.volt_var = Some(PiecewiseDroop::ieee1547_volt_var(
+        0.92, 0.98, 1.02, 1.08, 0.44, 0.44,
+    ));
+
+    for host in [&mut base_s, &mut base_g] {
+        // Freeze two unbounded buses as explicit `StaticNode` PV
+        for &b in &[35usize, 36usize] {
+            let e = host.bus_entity(b).unwrap();
+            host.world_mut()
+                .get_mut::<LocalReactiveCtrl>(e)
+                .unwrap()
+                .enforce_limits = false;
+            host.mark_bus_static(b);
+        }
+        // Tag PQ Bus 4 with HardFixedQ
+        let e4 = host.bus_entity(4).unwrap();
+        host.world_mut().entity_mut(e4).insert(HardFixedQ);
+
+        // Replace Bus 30 local PinVa with external DistributedSlack (with finite & infinite bounds)
+        host.clear_bus_angle_pin(30);
+        host.spawn_distributed_slack_with_angle(
+            30,
+            0.0,
+            &[
+                (30, 0.50, 0.0, f64::NEG_INFINITY, f64::INFINITY),
+                (31, 0.30, 0.0, -5.0, 5.0),
+                (32, 0.20, 0.0, -5.0, 5.0),
+            ],
+            true,
+        );
+        // Strip PinVm from Buses 31 & 32 -> external CoordinatedRvc targeting Bus 15
+        host.clear_bus_voltage_pin(31);
+        host.clear_bus_voltage_pin(32);
+        host.spawn_coordinated_rvc(
+            15,
+            1.04,
+            &[(31, 0.70, 0.0, -5.0, 5.0), (32, 0.30, 0.0, -5.0, 5.0)],
+            true,
+        );
+        // Attach GFL VSC (w/ infinite e_max_pu), GFM VSC, and BESS Storage
+        host.spawn_vsc_on_bus(5, gfl_conv, gfl_ctrl, Some(gfl_valve), Some(gfl_dc));
+        host.spawn_vsc_on_bus(20, gfm_conv, gfm_ctrl, None, None);
+        host.spawn_storage_on_bus(12, bess, StorageState::with_soc(0.55));
+    }
+
+    let (ref_s, ref_g) =
+        solve_pair_and_assert_parity("Archive-PreSave-Composite", &mut base_s, &mut base_g);
+    let ref_term_count = base_g
+        .world_mut()
+        .query::<&TerminalUnitSpec>()
+        .iter(base_g.world())
+        .count();
+    assert!(ref_term_count > 0, "expected condensed GSU leaves");
+    let ref_ds_rho = base_g
+        .world_mut()
+        .query_filtered::<&CoordValue, With<DistributedSlack>>()
+        .iter(base_g.world())
+        .next()
+        .unwrap()
+        .value;
+    let ref_rvc_rho = base_g
+        .world_mut()
+        .query_filtered::<&CoordValue, With<CoordinatedRvc>>()
+        .iter(base_g.world())
+        .next()
+        .unwrap()
+        .value;
+    let ref_vsc_p: Vec<f64> = {
+        let mut pairs: Vec<(usize, f64)> = base_g
+            .world_mut()
+            .query::<(&HostOrigBus, &VscState)>()
+            .iter(base_g.world())
+            .map(|(o, s)| (o.0, s.p_ac_inj_pu))
+            .collect();
+        pairs.sort_by_key(|&(o, _)| o);
+        pairs.into_iter().map(|(_, p)| p).collect()
+    };
+    let ref_bess_q = base_g
+        .world_mut()
+        .query::<&StorageState>()
+        .iter(base_g.world())
+        .next()
+        .unwrap()
+        .q_abs_pu;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "rustpower_subworld_archive_test_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let toml_path = tmp_dir.join("composite_subworld.toml");
+    let msgpack_path = tmp_dir.join("composite_subworld.msgpack");
+    #[cfg(feature = "arrow")]
+    let arrow_path = tmp_dir.join("composite_subworld_arrow.zip");
+
+    base_g
+        .save_subworld_manifest(&toml_path)
+        .expect("save AuroraWorldManifest TOML");
+    base_g
+        .save_subworld_msgpack(&msgpack_path)
+        .expect("save MsgPackArchive");
+    #[cfg(feature = "arrow")]
+    base_g
+        .save_subworld_arrow_zip(&arrow_path)
+        .expect("save WorldArrowSnapshot zip");
+
+    let verify_restored =
+        |label: &str, mut host_s: KronHost<DefaultSolver>, mut host_g: KronHost<DefaultSolver>| {
+            let (rs, rg) = solve_pair_and_assert_parity(label, &mut host_s, &mut host_g);
+            let dv_s = max_v_diff(&ref_s.v_orig, &rs.v_orig);
+            let dv_g = max_v_diff(&ref_g.v_orig, &rg.v_orig);
+            assert!(dv_s < 1e-13, "{label} Schur roundtrip diff {dv_s:.3e}");
+            assert!(dv_g < 1e-13, "{label} Global roundtrip diff {dv_g:.3e}");
+            assert_eq!(host_g.grid().n_host, base_g.grid().n_host);
+            assert_eq!(host_g.grid().npq, base_g.grid().npq);
+            assert_eq!(host_g.grid().npv, base_g.grid().npv);
+            assert_eq!(host_g.grid().n_dyn, base_g.grid().n_dyn);
+            assert_eq!(host_g.grid().n_aux, base_g.grid().n_aux);
+            let term_count = host_g
+                .world_mut()
+                .query::<&TerminalUnitSpec>()
+                .iter(host_g.world())
+                .count();
+            assert_eq!(term_count, ref_term_count);
+
+            let ds_rho = host_g
+                .world_mut()
+                .query_filtered::<&CoordValue, With<DistributedSlack>>()
+                .iter(host_g.world())
+                .next()
+                .unwrap()
+                .value;
+            let rvc_rho = host_g
+                .world_mut()
+                .query_filtered::<&CoordValue, With<CoordinatedRvc>>()
+                .iter(host_g.world())
+                .next()
+                .unwrap()
+                .value;
+            assert!((ds_rho - ref_ds_rho).abs() < 1e-12);
+            assert!((rvc_rho - ref_rvc_rho).abs() < 1e-12);
+
+            let mut vsc_pairs: Vec<(usize, f64)> = host_g
+                .world_mut()
+                .query::<(&HostOrigBus, &VscState)>()
+                .iter(host_g.world())
+                .map(|(o, s)| (o.0, s.p_ac_inj_pu))
+                .collect();
+            vsc_pairs.sort_by_key(|&(o, _)| o);
+            assert_eq!(vsc_pairs.len(), ref_vsc_p.len());
+            for ((_, p), &p_ref) in vsc_pairs.iter().zip(&ref_vsc_p) {
+                assert!((*p - p_ref).abs() < 1e-12);
+            }
+            let bess_q = host_g
+                .world_mut()
+                .query::<&StorageState>()
+                .iter(host_g.world())
+                .next()
+                .unwrap()
+                .q_abs_pu;
+            assert!((bess_q - ref_bess_q).abs() < 1e-12);
+
+            // Post-load zero-rebuild differential command + structural edit!
+            let s3_cur = host_g
+                .world()
+                .get::<BusNodalBase>(host_g.bus_entity(3).unwrap())
+                .unwrap()
+                .s_fixed_pu;
+            host_g.push_constraint_command(ConstraintCommand::SetBusFixedPower {
+                orig_bus: 3,
+                s_fixed_pu: s3_cur - Complex64::new(0.4, 0.1),
+            });
+            let r_diff = host_g.solve(&solve_opts);
+            assert!(r_diff.converged);
+            assert_eq!(
+                host_g
+                    .world()
+                    .resource::<ConstraintTopology>()
+                    .compile_generation(),
+                1
+            );
+            assert_eq!(r_diff.symbolic_builds, 1);
+
+            host_g.mark_bus_dynamic(35);
+            let r_struct = host_g.solve(&solve_opts);
+            assert!(r_struct.converged);
+            assert_eq!(
+                host_g
+                    .world()
+                    .resource::<ConstraintTopology>()
+                    .compile_generation(),
+                2
+            );
+        };
+
+    // Format 1: AuroraWorldManifest (.toml)
+    verify_restored(
+        "Archive-Roundtrip-AuroraTOML",
+        KronHostBuilder::<DefaultSolver>::from_subworld_manifest(&toml_path)
+            .expect("load TOML Schur")
+            .build(),
+        KronHostBuilder::<DefaultSolver>::from_subworld_manifest(&toml_path)
+            .expect("load TOML Global")
+            .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+            .build(),
+    );
+
+    // Format 2: MsgPackArchive (.msgpack)
+    verify_restored(
+        "Archive-Roundtrip-MsgPack",
+        KronHostBuilder::<DefaultSolver>::from_subworld_msgpack(&msgpack_path)
+            .expect("load MsgPack Schur")
+            .build(),
+        KronHostBuilder::<DefaultSolver>::from_subworld_msgpack(&msgpack_path)
+            .expect("load MsgPack Global")
+            .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+            .build(),
+    );
+
+    // Format 3: WorldArrowSnapshot (.zip)
+    #[cfg(feature = "arrow")]
+    verify_restored(
+        "Archive-Roundtrip-ArrowZip",
+        KronHostBuilder::<DefaultSolver>::from_subworld_arrow_zip(&arrow_path)
+            .expect("load Arrow zip Schur")
+            .build(),
+        KronHostBuilder::<DefaultSolver>::from_subworld_arrow_zip(&arrow_path)
+            .expect("load Arrow zip Global")
+            .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+            .build(),
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

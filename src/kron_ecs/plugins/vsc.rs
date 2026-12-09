@@ -14,6 +14,7 @@
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use num_complex::Complex64;
+use serde::{Deserialize, Serialize};
 
 use crate::qlim::kernels::RemoteMode;
 
@@ -50,7 +51,7 @@ pub enum VscCondenseMode {
 }
 
 /// Priority weighting when active/reactive demands hit hardware circles (`I_max` or `E_max`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum VscPriority {
     /// Equal Euclidean metric `(w_p = 1, w_q = 1)` in PCC current space (preserves current angle).
     #[default]
@@ -73,7 +74,7 @@ impl VscPriority {
 }
 
 /// Active-channel control law on a [`VscControl`] component (generator convention: `+P` into AC grid).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum VscActiveControl {
     /// Regulate net AC active power injected into the PCC bus (`P_ac_inj = p_inj_pu`).
     AcPower { p_inj_pu: f64 },
@@ -91,7 +92,7 @@ pub enum VscActiveControl {
 }
 
 /// Reactive/voltage-channel control law on a [`VscControl`] component (`+Q` capacitive into AC grid).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub enum VscReactiveControl {
     /// Regulate net AC reactive power injected into the PCC bus (`Q_ac_inj = q_inj_pu`).
     ReactivePower { q_inj_pu: f64 },
@@ -110,7 +111,7 @@ pub enum VscReactiveControl {
 }
 
 /// Physical VSC coupling & loss parameters in system per-unit (1 core ECS component).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct VscConverter {
     pub in_service: bool,
     /// Coupling reactor + transformer series resistance `R_f` (p.u.).
@@ -152,7 +153,7 @@ impl VscConverter {
 }
 
 /// Compact two-axis control specification for one VSC entity (1 core ECS component).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct VscControl {
     pub active: VscActiveControl,
     pub reactive: VscReactiveControl,
@@ -161,7 +162,7 @@ pub struct VscControl {
 /// Optional semiconductor bridge envelope (`|I| <= i_max_pu` and `|V_c| <= e_max_pu`).
 ///
 /// Removing this component from an entity drops both inequality multipliers from its local solve.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct VscValveLimits {
     /// Maximum AC phase current magnitude `I_max` (p.u.; `f64::INFINITY` disables current circle).
     pub i_max_pu: f64,
@@ -184,7 +185,7 @@ impl VscValveLimits {
 ///
 /// Unifies STATCOM (`[0, 0]`), renewable MPPT (`[0, P_mppt]`), BESS SoC windows, and DC-coupled
 /// PV+BESS hybrids without proliferating separate ECS component types.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct VscDcEnvelope {
     pub p_dc_min_pu: f64,
     pub p_dc_max_pu: f64,

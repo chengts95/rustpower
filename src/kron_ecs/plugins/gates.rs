@@ -64,7 +64,7 @@ fn ensure_host_bus_entities(world: &mut World) {
         let orig = grid.perm_to_orig[perm];
         let ent = world
             .spawn((
-                HostBusIndex(perm),
+                PermIdx(perm),
                 HostOrigBus(orig),
                 HostIslandId(island_of_perm[perm]),
             ))

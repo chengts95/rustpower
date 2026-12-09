@@ -16,67 +16,113 @@
 //!   reduced-dimension nodal matrix (`HostGrid`, `HostState`, `MatrixWorkspace`, `MeshedPvSpec`,
 //!   and `CustomBorderRegistry`) for **both** Wavefront Schur and Global sparse backends.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use nalgebra_sparse::CscMatrix;
 use num_complex::Complex64;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     basic::{
-        ecs::{
-            elements::{
-                BusMatrixIndex, NodeAggRes, NodeLookup, OutOfService, PFCommonData, PQLim,
-                TargetBusMatrixIndex, TargetPMW, TargetVmPu,
-            },
-            powerflow::systems::PowerFlowMat,
-        },
+        ecs::{elements::*, powerflow::systems::PowerFlowMat},
         jacobian_cache::{JacobianCache, mirror_positions},
         solver::{DefaultSolver, Solve},
     },
-    qlim::{
-        kernels::LocalPvMode,
-        model::{BusQLimits, LocalPvSpec},
-    },
+    qlim::{kernels::LocalPvMode, model::*},
 };
 
-use super::{
-    contract::*,
-    extract::ensure_prepared_powerflow_mat,
-    global::GlobalAssemblyWorkspace,
-    global_native::NativeGlobalWorkspace,
-    host::{KronHost, KronHostBuilder},
-    kernel::MatrixWorkspace,
-    plugins::*,
-};
+use super::{contract::*, extract::*, global::*, global_native::*, host::*, kernel::*, plugins::*};
 
 /// Unpermuted pure network topology resource owned by the Constraint SubWorld (`0..n_bus`).
 ///
 /// Completely agnostic to legacy `PQ / PV / Slack` partitions: holds `Y_bus` in stable
-/// original/merged bus order (`0..n_bus`) and caches a structural fingerprint so unchanged
-/// repeat solves skip recompilation with zero overhead.
-#[derive(Resource, Clone, Debug)]
+/// original/merged bus order (`0..n_bus`) and tracks a monotonic `compile_generation`
+/// incremented only when an explicit [`ConstraintCommand::RebuildStructure`] executes.
+#[derive(Resource, Clone, Debug, Serialize, Deserialize)]
 pub struct ConstraintTopology {
     pub n_bus: usize,
     pub sbase: f64,
     pub y_bus_orig: CscMatrix<Complex64>,
+    #[serde(skip)]
     pub island_of_bus: Vec<usize>,
+    #[serde(skip)]
     pub n_islands: usize,
-    pub(crate) last_fingerprint: Option<u64>,
+    pub condense_leaf_generators: bool,
+    #[serde(skip)]
+    pub(crate) leaf_coupling_orig: Vec<Option<OrigLeafCoupling>>,
+    #[serde(skip)]
+    pub(crate) compile_generation: u64,
 }
 
 impl ConstraintTopology {
     #[inline]
-    pub fn last_fingerprint(&self) -> Option<u64> {
-        self.last_fingerprint
+    pub fn compile_generation(&self) -> u64 {
+        self.compile_generation
+    }
+}
+
+/// Cold-path explicit commands for mutating the Constraint SubWorld (zero `dirtyflag`, zero `Changed<T>`).
+///
+/// - Numeric diffs (`SetBusFixedPower`, `SetBusInitVoltage`, `SetBusVoltageTarget`,
+///   `SetBusAngleTarget`, `SetBusQLimits`) update persistent ECS components AND compiled runtime
+///   structures (`HostGrid`, `TerminalUnitSpec`, `MeshedPvSpec`) in-place with **0 recompiles**
+///   and **`symbolic_builds == 1`**.
+/// - `RebuildStructure` triggers `SolverValidate -> SolverCompile` once; an empty pipe makes
+///   warm solves skip validation/compilation in `0.00 ms`.
+#[derive(Clone, Copy, Debug)]
+pub enum ConstraintCommand {
+    SetBusFixedPower {
+        orig_bus: usize,
+        s_fixed_pu: Complex64,
+    },
+    SetBusInitVoltage {
+        orig_bus: usize,
+        v_init: Complex64,
+    },
+    SetBusVoltageTarget {
+        orig_bus: usize,
+        target_vm_pu: f64,
+    },
+    SetBusAngleTarget {
+        orig_bus: usize,
+        target_va_rad: f64,
+    },
+    SetBusQLimits {
+        orig_bus: usize,
+        min_pu: f64,
+        max_pu: f64,
+        enforce_limits: bool,
+    },
+    RebuildStructure,
+}
+
+/// Deterministic cold-path FIFO command pipe drained explicitly by [`KronHost::solve`].
+#[derive(Resource, Default, Clone, Debug)]
+pub struct ConstraintCommandPipe {
+    pub queue: Vec<ConstraintCommand>,
+}
+
+impl ConstraintCommandPipe {
+    #[inline]
+    pub fn push(&mut self, cmd: ConstraintCommand) {
+        if matches!(cmd, ConstraintCommand::RebuildStructure)
+            && matches!(self.queue.last(), Some(ConstraintCommand::RebuildStructure))
+        {
+            return;
+        }
+        self.queue.push(cmd);
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
     }
 }
 
 /// Pure nodal base data (`S_fixed`, `V_init`) stored directly on every Bus Entity (`0..n_bus`).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct BusNodalBase {
     /// Fixed scheduled net injection `P_spec + j Q_fixed` (p.u.) at this bus.
     pub s_fixed_pu: Complex64,
@@ -88,6 +134,11 @@ pub struct BusNodalBase {
 /// re-compilation cleanly replaces them without touching manually spawned entities.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CompiledMeshedPv;
+
+/// Marker tagging 1-port `TerminalUnitSpec` leaf-generator substructures auto-compiled by
+/// [`ConstraintWorldPlugin`] (Channel A zero-fill-in inward Kron condensation).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct CompiledTerminalUnit;
 
 /// Marks a Bus Entity whose `(theta, |V|)` DOFs live in the **Native Global Dynamic Region**
 /// (`perm ∈ n_static_buses .. n_host`), completely outside `JacobianOperator`'s static `[PQ | PV]` block.
@@ -104,7 +155,7 @@ pub struct DynamicAugmentedBus {
 /// - `StaticNode` without pins -> Static PQ (`0..npq`, filled by `JacobianOperator::fill`);
 /// - `StaticNode` with unbounded `PinVm` -> real Static PV (`npq..n_active`, filled by `JacobianOperator::fill`);
 /// - `StaticNode` with unbounded `PinVa + PinVm` -> Static Slack (`0-DOF`, statically eliminated).
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct StaticNode;
 
 /// Zero-size ECS Archetype tag marking a **dynamic** Bus Entity whose control law may switch at
@@ -113,7 +164,7 @@ pub struct StaticNode;
 /// - In **Global** mode: compiled directly into the Dynamic Augmented Region (`DynamicAugmentedBus`),
 ///   completely outside `JacobianOperator::fill`.
 /// - In **On-Demand Schur** mode: statically reduced with on-demand `MeshedPvSpec` / `BorderTable`.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct DynamicNode;
 
 /// Options controlling how legacy pandapower `World` DataFrames translate into initial Bus components.
@@ -123,6 +174,10 @@ pub struct PandapowerImportOptions {
     /// (`enforce_limits = true`). When `false` (default), imported local reactive controllers are
     /// unlimited until explicitly bounded by the user.
     pub import_q_limits: bool,
+    /// When `true`, degree-1 local-voltage-controlled leaf generators (GSU bars) are automatically
+    /// condensed into 1-port Channel A [`TerminalUnitSpec`] substructures during `SolverCompile`
+    /// (zero fill-in, shrinking `HostGrid` and absorbing leaf `Q_lim` locally).
+    pub condense_leaf_generators: bool,
 }
 
 /// Installs the Constraint SubWorld matrix compiler into [`KronHost`]'s [`SolverCompile`] schedule.
@@ -152,6 +207,9 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for ConstraintWorldPlugi
         }
         if !app.is_plugin_added::<MeshedPvPlugin>() {
             app.add_plugins(MeshedPvPlugin);
+        }
+        if !app.is_plugin_added::<TerminalPlantPlugin>() {
+            app.add_plugins(TerminalPlantPlugin);
         }
         app.add_systems(
             SolverCompile,
@@ -197,6 +255,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
         // 1. Unpermute `PowerFlowMat.y_bus` into pure 0..n_bus original/merged bus order.
         let y_bus_orig = unpermute_csc_matrix(&mat.y_bus, &mat.to_perm, &mat.from_perm);
         let (island_of_bus, n_islands) = compute_orig_islands(&y_bus_orig);
+        let leaf_coupling_orig = detect_orig_degree1_leaves(&y_bus_orig);
 
         // 2. Collect read-only source Bus entities & generator Q-limits from the source DataFrame.
         let n_lookup = source_world
@@ -251,12 +310,16 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
             y_bus_orig,
             island_of_bus: island_of_bus.clone(),
             n_islands,
-            last_fingerprint: None,
+            condense_leaf_generators: opts.condense_leaf_generators,
+            leaf_coupling_orig,
+            compile_generation: 0,
         };
 
-        // 3. Build KronHost with an empty HostGrid placeholder (compiled later in SolverCompile!).
+        // 3. Build KronHost with an empty HostGrid placeholder (compiled on first RebuildStructure!).
+        let mut pipe = ConstraintCommandPipe::default();
+        pipe.push(ConstraintCommand::RebuildStructure);
         let mut builder = Self::new(HostGrid::empty(n_bus, sbase), catalog);
-        builder = builder.insert_resource(topo);
+        builder = builder.insert_resource(topo).insert_resource(pipe);
 
         // 4. Populate the Constraint SubWorld with 0..n_bus Bus Entities + translated local constraints.
         let n_active_legacy = mat.npq + mat.npv;
@@ -270,7 +333,6 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
                 let ent = world
                     .spawn((
                         HostOrigBus(orig),
-                        HostBusIndex(orig),
                         PermIdx(orig),
                         HostIslandId(island_of_bus[orig]),
                         BusNodalBase { s_fixed_pu, v_init },
@@ -340,9 +402,260 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         Ok(KronHostBuilder::<S>::from_pandapower_world(source_world, opts)?.build())
     }
 
+    /// Enqueue an explicit cold-path command onto [`ConstraintCommandPipe`].
+    #[inline]
+    pub fn push_constraint_command(&mut self, cmd: ConstraintCommand) {
+        if let Some(mut pipe) = self.world_mut().get_resource_mut::<ConstraintCommandPipe>() {
+            pipe.push(cmd);
+        }
+    }
+
+    /// Explicitly request a one-shot `SolverValidate -> SolverCompile` rebuild before the next solve
+    /// (required after raw `world_mut()` structural edits outside `KronHost` helpers).
+    #[inline]
+    pub fn request_recompile(&mut self) {
+        self.push_constraint_command(ConstraintCommand::RebuildStructure);
+    }
+
+    /// Drain [`ConstraintCommandPipe`], applying numeric diffs in-place (zero symbolic rebuild)
+    /// and returning `true` iff a structural `SolverValidate -> SolverCompile` pass is required.
+    pub(crate) fn flush_constraint_commands(&mut self) -> bool {
+        let cmds: Vec<ConstraintCommand> = {
+            let Some(mut pipe) = self.world_mut().get_resource_mut::<ConstraintCommandPipe>()
+            else {
+                return false;
+            };
+            if pipe.is_empty() {
+                let uncompiled = self
+                    .world()
+                    .get_resource::<ConstraintTopology>()
+                    .is_some_and(|t| t.compile_generation == 0);
+                return uncompiled;
+            }
+            std::mem::take(&mut pipe.queue)
+        };
+
+        let mut needs_rebuild = self
+            .world()
+            .get_resource::<ConstraintTopology>()
+            .is_some_and(|t| t.compile_generation == 0);
+        let global_mode = self.world().contains_resource::<GlobalAssemblyWorkspace>();
+
+        for cmd in &cmds {
+            if matches!(cmd, ConstraintCommand::RebuildStructure) {
+                needs_rebuild = true;
+            }
+        }
+
+        for cmd in cmds {
+            match cmd {
+                ConstraintCommand::RebuildStructure => {}
+                ConstraintCommand::SetBusFixedPower {
+                    orig_bus,
+                    s_fixed_pu,
+                } => {
+                    if let Some(ent) = self.bus_entity(orig_bus)
+                        && let Some(mut base) = self.world_mut().get_mut::<BusNodalBase>(ent)
+                    {
+                        base.s_fixed_pu = s_fixed_pu;
+                    }
+                    if !needs_rebuild {
+                        let perm = self
+                            .grid()
+                            .orig_to_host_perm
+                            .get(orig_bus)
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        if perm < self.grid().n_host {
+                            let mut grid = self.world_mut().resource_mut::<HostGrid>();
+                            grid.s_base_pu[perm] = s_fixed_pu;
+                            grid.s_dir_pu[perm] = s_fixed_pu;
+                            let mut q = self.world_mut().query::<&mut MeshedPvSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.local.orig_bus == orig_bus {
+                                    spec.local.q_fixed_pu = s_fixed_pu.im;
+                                }
+                            }
+                        } else {
+                            let mut q = self.world_mut().query::<&mut TerminalUnitSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.orig_g == orig_bus {
+                                    spec.p_spec_pu = s_fixed_pu.re;
+                                    spec.q_fixed_pu = s_fixed_pu.im;
+                                }
+                            }
+                        }
+                    }
+                }
+                ConstraintCommand::SetBusInitVoltage { orig_bus, v_init } => {
+                    let mut pinned_vm = None;
+                    let mut pinned_va = None;
+                    if let Some(ent) = self.bus_entity(orig_bus) {
+                        if let Some(mut base) = self.world_mut().get_mut::<BusNodalBase>(ent) {
+                            base.v_init = v_init;
+                        }
+                        pinned_vm = self.world().get::<PinVm>(ent).map(|p| p.target_vm_pu);
+                        pinned_va = self.world().get::<PinVa>(ent).map(|p| p.target_va_rad);
+                    }
+                    if !needs_rebuild {
+                        let perm = self
+                            .grid()
+                            .orig_to_host_perm
+                            .get(orig_bus)
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        if perm < self.grid().n_host {
+                            let vm = pinned_vm.unwrap_or_else(|| v_init.norm().max(1e-3));
+                            let va = pinned_va.unwrap_or_else(|| v_init.arg());
+                            self.world_mut().resource_mut::<HostGrid>().v_init[perm] =
+                                Complex64::from_polar(vm, va);
+                        } else {
+                            let mut q = self.world_mut().query::<&mut TerminalUnitSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.orig_g == orig_bus {
+                                    spec.v_init =
+                                        Complex64::from_polar(spec.v_set_pu, v_init.arg());
+                                }
+                            }
+                        }
+                    }
+                }
+                ConstraintCommand::SetBusVoltageTarget {
+                    orig_bus,
+                    target_vm_pu,
+                } => {
+                    if let Some(ent) = self.bus_entity(orig_bus)
+                        && let Some(mut pin) = self.world_mut().get_mut::<PinVm>(ent)
+                    {
+                        pin.target_vm_pu = target_vm_pu;
+                    }
+                    if !needs_rebuild {
+                        let perm = self
+                            .grid()
+                            .orig_to_host_perm
+                            .get(orig_bus)
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        if perm < self.grid().n_host {
+                            let mut grid = self.world_mut().resource_mut::<HostGrid>();
+                            let va = grid.v_init[perm].arg();
+                            grid.v_init[perm] = Complex64::from_polar(target_vm_pu, va);
+                            let mut q = self.world_mut().query::<&mut MeshedPvSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.local.orig_bus == orig_bus {
+                                    spec.local.v_set_pu = target_vm_pu;
+                                }
+                            }
+                        } else {
+                            let mut q = self.world_mut().query::<&mut TerminalUnitSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.orig_g == orig_bus {
+                                    spec.v_set_pu = target_vm_pu;
+                                    spec.v_init =
+                                        Complex64::from_polar(target_vm_pu, spec.v_init.arg());
+                                }
+                            }
+                        }
+                    }
+                }
+                ConstraintCommand::SetBusAngleTarget {
+                    orig_bus,
+                    target_va_rad,
+                } => {
+                    if let Some(ent) = self.bus_entity(orig_bus)
+                        && let Some(mut pin) = self.world_mut().get_mut::<PinVa>(ent)
+                    {
+                        pin.target_va_rad = target_va_rad;
+                    }
+                    if !needs_rebuild {
+                        let perm = self
+                            .grid()
+                            .orig_to_host_perm
+                            .get(orig_bus)
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        if perm < self.grid().n_host {
+                            let mut grid = self.world_mut().resource_mut::<HostGrid>();
+                            let vm = grid.v_init[perm].norm();
+                            grid.v_init[perm] = Complex64::from_polar(vm, target_va_rad);
+                        }
+                    }
+                }
+                ConstraintCommand::SetBusQLimits {
+                    orig_bus,
+                    min_pu,
+                    max_pu,
+                    enforce_limits,
+                } => {
+                    let mut flipped_structural = false;
+                    if let Some(ent) = self.bus_entity(orig_bus) {
+                        let is_static = self.world().get::<StaticNode>(ent).is_some();
+                        if let Some(mut ctrl) = self.world_mut().get_mut::<LocalReactiveCtrl>(ent) {
+                            let prev_enforce = ctrl.enforce_limits;
+                            ctrl.min_pu = min_pu;
+                            ctrl.max_pu = max_pu;
+                            ctrl.enforce_limits = enforce_limits;
+                            if (is_static && enforce_limits)
+                                || (!global_mode && enforce_limits && !prev_enforce)
+                            {
+                                flipped_structural = true;
+                            }
+                        }
+                    }
+                    if flipped_structural {
+                        needs_rebuild = true;
+                    }
+                    if !needs_rebuild {
+                        let perm = self
+                            .grid()
+                            .orig_to_host_perm
+                            .get(orig_bus)
+                            .copied()
+                            .unwrap_or(usize::MAX);
+                        let (qmin, qmax) = if enforce_limits {
+                            (min_pu, max_pu)
+                        } else {
+                            (f64::NEG_INFINITY, f64::INFINITY)
+                        };
+                        if perm < self.grid().n_host {
+                            let mut q = self.world_mut().query::<&mut MeshedPvSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.local.orig_bus == orig_bus {
+                                    spec.local.q_min_pu = qmin;
+                                    spec.local.q_max_pu = qmax;
+                                }
+                            }
+                        } else {
+                            let mut q = self.world_mut().query::<&mut TerminalUnitSpec>();
+                            for mut spec in q.iter_mut(self.world_mut()) {
+                                if spec.orig_g == orig_bus {
+                                    spec.q_min_pu = qmin;
+                                    spec.q_max_pu = qmax;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        needs_rebuild
+    }
+
+    /// Enable or disable automatic 1-port degree-1 GSU leaf generator condensation (Channel A
+    /// [`TerminalUnitSpec`]) during `SolverCompile`.
+    pub fn set_condense_leaf_generators(&mut self, enable: bool) {
+        self.world_mut()
+            .resource_mut::<ConstraintTopology>()
+            .condense_leaf_generators = enable;
+        self.request_recompile();
+    }
+
     /// Direct mutable access to a Bus Entity's [`BusNodalBase`] (`s_fixed_pu`, `v_init`) by stable
-    /// original bus ID `orig_bus`.
+    /// original bus ID `orig_bus`. Queues `RebuildStructure`; for zero-rebuild numeric diffs, use
+    /// [`Self::push_constraint_command`].
     pub fn bus_nodal_base_mut(&mut self, orig_bus: usize) -> &mut BusNodalBase {
+        self.request_recompile();
         let ent = self
             .bus_entity(orig_bus)
             .expect("ConstraintWorldPlugin / HostBusEntities must be installed");
@@ -358,6 +671,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             self.world_mut()
                 .entity_mut(ent)
                 .remove::<(PinVa, LocalActiveSlack, LocalPReaction)>();
+            self.request_recompile();
         }
     }
 
@@ -367,6 +681,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             self.world_mut()
                 .entity_mut(ent)
                 .remove::<(PinVm, LocalReactiveCtrl, LocalQReaction)>();
+            self.request_recompile();
         }
     }
 
@@ -378,6 +693,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 .entity_mut(ent)
                 .remove::<DynamicNode>()
                 .insert(StaticNode);
+            self.request_recompile();
         }
     }
 
@@ -389,6 +705,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 .entity_mut(ent)
                 .remove::<StaticNode>()
                 .insert(DynamicNode);
+            self.request_recompile();
         }
     }
 
@@ -419,6 +736,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 .remove::<DynamicNode>()
                 .insert(StaticNode);
         }
+        self.request_recompile();
     }
 
     /// Remove ALL local voltage/angle constraints from Bus `orig_bus` and return it to [`StaticNode`].
@@ -447,21 +765,25 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         dc_env: Option<VscDcEnvelope>,
     ) -> Entity {
         let perm = self.bus_perm(orig_bus).unwrap_or(orig_bus);
-        let mut em = self.world_mut().spawn((
-            HostOrigBus(orig_bus),
-            PowerPort::new(perm),
-            PortStamp::default(),
-            conv,
-            ctrl,
-            VscState::default(),
-        ));
-        if let Some(v) = valve {
-            em.insert(v);
-        }
-        if let Some(d) = dc_env {
-            em.insert(d);
-        }
-        em.id()
+        let ent = {
+            let mut em = self.world_mut().spawn((
+                HostOrigBus(orig_bus),
+                PowerPort::new(perm),
+                PortStamp::default(),
+                conv,
+                ctrl,
+                VscState::default(),
+            ));
+            if let Some(v) = valve {
+                em.insert(v);
+            }
+            if let Some(d) = dc_env {
+                em.insert(d);
+            }
+            em.id()
+        };
+        self.request_recompile();
+        ent
     }
 
     /// Spawn a self-contained 1-port BESS Storage element (`StoragePlugin`) attached to `orig_bus`.
@@ -474,7 +796,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         state: StorageState,
     ) -> Entity {
         let perm = self.bus_perm(orig_bus).unwrap_or(orig_bus);
-        self.world_mut()
+        let ent = self
+            .world_mut()
             .spawn((
                 HostOrigBus(orig_bus),
                 PowerPort::new(perm),
@@ -482,7 +805,9 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 storage,
                 state,
             ))
-            .id()
+            .id();
+        self.request_recompile();
+        ent
     }
 }
 
@@ -506,16 +831,17 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         return;
     }
 
-    let (n_bus, sbase, n_islands, island_of_bus, prev_fp) = {
+    let (n_bus, sbase, n_islands, condense_leaves, island_of_bus) = {
         let topo = world.resource::<ConstraintTopology>();
         (
             topo.n_bus,
             topo.sbase,
             topo.n_islands,
+            topo.condense_leaf_generators,
             topo.island_of_bus.clone(),
-            topo.last_fingerprint,
         )
     };
+    let global_dynamic_mode = world.contains_resource::<GlobalAssemblyWorkspace>();
 
     // 1. Read the two disjoint ECS Archetype tables (`Without<DynamicNode>` vs `With<DynamicNode>`) directly!
     let mut bus_ent_by_orig = vec![Entity::PLACEHOLDER; n_bus];
@@ -579,14 +905,41 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
-    let global_dynamic_mode = world.contains_resource::<GlobalAssemblyWorkspace>();
-
     let mut dist_slack_sensor: Vec<Option<f64>> = vec![None; n_bus];
+    let mut bus_has_external_ref = vec![false; n_bus];
     {
         let mut q = world.query::<&DistributedSlack>();
         for ds in q.iter(world) {
             if ds.sensor_orig < n_bus {
                 dist_slack_sensor[ds.sensor_orig] = Some(ds.target_va_rad);
+                bus_has_external_ref[ds.sensor_orig] = true;
+            }
+            for m in &ds.members {
+                if m.orig < n_bus {
+                    bus_has_external_ref[m.orig] = true;
+                }
+            }
+        }
+    }
+    {
+        let mut q = world.query::<&CoordinatedRvc>();
+        for rvc in q.iter(world) {
+            if rvc.sensor_orig < n_bus {
+                bus_has_external_ref[rvc.sensor_orig] = true;
+            }
+            for m in &rvc.members {
+                if m.orig < n_bus {
+                    bus_has_external_ref[m.orig] = true;
+                }
+            }
+        }
+    }
+    {
+        let mut q = world.query::<(Option<&HostOrigBus>, &PowerPort)>();
+        for (orig, port) in q.iter(world) {
+            let b = orig.map_or(port.bus, |o| o.0);
+            if b < n_bus {
+                bus_has_external_ref[b] = true;
             }
         }
     }
@@ -609,7 +962,32 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
-    // 2. Partition directly from the two ECS Archetype tables (`StaticNode` vs `DynamicNode`)!
+    // 2a. Optional 1-port inward Kron condensation (Channel A `TerminalUnitSpec`):
+    //     any degree-1 GSU leaf bus carrying ONLY local `PinVm + LocalReactiveCtrl` (no `PinVa`,
+    //     no cross-bus coordination, no attached 1-port device) condenses into its POI neighbor!
+    let mut is_condensed = vec![false; n_bus];
+    let mut leaf_specs_raw: Vec<(usize, OrigLeafCoupling)> = Vec::new();
+    if condense_leaves {
+        let leaf_coupling = &world.resource::<ConstraintTopology>().leaf_coupling_orig;
+        for g in 0..n_bus {
+            if pin_va[g].is_some()
+                || pin_vm[g].is_none()
+                || act_q[g].is_none()
+                || bus_has_external_ref[g]
+            {
+                continue;
+            }
+            if let Some(c) = leaf_coupling[g]
+                && !is_condensed[c.nbr]
+            {
+                is_condensed[g] = true;
+                leaf_specs_raw.push((g, c));
+            }
+        }
+    }
+
+    // 2b. Partition remaining uncondensed host buses directly from the two ECS Archetype tables
+    //     (`StaticNode` vs `DynamicNode`)!
     //    - `StaticNode` table: compiles into `J_static` (`FullDof` / real `StaticPv` / `StaticSlack`).
     //    - `DynamicNode` table:
     //      - Global backend -> enters the Dynamic Augmented Region (`DynamicAugmentedBus`).
@@ -618,13 +996,16 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     let mut is_dynamic_augmented = vec![false; n_bus];
     let mut island_va_count = vec![0usize; n_islands];
     for b in 0..n_bus {
-        if pin_va[b].is_some() || dist_slack_sensor[b].is_some() {
+        if !is_condensed[b] && (pin_va[b].is_some() || dist_slack_sensor[b].is_some()) {
             island_va_count[island_of_bus[b]] += 1;
         }
     }
 
     if global_dynamic_mode {
         for b in 0..n_bus {
+            if is_condensed[b] {
+                continue;
+            }
             if is_dynamic_tag[b] {
                 part[b] = CompiledPartition::StaticSlack;
                 is_dynamic_augmented[b] = true;
@@ -637,6 +1018,9 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     } else {
         let mut island_has_static_slack = vec![false; n_islands];
         for b in 0..n_bus {
+            if is_condensed[b] {
+                continue;
+            }
             let has_unbounded_local_va =
                 pin_va[b].is_some() && act_p[b].is_some_and(|a| !a.enforce_limits);
             let is_ds_sensor = dist_slack_sensor[b].is_some();
@@ -648,6 +1032,9 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
             }
         }
         for b in 0..n_bus {
+            if is_condensed[b] {
+                continue;
+            }
             let isl = island_of_bus[b];
             if !island_has_static_slack[isl] && !island_has_gfm_vsc[isl] && pin_va[b].is_some() {
                 part[b] = CompiledPartition::StaticSlack;
@@ -685,62 +1072,20 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         aux_entities.extend(pcc_vscs);
     }
 
-    // 3. Compute structural + setpoint fingerprint so repeated solves skip recompilation completely.
-    let mut hasher = DefaultHasher::new();
-    global_dynamic_mode.hash(&mut hasher);
-    aux_entities.len().hash(&mut hasher);
-    for &ent in &aux_entities {
-        ent.to_bits().hash(&mut hasher);
-    }
-    for b in 0..n_bus {
-        (part[b] as u8).hash(&mut hasher);
-        is_dynamic_tag[b].hash(&mut hasher);
-        is_dynamic_augmented[b].hash(&mut hasher);
-        nodal_base[b].s_fixed_pu.re.to_bits().hash(&mut hasher);
-        nodal_base[b].s_fixed_pu.im.to_bits().hash(&mut hasher);
-        nodal_base[b].v_init.re.to_bits().hash(&mut hasher);
-        nodal_base[b].v_init.im.to_bits().hash(&mut hasher);
-        if let Some(va) = pin_va[b] {
-            1u8.hash(&mut hasher);
-            va.target_va_rad.to_bits().hash(&mut hasher);
-        }
-        if let Some(ds_va) = dist_slack_sensor[b] {
-            2u8.hash(&mut hasher);
-            ds_va.to_bits().hash(&mut hasher);
-        }
-        if let Some(vm) = pin_vm[b] {
-            3u8.hash(&mut hasher);
-            vm.target_vm_pu.to_bits().hash(&mut hasher);
-        }
-        if let Some(lp) = act_p[b] {
-            lp.enforce_limits.hash(&mut hasher);
-            lp.min_pu.to_bits().hash(&mut hasher);
-            lp.max_pu.to_bits().hash(&mut hasher);
-        }
-        if let Some(lq) = act_q[b] {
-            lq.enforce_limits.hash(&mut hasher);
-            lq.min_pu.to_bits().hash(&mut hasher);
-            lq.max_pu.to_bits().hash(&mut hasher);
-        }
-    }
-    let fp = hasher.finish();
-    if prev_fp == Some(fp) {
-        return;
-    }
-
-    // 4. Build strictly contiguous 5-segment permutation:
+    // 4. Build strictly contiguous 5-segment permutation over uncondensed host buses (`0..n_host`):
     //    `[0..npq StaticPQ | npq..n_active StaticPV | n_active..n_static_buses StaticSlack | n_static_buses..n_host DynamicNode | n_host..n_host+n_aux Aux]`.
-    let mut perm_to_orig = Vec::with_capacity(n_bus);
-    let mut orig_to_perm = vec![0usize; n_bus];
+    let n_host = n_bus - leaf_specs_raw.len();
+    let mut perm_to_orig = Vec::with_capacity(n_host);
+    let mut orig_to_perm = vec![usize::MAX; n_bus];
     for b in 0..n_bus {
-        if part[b] == CompiledPartition::FullDof {
+        if !is_condensed[b] && part[b] == CompiledPartition::FullDof {
             orig_to_perm[b] = perm_to_orig.len();
             perm_to_orig.push(b);
         }
     }
     let npq = perm_to_orig.len();
     for b in 0..n_bus {
-        if part[b] == CompiledPartition::StaticPv {
+        if !is_condensed[b] && part[b] == CompiledPartition::StaticPv {
             orig_to_perm[b] = perm_to_orig.len();
             perm_to_orig.push(b);
         }
@@ -748,14 +1093,15 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     let npv = perm_to_orig.len() - npq;
     let n_active = npq + npv;
     for b in 0..n_bus {
-        if part[b] == CompiledPartition::StaticSlack && !is_dynamic_augmented[b] {
+        if !is_condensed[b] && part[b] == CompiledPartition::StaticSlack && !is_dynamic_augmented[b]
+        {
             orig_to_perm[b] = perm_to_orig.len();
             perm_to_orig.push(b);
         }
     }
     let n_static_slack = perm_to_orig.len() - n_active;
     for b in 0..n_bus {
-        if is_dynamic_augmented[b] {
+        if !is_condensed[b] && is_dynamic_augmented[b] {
             orig_to_perm[b] = perm_to_orig.len();
             perm_to_orig.push(b);
         }
@@ -763,7 +1109,7 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     let n_dyn = perm_to_orig.len() - (n_active + n_static_slack);
     let n_aux = aux_entities.len();
     let any_gfm = island_has_gfm_vsc.iter().any(|&g| g);
-    if !global_dynamic_mode && ((n_active >= n_bus && !any_gfm) || (npv + 2 * npq) == 0) {
+    if !global_dynamic_mode && ((n_active >= n_host && !any_gfm) || (npv + 2 * npq) == 0) {
         world.resource_mut::<HostState>().last_error = Some(
             "ConstraintCompileError: compiled matrix has empty active set or zero angle reference"
                 .into(),
@@ -771,7 +1117,7 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         return;
     }
 
-    // 5. Permute pure `y_bus_orig` -> `y_host`, build `mirror`, `j_pat`, `s_base_pu`, `v_init`.
+    // 5. Slice & permute pure `y_bus_orig` -> principal `y_host` (`n_host x n_host`), build `mirror`, `j_pat`.
     let y_host = {
         let topo = world.resource::<ConstraintTopology>();
         permute_csc_matrix(&topo.y_bus_orig, &orig_to_perm, &perm_to_orig)
@@ -780,10 +1126,10 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     let j_pat =
         JacobianCache::build_from_permuted(y_host.col_offsets(), y_host.row_indices(), npv, npq);
 
-    let mut s_base_pu = Vec::with_capacity(n_bus);
-    let mut v_init = Vec::with_capacity(n_bus);
-    let mut perm_to_entity = Vec::with_capacity(n_bus);
-    let mut island_of_perm = Vec::with_capacity(n_bus);
+    let mut s_base_pu = Vec::with_capacity(n_host);
+    let mut v_init = Vec::with_capacity(n_host);
+    let mut perm_to_entity = Vec::with_capacity(n_host);
+    let mut island_of_perm = Vec::with_capacity(n_host);
     let mut meshed_specs: Vec<MeshedPvSpec> = Vec::new();
 
     for (perm, &orig) in perm_to_orig.iter().enumerate() {
@@ -836,13 +1182,10 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
-    // 6. Synchronize compiled `PermIdx` (`0..n_host` for buses, `n_host..n_host+n_aux` for external aux)
-    //    & `DynamicAugmentedBus` tags onto Bus, 1-Port Device, & Augmented Entities.
+    // 6. Synchronize compiled `PermIdx` (`0..n_host` for host buses, `usize::MAX` for condensed leaves,
+    //    `n_host..n_host+n_aux` for external aux) & `DynamicAugmentedBus` tags.
     for (perm, &ent) in perm_to_entity.iter().enumerate() {
         let orig = perm_to_orig[perm];
-        if let Some(mut idx) = world.get_mut::<HostBusIndex>(ent) {
-            idx.0 = perm;
-        }
         world.entity_mut(ent).insert(PermIdx(perm));
         if is_dynamic_augmented[orig] {
             let sole_va = pin_va[orig].is_some()
@@ -856,8 +1199,15 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
             world.entity_mut(ent).remove::<DynamicAugmentedBus>();
         }
     }
+    for &(g, _) in &leaf_specs_raw {
+        let ent = bus_ent_by_orig[g];
+        world
+            .entity_mut(ent)
+            .insert(PermIdx(usize::MAX))
+            .remove::<DynamicAugmentedBus>();
+    }
     for (a, &ent) in aux_entities.iter().enumerate() {
-        world.entity_mut(ent).insert(PermIdx(n_bus + a));
+        world.entity_mut(ent).insert(PermIdx(n_host + a));
     }
     for &ent in &non_aux_vscs {
         world.entity_mut(ent).remove::<PermIdx>();
@@ -890,7 +1240,7 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
-    // 7. Replace auto-compiled `MeshedPvSpec` entities cleanly.
+    // 7. Replace auto-compiled `MeshedPvSpec` and 1-port `TerminalUnitSpec` entities cleanly.
     let stale_meshed: Vec<Entity> = {
         let mut q = world.query_filtered::<Entity, With<CompiledMeshedPv>>();
         q.iter(world).collect()
@@ -900,6 +1250,50 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     }
     for spec in meshed_specs {
         world.spawn((spec, MeshedPvState::default(), CompiledMeshedPv));
+    }
+    let stale_terms: Vec<Entity> = {
+        let mut q = world.query_filtered::<Entity, With<CompiledTerminalUnit>>();
+        q.iter(world).collect()
+    };
+    for ent in stale_terms {
+        world.despawn(ent);
+    }
+    for &(g, c) in &leaf_specs_raw {
+        let s = c.nbr;
+        let host_perm_s = orig_to_perm[s];
+        let base = nodal_base[g];
+        let v_set = pin_vm[g]
+            .map(|p| p.target_vm_pu)
+            .unwrap_or_else(|| base.v_init.norm().max(1e-3));
+        let (q_min_pu, q_max_pu) = match act_q[g] {
+            Some(q) if q.enforce_limits => (q.min_pu, q.max_pu),
+            _ => (f64::NEG_INFINITY, f64::INFINITY),
+        };
+        let src_ent = world
+            .resource::<HostEntityCatalog>()
+            .orig_bus_entities
+            .get(g)
+            .copied()
+            .flatten();
+        let spec = TerminalUnitSpec {
+            orig_g: g,
+            orig_s: s,
+            host_perm_s,
+            bus_entity: src_ent,
+            y_gg: c.y_gg,
+            y_gs: c.y_gs,
+            y_sg: c.y_sg,
+            y_ss: Complex64::new(0.0, 0.0),
+            p_spec_pu: base.s_fixed_pu.re,
+            q_fixed_pu: base.s_fixed_pu.im,
+            q_min_pu,
+            q_max_pu,
+            v_set_pu: v_set,
+            b_scale: c.y_gg.im.abs().max(1.0),
+            v_init: Complex64::from_polar(v_set, base.v_init.arg()),
+        };
+        let st = TerminalUnitState::from_spec(&spec);
+        world.spawn((spec, st, CompiledTerminalUnit));
     }
 
     // 8. Install freshly compiled `HostGrid`, `HostState`, `MatrixWorkspace<S>`, and mark borders dirty.
@@ -912,7 +1306,7 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
             .collect();
     }
     let grid = HostGrid {
-        n_host: n_bus,
+        n_host,
         npq,
         npv,
         n_static_slack,
@@ -940,13 +1334,15 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     world.insert_resource(grid);
     world.insert_resource(state);
     world.insert_resource(ws);
-    world.insert_resource(PortStampTable::new(n_bus));
-    world.insert_resource(BorderTable::new(n_bus));
+    world.insert_resource(PortStampTable::new(n_host));
+    world.insert_resource(BorderTable::new(n_host));
     world.resource_mut::<CustomBorderRegistry>().dirty = true;
     if let Some(mut native) = world.get_resource_mut::<NativeGlobalWorkspace>() {
         native.invalidate();
     }
-    world.resource_mut::<ConstraintTopology>().last_fingerprint = Some(fp);
+    world
+        .resource_mut::<ConstraintTopology>()
+        .compile_generation += 1;
 }
 
 // ============================================================================
@@ -1001,10 +1397,20 @@ fn permute_csc_matrix(
     let mut col_buf: Vec<(usize, Complex64)> = Vec::new();
 
     out_cp.push(0);
-    for &orig_col in perm_to_orig.iter().take(n) {
+    for (host_col, &orig_col) in perm_to_orig.iter().take(n).enumerate() {
         col_buf.clear();
+        let mut has_diag = false;
         for k in cp[orig_col]..cp[orig_col + 1] {
-            col_buf.push((orig_to_perm[ri[k]], vals[k]));
+            let r = orig_to_perm[ri[k]];
+            if r != usize::MAX {
+                if r == host_col {
+                    has_diag = true;
+                }
+                col_buf.push((r, vals[k]));
+            }
+        }
+        if !has_diag {
+            col_buf.push((host_col, Complex64::new(0.0, 0.0)));
         }
         col_buf.sort_unstable_by_key(|&(r, _)| r);
         for &(r, v) in &col_buf {
@@ -1015,6 +1421,58 @@ fn permute_csc_matrix(
     }
     CscMatrix::try_from_csc_data(n, n, out_cp, out_ri, out_vals)
         .expect("permuted Y_host CSC must be valid")
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OrigLeafCoupling {
+    nbr: usize,
+    y_gg: Complex64,
+    y_gs: Complex64,
+    y_sg: Complex64,
+}
+
+pub(crate) fn detect_orig_degree1_leaves(
+    y_orig: &CscMatrix<Complex64>,
+) -> Vec<Option<OrigLeafCoupling>> {
+    const MIN_COUPLING_NORM_SQR: f64 = 1e-24;
+    let n = y_orig.ncols();
+    let cp = y_orig.col_offsets();
+    let ri = y_orig.row_indices();
+    let vals = y_orig.values();
+    let mirror = mirror_positions(y_orig);
+    let mut leaves = vec![None; n];
+
+    for g in 0..n {
+        let mut diag = Complex64::new(0.0, 0.0);
+        let mut off_cnt = 0usize;
+        let mut only_p = 0usize;
+        for p in cp[g]..cp[g + 1] {
+            let r = ri[p];
+            if r == g {
+                diag = vals[p];
+            } else if vals[p].norm_sqr() > 0.0 {
+                off_cnt += 1;
+                only_p = p;
+                if off_cnt > 1 {
+                    break;
+                }
+            }
+        }
+        if off_cnt == 1 {
+            let nbr = ri[only_p];
+            let y_sg = vals[only_p];
+            let y_gs = vals[mirror[only_p]];
+            if y_sg.norm_sqr() > MIN_COUPLING_NORM_SQR && y_gs.norm_sqr() > MIN_COUPLING_NORM_SQR {
+                leaves[g] = Some(OrigLeafCoupling {
+                    nbr,
+                    y_gg: diag,
+                    y_gs,
+                    y_sg,
+                });
+            }
+        }
+    }
+    leaves
 }
 
 #[inline]
@@ -1029,7 +1487,7 @@ fn diag_abs_b_csc(y: &CscMatrix<Complex64>, col: usize) -> f64 {
     1.0
 }
 
-fn compute_orig_islands(y: &CscMatrix<Complex64>) -> (Vec<usize>, usize) {
+pub(crate) fn compute_orig_islands(y: &CscMatrix<Complex64>) -> (Vec<usize>, usize) {
     let n = y.ncols();
     let mut island_of = vec![usize::MAX; n];
     let mut queue = std::collections::VecDeque::new();

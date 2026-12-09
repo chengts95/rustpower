@@ -13,17 +13,8 @@ use num_complex::Complex64;
 
 use crate::qlim::model::LocalPvSpec;
 
-use super::{
-    super::{
-        constraint_world::{BusNodalBase, DynamicAugmentedBus, DynamicNode, StaticNode},
-        contract::*,
-        global_native::is_native_global,
-        host::KronHost,
-    },
-    ConstraintSchedulePlugin, ConstraintValidationPlugin, MeshedPvPlugin, MeshedPvSpec,
-    MeshedPvState, QlimControlConfig,
-    bus_components::*,
-};
+use super::super::{constraint_world::*, contract::*, global_native::*, host::*};
+use super::*;
 
 /// Modular Bevy `Plugin` adding local fixed-angle Slack / PQ voltage pins AND external
 /// augmented-node entities ([`DistributedSlack`], [`CoordinatedRvc`]) directly into [`KronHost`].
@@ -318,6 +309,10 @@ fn slack_emit_borders_system(
     // 1. LocalActiveSlack (On-Demand Schur)
     for (perm, pin, act, mut react) in &mut q_lp {
         let p = perm.0;
+        if p >= grid.n_host {
+            react.border_handle = None;
+            continue;
+        }
         if p >= n_active {
             react.border_handle = None;
             let p_gen = state.s_calc_total[p].re - grid.effective_s_inj(p, alpha_load).re;
@@ -367,6 +362,10 @@ fn slack_emit_borders_system(
     // 2. LocalReactiveCtrl (On-Demand Schur)
     for (perm, pin, act, mut react) in &mut q_lq {
         let p = perm.0;
+        if p >= grid.n_host {
+            react.border_handle = None;
+            continue;
+        }
         if p >= npq {
             react.border_handle = None;
             let q_gen = state.s_calc_total[p].im - grid.effective_s_inj(p, alpha_load).im;
@@ -625,6 +624,7 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
             em.remove::<StaticNode>().insert(DynamicNode);
         }
         em.insert((PinVm { target_vm_pu }, ctrl, LocalQReaction::default()));
+        self.request_recompile();
     }
 
     /// Pin phase angle on bus `orig_bus` (turns it into a fixed-angle Slack).
@@ -647,6 +647,7 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
             em.remove::<StaticNode>().insert(DynamicNode);
         }
         em.insert((PinVa { target_va_rad }, ctrl, LocalPReaction::default()));
+        self.request_recompile();
     }
 
     /// Turn a bus into a full fixed `(theta, |V|)` multi-slack reference boundary.
@@ -697,7 +698,8 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
                 max_pu,
             })
             .collect();
-        self.world_mut()
+        let ent = self
+            .world_mut()
             .spawn((
                 DistributedSlack {
                     sensor_perm: ref_perm,
@@ -708,7 +710,9 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
                 },
                 CoordValue::default(),
             ))
-            .id()
+            .id();
+        self.request_recompile();
+        ent
     }
 
     /// Spawn a standalone [`CoordinatedRvc`] augmented-node entity (`1 row + 1 col`).
@@ -735,7 +739,8 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
                 max_pu,
             })
             .collect();
-        self.world_mut()
+        let ent = self
+            .world_mut()
             .spawn((
                 CoordinatedRvc {
                     sensor_perm: target_perm,
@@ -746,7 +751,9 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
                 },
                 CoordValue::default(),
             ))
-            .id()
+            .id();
+        self.request_recompile();
+        ent
     }
 
     /// Enable bidirectional reactive-power limits (`Vtheta <-> Qtheta`) on a base Slack bus

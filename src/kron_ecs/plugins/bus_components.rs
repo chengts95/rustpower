@@ -7,19 +7,19 @@
 //!   ([`DistributedSlack`], [`CoordinatedRvc`], [`CoordValue`]).
 
 use bevy_ecs::prelude::*;
+use serde::{Deserialize, Serialize};
 
-use super::super::contract::BorderHandle;
+use super::super::contract::{BorderHandle, PermIdx};
 
 // ============================================================================
 // Tier 1: Purely Local `Copy` Bus Components (1 Host Bus = 1 Entity, ZERO group)
 // ============================================================================
 
-/// Permuted host bus index (`0..n_host`) on every bus entity in `KronHost`'s `World`.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HostBusIndex(pub usize);
+/// Alias for [`PermIdx`]: permuted host bus index (`0..n_host`, or `usize::MAX` if condensed).
+pub type HostBusIndex = PermIdx;
 
 /// Original/merged bus index on every bus entity in `KronHost`'s `World`.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct HostOrigBus(pub usize);
 
 /// Connected synchronous island ID on every bus entity in `KronHost`'s `World`.
@@ -48,13 +48,13 @@ impl HostBusEntities {
 }
 
 /// Local phase-angle pin `theta[bus] = target_va_rad` on a host bus entity.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PinVa {
     pub target_va_rad: f64,
 }
 
 /// Local active-power actuator on a host bus (self-contained, no `group`).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LocalActiveSlack {
     /// Incremental base active power offset (p.u.) added on top of `HostGrid.s_base_pu[perm].re`.
     pub base_pu: f64,
@@ -92,13 +92,13 @@ pub struct LocalPReaction {
 }
 
 /// Local voltage-magnitude pin `|V[bus]| = target_vm_pu` on a host bus entity.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PinVm {
     pub target_vm_pu: f64,
 }
 
 /// Local reactive-power actuator on a host bus (self-contained, no `group`).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct LocalReactiveCtrl {
     pub base_pu: f64,
     pub min_pu: f64,
@@ -135,11 +135,11 @@ pub struct LocalQReaction {
 }
 
 /// Marker forbidding any active-power actuator (local or external augmented node) on this bus.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct HardFixedP;
 
 /// Marker forbidding any reactive-power actuator (local or external augmented node) on this bus.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct HardFixedQ;
 
 // ============================================================================
@@ -147,8 +147,9 @@ pub struct HardFixedQ;
 // ============================================================================
 
 /// One bus port connected to an external augmented-node constraint ([`DistributedSlack`] or [`CoordinatedRvc`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct CoordMember {
+    #[serde(skip)]
     pub perm: usize,
     pub orig: usize,
     pub weight: f64,
@@ -158,8 +159,9 @@ pub struct CoordMember {
 }
 
 /// External augmented-node entity for multi-unit distributed active-power sharing (`rho_P`).
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, Serialize, Deserialize)]
 pub struct DistributedSlack {
+    #[serde(skip)]
     pub sensor_perm: usize,
     pub sensor_orig: usize,
     pub target_va_rad: f64,
@@ -168,8 +170,9 @@ pub struct DistributedSlack {
 }
 
 /// External augmented-node entity for multi-unit coordinated reactive voltage control (`rho_Q`).
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, Serialize, Deserialize)]
 pub struct CoordinatedRvc {
+    #[serde(skip)]
     pub sensor_perm: usize,
     pub sensor_orig: usize,
     pub target_vm_pu: f64,

@@ -26,16 +26,7 @@ use crate::basic::{
     solver::{DefaultSolver, Solve},
 };
 
-use super::{
-    contract::{
-        BorderTable, CustomBorderRegistry, HostCommand, HostCommandPipe, HostEntityCatalog,
-        HostGrid, HostSolveOptions, HostState, HostTimings, PortStampTable, SolverCompile,
-        SolverPost, SolverPre, SolverReset, SolverUpdate, SolverValidate,
-    },
-    kernel::{
-        HostMatrixPlugin, MatrixWorkspace, assemble_host_residual, compute_grid_power_and_inv_vmag,
-    },
-};
+use super::{contract::*, kernel::*};
 
 /// Result returned by [`KronHost::solve`].
 #[derive(Clone, Debug)]
@@ -363,17 +354,27 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             .resource_mut::<MatrixWorkspace<S>>()
             .reset_run_stats();
 
-        // Phase 0a: pre-solve validation gatekeepers (zero cost if no validation plugin installed).
-        self.world.resource_mut::<HostState>().last_error = None;
-        self.world.run_schedule(SolverValidate);
-        if let Some(val_err) = self.world.resource::<HostState>().last_error.clone() {
-            return self.build_early_error_report(started, val_err);
-        }
+        // Phase 0a & 0b: flush explicit `ConstraintCommandPipe` (numeric diffs run in-place with
+        // 0 recompiles; `RebuildStructure` runs `SolverValidate -> SolverCompile` once; empty pipe = 0.00 ms).
+        let run_validate_compile = if self
+            .world
+            .contains_resource::<super::constraint_world::ConstraintCommandPipe>()
+        {
+            self.flush_constraint_commands()
+        } else {
+            true
+        };
+        if run_validate_compile {
+            self.world.resource_mut::<HostState>().last_error = None;
+            self.world.run_schedule(SolverValidate);
+            if let Some(val_err) = self.world.resource::<HostState>().last_error.clone() {
+                return self.build_early_error_report(started, val_err);
+            }
 
-        // Phase 0b: compile Constraint SubWorld -> HostGrid / MatrixWorkspace / Border slots.
-        self.world.run_schedule(SolverCompile);
-        if let Some(compile_err) = self.world.resource::<HostState>().last_error.clone() {
-            return self.build_early_error_report(started, compile_err);
+            self.world.run_schedule(SolverCompile);
+            if let Some(compile_err) = self.world.resource::<HostState>().last_error.clone() {
+                return self.build_early_error_report(started, compile_err);
+            }
         }
 
         // Phase 0c: apply queued commands & reset solver state for fresh Newton solve.
@@ -436,18 +437,60 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 v_orig[orig] = state.v[perm];
             }
         }
+        let v_host = state.v.clone();
+        let factorizations = ws.factorizations;
+        let resolves = ws.resolves;
+        let symbolic_builds = ws.symbolic_builds;
+        let k_max = ws.k_max;
+        let timings = ws.timings;
+
+        // Back-fill voltages & LocalQReaction of 1-port condensed leaf generator substructures.
+        {
+            let mut leaf_results: Vec<(usize, f64)> = Vec::new();
+            let mut q = self.world.query::<(
+                &super::plugins::TerminalUnitSpec,
+                &super::plugins::TerminalUnitState,
+            )>();
+            for (spec, st) in q.iter(&self.world) {
+                if spec.orig_g < v_orig.len() {
+                    v_orig[spec.orig_g] = st.v_g;
+                }
+                leaf_results.push((spec.orig_g, st.q_gen_pu));
+            }
+            if !leaf_results.is_empty()
+                && let Some(buses) = self
+                    .world
+                    .get_resource::<super::plugins::HostBusEntities>()
+                    .cloned()
+            {
+                for (orig_g, q_gen_pu) in leaf_results {
+                    if let Some(ent) = buses.by_orig(orig_g) {
+                        let base_pu = self
+                            .world
+                            .get::<super::plugins::LocalReactiveCtrl>(ent)
+                            .map_or(0.0, |c| c.base_pu);
+                        if let Some(mut rq) =
+                            self.world.get_mut::<super::plugins::LocalQReaction>(ent)
+                        {
+                            rq.value = q_gen_pu - base_pu;
+                            rq.border_handle = None;
+                        }
+                    }
+                }
+            }
+        }
 
         HostSolveReport {
             converged,
             iterations,
             max_mismatch,
-            v_host: state.v.clone(),
+            v_host,
             v_orig,
-            factorizations: ws.factorizations,
-            resolves: ws.resolves,
-            symbolic_builds: ws.symbolic_builds,
-            k_max: ws.k_max,
-            timings: ws.timings,
+            factorizations,
+            resolves,
+            symbolic_builds,
+            k_max,
+            timings,
             elapsed: started.elapsed(),
             error,
         }

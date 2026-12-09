@@ -16,13 +16,14 @@
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use num_complex::Complex64;
+use serde::{Deserialize, Serialize};
 
 use crate::kron_ecs::contract::{HostState, PortStamp, PowerPort, PreSet, SolverPre};
 
 const CIRCLE_EPS: f64 = 1e-12;
 
 /// Inverter priority when total commanded apparent power exceeds `s_max_pu`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum InverterPriority {
     /// Active power P is served first; reactive power Q is capped by `sqrt(S_max^2 - P^2)`.
     #[default]
@@ -32,7 +33,7 @@ pub enum InverterPriority {
 }
 
 /// Active physical constraint status reported after solving.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum StorageLimitStatus {
     #[default]
     Interior,
@@ -46,7 +47,7 @@ pub enum StorageLimitStatus {
 /// Four-breakpoint piecewise-linear droop characteristic `y(|V|)` with exact slope `dy/d|V|`.
 ///
 /// Breakpoints must satisfy `v_low < v_db_low <= v_db_high < v_high`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct PiecewiseDroop {
     pub v_low: f64,
     pub v_db_low: f64,
@@ -117,7 +118,7 @@ impl PiecewiseDroop {
 ///
 /// Knows nothing about bus indices, sparse matrices, or solver backends; pair with
 /// [`PowerPort`] and [`StorageState`] on an entity.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Storage {
     pub sbase_mva: f64,
     pub in_service: bool,
@@ -197,7 +198,7 @@ impl Storage {
 }
 
 /// Persistent internal state and solved operating point of a storage element (ECS component).
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct StorageState {
     pub soc: f64,
     pub p_abs_pu: f64,

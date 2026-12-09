@@ -23,15 +23,7 @@ use crate::{
 };
 
 use super::{
-    constraint_world::{ConstraintTopology, DynamicAugmentedBus},
-    contract::*,
-    kernel::{MatrixWorkspace, assemble_host_jacobian_into},
-    plugins::{
-        CoordValue, CoordinatedRvc, DistributedSlack, HostBusEntities, LocalActiveSlack,
-        LocalPReaction, LocalQReaction, LocalReactiveCtrl, PinVa, PinVm, QlimControlConfig,
-        VscControl, VscConverter, VscReactiveControl, VscState,
-        slack_constraints::{diag_abs_b, eval_box_mcp_stateless},
-    },
+    constraint_world::*, contract::*, kernel::*, plugins::slack_constraints::*, plugins::*,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -79,7 +71,7 @@ pub fn is_native_global(
 /// Pure flat-array CSC direct-fill workspace for the Native 5-Segment Global solver.
 #[derive(Resource, Default)]
 pub struct NativeGlobalWorkspace {
-    compiled_fingerprint: Option<u64>,
+    compiled_generation: u64,
     dyn_stencils: Vec<DynBusStencil>,
     dyn_edges: Vec<DynEdgePos>,
     aux_stencils: Vec<AuxStencil>,
@@ -112,7 +104,7 @@ fn find_csc_pos(col_ptrs: &[usize], row_indices: &[usize], row: usize, col: usiz
 
 impl NativeGlobalWorkspace {
     pub fn invalidate(&mut self) {
-        self.compiled_fingerprint = None;
+        self.compiled_generation = 0;
     }
 
     fn ensure_iter_buffers(&mut self, n_dyn: usize, n_aux: usize) {
@@ -133,13 +125,14 @@ impl NativeGlobalWorkspace {
         self.dyn_vm_rhs.fill(0.0);
         self.aux_active.fill(false);
         self.aux_rhs.fill(0.0);
+        self.aux_member_weight.fill(0.0);
         self.aux_vsc_u.fill([0.0; 2]);
     }
 
     #[allow(clippy::too_many_arguments)]
     fn rebuild<S: Solve + Send + Sync + 'static>(
         &mut self,
-        fp: Option<u64>,
+        compile_gen: u64,
         grid: &HostGrid,
         q_ds: &Query<(&PermIdx, &DistributedSlack)>,
         q_rvc: &Query<(&PermIdx, &CoordinatedRvc)>,
@@ -450,7 +443,30 @@ impl NativeGlobalWorkspace {
         ws.j_values.resize(ws.row_indices.len(), 0.0);
         ws.solver.reset();
         ws.symbolic_ready = false;
-        self.compiled_fingerprint = fp;
+        self.compiled_generation = compile_gen;
+    }
+}
+
+/// `SolverCompile` (`CompileSet::ReserveBorders`, Native Global only): pre-build all CSC direct-fill
+/// stencils and pre-size `aux_member_weight` immediately after `BuildHostGrid` so `SolverPre` has
+/// zero heap allocations from iteration 0 onward.
+#[allow(clippy::too_many_arguments)]
+pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
+    topo: Res<ConstraintTopology>,
+    grid: Res<HostGrid>,
+    state: Res<HostState>,
+    q_ds: Query<(&PermIdx, &DistributedSlack)>,
+    q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
+    q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+    mut ws: ResMut<MatrixWorkspace<S>>,
+    mut native: ResMut<NativeGlobalWorkspace>,
+) {
+    if state.last_error.is_some() {
+        return;
+    }
+    let compile_gen = topo.compile_generation();
+    if native.compiled_generation != compile_gen {
+        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &mut ws);
     }
 }
 
@@ -577,9 +593,6 @@ pub fn native_global_eval_system(
     let alpha_load = state.loading_alpha;
 
     native.ensure_iter_buffers(n_dyn, n_aux);
-
-    // Track per-aux member weights in a temporary per-aux slice (reuses pre-sized buffer when compiled).
-    let mut member_weights_by_aux: Vec<Vec<f64>> = vec![Vec::new(); n_aux];
     let mut extra = 0.0_f64;
 
     // 1. Evaluate External Aux: DistributedSlack
@@ -597,9 +610,8 @@ pub fn native_global_eval_system(
         cv.value = rho;
 
         let mut any_unsat = false;
-        let mw = &mut member_weights_by_aux[a];
-        mw.reserve(ds.members.len());
-        for m in &ds.members {
+        let m_base = native.aux_stencils[a].member_start;
+        for (m_idx, m) in ds.members.iter().enumerate() {
             let raw = m.base_pu + m.weight * rho;
             let (p_val, clamped) = if !enforce {
                 (raw, false)
@@ -615,9 +627,7 @@ pub fn native_global_eval_system(
             }
             if !clamped {
                 any_unsat = true;
-                mw.push(-m.weight);
-            } else {
-                mw.push(0.0);
+                native.aux_member_weight[m_base + m_idx] = -m.weight;
             }
         }
         if !any_unsat {
@@ -671,9 +681,8 @@ pub fn native_global_eval_system(
         );
         let active = regulating && any_unsat;
 
-        let mw = &mut member_weights_by_aux[a];
-        mw.reserve(rvc.members.len());
-        for m in &rvc.members {
+        let m_base = native.aux_stencils[a].member_start;
+        for (m_idx, m) in rvc.members.iter().enumerate() {
             let raw = m.base_pu + m.weight * rho_q;
             let (q_val, clamped) = if !enforce {
                 (raw, false)
@@ -688,9 +697,7 @@ pub fn native_global_eval_system(
                 native.dyn_q_extra[m.perm - n_static] += q_val;
             }
             if active && !clamped {
-                mw.push(-m.weight);
-            } else {
-                mw.push(0.0);
+                native.aux_member_weight[m_base + m_idx] = -m.weight;
             }
         }
 
@@ -724,12 +731,6 @@ pub fn native_global_eval_system(
             native.aux_active[a] = false;
             native.aux_rhs[a] = 0.0;
         }
-    }
-
-    // Flatten member weights in exact `0..n_aux` order.
-    native.aux_member_weight.clear();
-    for mw in &member_weights_by_aux {
-        native.aux_member_weight.extend_from_slice(mw);
     }
 
     // 4. Evaluate all DynamicNode buses (`perm ∈ n_static_buses .. n_host`)
@@ -890,9 +891,9 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     state.schur_fallback_used = false;
 
     let t_asm = Instant::now();
-    let fp = topo.last_fingerprint();
-    if native.compiled_fingerprint != fp {
-        native.rebuild(fp, &grid, &q_ds, &q_rvc, &q_vsc, &mut ws);
+    let compile_gen = topo.compile_generation();
+    if native.compiled_generation != compile_gen {
+        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &mut ws);
     }
 
     let n0 = grid.n_state();
@@ -921,7 +922,15 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
         }
 
         // 3. Direct-fill dynamic buses `0..n_dyn` (zero binary search, zero BorderPort!).
+        //    Any pinned variable with zero RHS (`!emit && |rhs| <= 1e-14`) has exact zero step
+        //    `dx == 0`, so we leave its column entries at their default `0.0` (isolated `1.0` diag).
+        let n_static = grid.n_static_buses();
         let y = grid.y_host.values();
+        let is_va_active =
+            |d_idx: usize| native.dyn_emit_phys_p[d_idx] || native.dyn_va_rhs[d_idx].abs() > 1e-14;
+        let is_vm_active =
+            |d_idx: usize| native.dyn_emit_phys_q[d_idx] || native.dyn_vm_rhs[d_idx].abs() > 1e-14;
+
         for d in 0..n_dyn {
             let st = native.dyn_stencils[d];
             let g = st.perm;
@@ -934,17 +943,27 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
             });
             let emit_p = native.dyn_emit_phys_p[d];
             let emit_q = native.dyn_emit_phys_q[d];
+            let act_va = is_va_active(d);
+            let act_vm = is_vm_active(d);
 
-            // 3a. Column coupling into static rows `0..n_active` (always active).
+            // 3a. Column coupling into static rows `0..n_active` (skip inactive `0`-step columns!).
             let edges = &native.dyn_edges[st.edge_start..st.edge_end];
-            for e in edges {
-                if e.u_va_p != usize::MAX {
-                    let c_ig = state.v[e.neighbor] * (y[e.y_pos] * vg).conj();
-                    j_values[e.u_va_p] = c_ig.im;
-                    j_values[e.u_vm_p] = c_ig.re * inv_vg;
-                    if e.u_va_q != usize::MAX {
-                        j_values[e.u_va_q] = -c_ig.re;
-                        j_values[e.u_vm_q] = c_ig.im * inv_vg;
+            if act_va || act_vm {
+                for e in edges {
+                    if e.u_va_p != usize::MAX {
+                        let c_ig = state.v[e.neighbor] * (y[e.y_pos] * vg).conj();
+                        if act_va {
+                            j_values[e.u_va_p] = c_ig.im;
+                            if e.u_va_q != usize::MAX {
+                                j_values[e.u_va_q] = -c_ig.re;
+                            }
+                        }
+                        if act_vm {
+                            j_values[e.u_vm_p] = c_ig.re * inv_vg;
+                            if e.u_vm_q != usize::MAX {
+                                j_values[e.u_vm_q] = c_ig.im * inv_vg;
+                            }
+                        }
                     }
                 }
             }
@@ -958,14 +977,27 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
                     let y_gj = y[e.mirror_pos];
                     if j == g {
                         j_values[e.p_row_va] = -s_grid_g.im - vmg * vmg * y_gj.im + dj00;
-                        j_values[e.p_row_vm] = (s_grid_g.re + vmg * vmg * y_gj.re) * inv_vg + dj01;
-                    } else if e.p_row_va != usize::MAX || e.p_row_vm != usize::MAX {
-                        let c_gj = vg * (y_gj * state.v[j]).conj();
-                        if e.p_row_va != usize::MAX {
-                            j_values[e.p_row_va] = c_gj.im;
+                        if act_vm {
+                            j_values[e.p_row_vm] =
+                                (s_grid_g.re + vmg * vmg * y_gj.re) * inv_vg + dj01;
                         }
-                        if e.p_row_vm != usize::MAX {
-                            j_values[e.p_row_vm] = c_gj.re * state.inv_vmag[j];
+                    } else if e.p_row_va != usize::MAX || e.p_row_vm != usize::MAX {
+                        let (j_va_ok, j_vm_ok) = if j >= n_static {
+                            let dj = j - n_static;
+                            (is_va_active(dj), is_vm_active(dj))
+                        } else {
+                            (true, true)
+                        };
+                        if (j_va_ok && e.p_row_va != usize::MAX)
+                            || (j_vm_ok && e.p_row_vm != usize::MAX)
+                        {
+                            let c_gj = vg * (y_gj * state.v[j]).conj();
+                            if j_va_ok && e.p_row_va != usize::MAX {
+                                j_values[e.p_row_va] = c_gj.im;
+                            }
+                            if j_vm_ok && e.p_row_vm != usize::MAX {
+                                j_values[e.p_row_vm] = c_gj.re * state.inv_vmag[j];
+                            }
                         }
                     }
                 }
@@ -979,15 +1011,27 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
                     let j = e.neighbor;
                     let y_gj = y[e.mirror_pos];
                     if j == g {
-                        j_values[e.q_row_va] = s_grid_g.re - vmg * vmg * y_gj.re + dj10;
+                        if act_va {
+                            j_values[e.q_row_va] = s_grid_g.re - vmg * vmg * y_gj.re + dj10;
+                        }
                         j_values[e.q_row_vm] = (s_grid_g.im - vmg * vmg * y_gj.im) * inv_vg + dj11;
                     } else if e.q_row_va != usize::MAX || e.q_row_vm != usize::MAX {
-                        let c_gj = vg * (y_gj * state.v[j]).conj();
-                        if e.q_row_va != usize::MAX {
-                            j_values[e.q_row_va] = -c_gj.re;
-                        }
-                        if e.q_row_vm != usize::MAX {
-                            j_values[e.q_row_vm] = c_gj.im * state.inv_vmag[j];
+                        let (j_va_ok, j_vm_ok) = if j >= n_static {
+                            let dj = j - n_static;
+                            (is_va_active(dj), is_vm_active(dj))
+                        } else {
+                            (true, true)
+                        };
+                        if (j_va_ok && e.q_row_va != usize::MAX)
+                            || (j_vm_ok && e.q_row_vm != usize::MAX)
+                        {
+                            let c_gj = vg * (y_gj * state.v[j]).conj();
+                            if j_va_ok && e.q_row_va != usize::MAX {
+                                j_values[e.q_row_va] = -c_gj.re;
+                            }
+                            if j_vm_ok && e.q_row_vm != usize::MAX {
+                                j_values[e.q_row_vm] = c_gj.im * state.inv_vmag[j];
+                            }
                         }
                     }
                 }
