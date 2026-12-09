@@ -1,16 +1,22 @@
-//! Modular FEM/MNA Constraint Plugins plugged directly into [`KronHost`].
+//! Modular Nodal & Augmented-Node Constraint Plugins plugged directly into [`KronHost`].
 //!
-//! Zero separate solver, zero duplicate Newton loop, zero `Vec` inside components, zero
-//! `ControlMode` state-machine enums, and zero `group` fields on local units:
+//! Strict two-tier ECS ontology (zero second solver, zero duplicate Newton loop):
 //!
-//! 1. [`ConstraintValidationPlugin`]: registers pure Bevy ECS `Query` conflict gatekeeper systems
-//!    in [`SolverValidate`] so illegal component combinations on Host Bus entities halt
-//!    [`KronHost::solve`] immediately before iteration 0.
-//! 2. [`SlackControlPlugin`]: plugs multi-fixed-angle Slack (with optional `P_lim`), multi-unit
-//!    distributed active-power sharing (`CoordP` / `rho_P`, with optional `P_lim`), arbitrary PQ
-//!    voltage pins (`PinVm`), and symmetric multi-unit RVC (`CoordQ` / `rho_Q`) directly into
-//!    `KronHost`'s [`PortStampTable`] and [`BorderTable`] — executing natively on **both**
-//!    Wavefront Schur (`HostMatrixPlugin`) and Global (`GlobalAugmentedMatrixPlugin`) backends!
+//! 1. **Bus Entity (1 Host Bus = 1 Entity, purely local `Copy` components, ZERO cross-bus tags)**:
+//!    - Local active-power / angle boundary: [`PinVa`] + [`LocalActiveSlack`] (+ [`LocalPReaction`])
+//!    - Local reactive-power / voltage boundary: [`PinVm`] + [`LocalReactiveCtrl`] (+ [`LocalQReaction`])
+//!    - Hard fixed-injection guards: [`HardFixedP`], [`HardFixedQ`]
+//!    - Bus entities NEVER hold `group` / `coord` / cross-bus coordination fields.
+//!
+//! 2. **Augmented-Node Entity (1 Cross-Bus Constraint = 1 External Entity = 1 Augmented Row/Col)**:
+//!    - [`DistributedSlack`] + [`CoordValue`]: multi-unit active-power sharing (`rho_P`) anchored
+//!      at a reference Slack bus, completely external to all Bus entities.
+//!    - [`CoordinatedRvc`] + [`CoordValue`]: multi-unit remote voltage control (`rho_Q`) anchored
+//!      at a target bus, completely external to all Bus entities.
+//!
+//! Both tiers communicate with `SolverUpdate` strictly through [`PortStampTable`] (Channel A) and
+//! [`BorderTable`] (Channel B), so **both** Wavefront Schur (`HostMatrixPlugin`) and Global sparse
+//! assembly (`GlobalAugmentedMatrixPlugin`) execute them natively to machine precision.
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
@@ -31,7 +37,7 @@ use super::{
 };
 
 // ============================================================================
-// Flat `Copy` Bus Components (1 Host Bus = 1 Entity, ZERO `Vec`, ZERO `enum` FSM)
+// Tier 1: Purely Local `Copy` Bus Components (1 Host Bus = 1 Entity, ZERO group)
 // ============================================================================
 
 /// Permuted host bus index (`0..n_host`) on every bus entity in `KronHost`'s `World`.
@@ -67,10 +73,10 @@ impl HostBusEntities {
     }
 }
 
-/// Pins `theta[bus] = target_va_rad` (`e_r^T` row) on a host bus entity.
+/// Local phase-angle pin `theta[bus] = target_va_rad` on an active host bus entity.
 ///
-/// Must pair on the same bus entity with either [`LocalActiveSlack`] (local fixed-angle slack)
-/// or [`CoordPAnchor`] (reference bus of a shared [`CoordP`] distributed slack).
+/// Must pair on the same Bus entity with [`LocalActiveSlack`]. Cross-bus angle/power sharing
+/// lives on an external [`DistributedSlack`] augmented-node entity instead.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PinVa {
     pub target_va_rad: f64,
@@ -114,7 +120,10 @@ pub struct LocalPReaction {
     pub(crate) custom_slot: Option<usize>,
 }
 
-/// Pins `|V[bus]| = target_vm_pu` (`E_c^T` row) on a PQ host bus entity (`perm < npq`).
+/// Local voltage-magnitude pin `|V[bus]| = target_vm_pu` on a PQ host bus entity (`perm < npq`).
+///
+/// Must pair on the same Bus entity with [`LocalReactiveCtrl`]. Cross-bus remote voltage control
+/// lives on an external [`CoordinatedRvc`] augmented-node entity instead.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PinVm {
     pub target_vm_pu: f64,
@@ -157,62 +166,55 @@ pub struct LocalQReaction {
     pub(crate) custom_slot: Option<usize>,
 }
 
-/// Marker forbidding any active-power actuator (`LocalActiveSlack` or `ShareActive`) on this bus.
+/// Marker forbidding any active-power actuator (local or external augmented node) on this bus.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct HardFixedP;
 
-/// Marker forbidding any reactive-power actuator (`LocalReactiveCtrl` or `ShareReactive`) on this bus.
+/// Marker forbidding any reactive-power actuator (local or external augmented node) on this bus.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct HardFixedQ;
 
-/// Marks that this base-reference bus's active balance is anchored to the referenced [`CoordP`] entity.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CoordPAnchor(pub Entity);
+// ============================================================================
+// Tier 2: External Augmented-Node Entities (1 Cross-Bus Constraint = 1 Row/Col)
+// ============================================================================
 
-/// Marks that this bus's [`PinVm`] sensor row is owned by the referenced [`CoordQ`] entity.
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CoordQAnchor(pub Entity);
+/// One bus port connected to an external augmented-node constraint ([`DistributedSlack`] or [`CoordinatedRvc`]).
+#[derive(Clone, Copy, Debug)]
+pub struct CoordMember {
+    pub perm: usize,
+    pub orig: usize,
+    pub weight: f64,
+    pub base_pu: f64,
+    pub min_pu: f64,
+    pub max_pu: f64,
+}
 
-/// Bus participates in a shared [`CoordP`] distributed active-power coordination scalar `rho_P`.
+/// External augmented-node entity for multi-unit distributed active-power sharing (`rho_P`).
 ///
-/// - On the base reference slack bus (`perm >= n_active`): `base_pu + weight * rho_P` is the
-///   total active generation at the reference bus (compared against `s_calc_total[r].re - s_base_pu[r].re`).
-/// - On active non-reference buses (`perm < n_active`): `base_pu + weight * rho_P` is injected
-///   incrementally on top of `s_base_pu[perm].re`.
-#[derive(Component, Clone, Copy, Debug)]
-pub struct ShareActive {
-    pub coord: Entity,
-    pub weight: f64,
-    pub base_pu: f64,
-    pub min_pu: f64,
-    pub max_pu: f64,
-}
-
-/// Bus participates in a shared [`CoordQ`] coordinated reactive-power scalar `rho_Q` (RVC).
-#[derive(Component, Clone, Copy, Debug)]
-pub struct ShareReactive {
-    pub coord: Entity,
-    pub weight: f64,
-    pub base_pu: f64,
-    pub min_pu: f64,
-    pub max_pu: f64,
-}
-
-/// Shared active-power coordination scalar node (`rho_P`) anchored at a base slack bus `sensor_perm >= n_active`.
-#[derive(Component, Clone, Copy, Debug)]
-pub struct CoordP {
+/// Represents 1 augmented row (reference Slack bus active balance) and 1 augmented column
+/// (`-w_i` on each participating bus), touching ZERO components on individual Bus entities.
+#[derive(Component, Clone, Debug)]
+pub struct DistributedSlack {
     pub sensor_perm: usize,
+    pub sensor_orig: usize,
     pub enforce_limits: bool,
+    pub members: Vec<CoordMember>,
 }
 
-/// Shared reactive-power coordination scalar node (`rho_Q`) anchored at `sensor_perm`.
-#[derive(Component, Clone, Copy, Debug)]
-pub struct CoordQ {
+/// External augmented-node entity for multi-unit coordinated reactive voltage control (`rho_Q`).
+///
+/// Represents 1 augmented row (`|V_target| = target_vm_pu`) and 1 augmented column (`-w_i` on each
+/// participating PQ actuator bus), touching ZERO components on individual Bus entities.
+#[derive(Component, Clone, Debug)]
+pub struct CoordinatedRvc {
     pub sensor_perm: usize,
+    pub sensor_orig: usize,
+    pub target_vm_pu: f64,
     pub enforce_limits: bool,
+    pub members: Vec<CoordMember>,
 }
 
-/// Solved shared coordination scalar value (`rho_P` or `rho_Q`) on a [`CoordP`] or [`CoordQ`] entity.
+/// Solved scalar coordination variable (`rho_P` or `rho_Q`) on an external augmented-node entity.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CoordValue {
     pub value: f64,
@@ -221,13 +223,14 @@ pub struct CoordValue {
 }
 
 // ============================================================================
-// Plugin 1: `ConstraintValidationPlugin` (Pure Bevy ECS Query Gatekeepers)
+// Plugin 1: `ConstraintValidationPlugin` (Local Query + 4-DOF Ownership Gatekeepers)
 // ============================================================================
 
-/// Installs `HostBusEntities` and pure Bevy ECS `Query` conflict gatekeepers into [`SolverValidate`].
-///
-/// Any illegal component combination attached to a Host Bus entity halts [`KronHost::solve`]
-/// immediately before iteration 0 with a descriptive error in `HostSolveReport.error`.
+/// Installs `HostBusEntities` and conflict gatekeepers into [`SolverValidate`]:
+/// 1. Pure Bevy ECS `Query` gatekeepers for local Bus-entity component conflicts;
+/// 2. 4-bit per-bus DOF ownership table (`VA_ROW | VM_ROW | P_COL | Q_COL`) catching any
+///    conflict between local Bus components and external augmented-node entities (`DistributedSlack`,
+///    `CoordinatedRvc`) or between multiple external augmented-node entities.
 #[derive(Default)]
 pub struct ConstraintValidationPlugin;
 
@@ -240,10 +243,8 @@ impl Plugin for ConstraintValidationPlugin {
                 gate_unactuated_pin_va,
                 gate_unactuated_pin_vm,
                 gate_unpinned_local_actuators,
-                gate_conflicting_active_ownership,
-                gate_conflicting_reactive_ownership,
-                gate_hard_fixed_power_conflicts,
-                gate_values_and_coord_bindings,
+                gate_hard_fixed_local_conflicts,
+                gate_dof_ownership_and_bounds,
             )
                 .chain(),
         );
@@ -289,20 +290,13 @@ fn fail_validation(state: &mut HostState, msg: String) {
 
 fn gate_unactuated_pin_va(
     mut state: ResMut<HostState>,
-    q: Query<
-        &HostOrigBus,
-        (
-            With<PinVa>,
-            Without<LocalActiveSlack>,
-            Without<CoordPAnchor>,
-        ),
-    >,
+    q: Query<&HostOrigBus, (With<PinVa>, Without<LocalActiveSlack>)>,
 ) {
     if let Some(b) = q.iter().next() {
         fail_validation(
             &mut state,
             format!(
-                "UnactuatedPinVa: bus {} has PinVa with neither LocalActiveSlack nor CoordPAnchor",
+                "UnactuatedPinVa: bus {} has PinVa without LocalActiveSlack",
                 b.0
             ),
         );
@@ -311,20 +305,13 @@ fn gate_unactuated_pin_va(
 
 fn gate_unactuated_pin_vm(
     mut state: ResMut<HostState>,
-    q: Query<
-        &HostOrigBus,
-        (
-            With<PinVm>,
-            Without<LocalReactiveCtrl>,
-            Without<CoordQAnchor>,
-        ),
-    >,
+    q: Query<&HostOrigBus, (With<PinVm>, Without<LocalReactiveCtrl>)>,
 ) {
     if let Some(b) = q.iter().next() {
         fail_validation(
             &mut state,
             format!(
-                "UnactuatedPinVm: bus {} has PinVm with neither LocalReactiveCtrl nor CoordQAnchor",
+                "UnactuatedPinVm: bus {} has PinVm without LocalReactiveCtrl",
                 b.0
             ),
         );
@@ -356,70 +343,16 @@ fn gate_unpinned_local_actuators(
     }
 }
 
-fn gate_conflicting_active_ownership(
+fn gate_hard_fixed_local_conflicts(
     mut state: ResMut<HostState>,
-    q: Query<
-        &HostOrigBus,
-        (
-            With<LocalActiveSlack>,
-            Or<(With<ShareActive>, With<CoordPAnchor>)>,
-        ),
-    >,
-) {
-    if let Some(b) = q.iter().next() {
-        fail_validation(
-            &mut state,
-            format!(
-                "ConflictingActiveOwnership: bus {} simultaneously carries LocalActiveSlack and shared active coordination",
-                b.0
-            ),
-        );
-    }
-}
-
-fn gate_conflicting_reactive_ownership(
-    mut state: ResMut<HostState>,
-    q: Query<
-        &HostOrigBus,
-        (
-            With<LocalReactiveCtrl>,
-            Or<(With<ShareReactive>, With<CoordQAnchor>)>,
-        ),
-    >,
-) {
-    if let Some(b) = q.iter().next() {
-        fail_validation(
-            &mut state,
-            format!(
-                "ConflictingReactiveOwnership: bus {} simultaneously carries LocalReactiveCtrl and shared reactive coordination",
-                b.0
-            ),
-        );
-    }
-}
-
-fn gate_hard_fixed_power_conflicts(
-    mut state: ResMut<HostState>,
-    q_p: Query<
-        &HostOrigBus,
-        (
-            With<HardFixedP>,
-            Or<(With<LocalActiveSlack>, With<ShareActive>)>,
-        ),
-    >,
-    q_q: Query<
-        &HostOrigBus,
-        (
-            With<HardFixedQ>,
-            Or<(With<LocalReactiveCtrl>, With<ShareReactive>)>,
-        ),
-    >,
+    q_p: Query<&HostOrigBus, (With<HardFixedP>, With<LocalActiveSlack>)>,
+    q_q: Query<&HostOrigBus, (With<HardFixedQ>, With<LocalReactiveCtrl>)>,
 ) {
     if let Some(b) = q_p.iter().next() {
         fail_validation(
             &mut state,
             format!(
-                "HardFixedPConflict: bus {} is marked HardFixedP but carries an active actuator",
+                "HardFixedPConflict: bus {} is marked HardFixedP but carries LocalActiveSlack",
                 b.0
             ),
         );
@@ -428,38 +361,45 @@ fn gate_hard_fixed_power_conflicts(
         fail_validation(
             &mut state,
             format!(
-                "HardFixedQConflict: bus {} is marked HardFixedQ but carries a reactive actuator",
+                "HardFixedQConflict: bus {} is marked HardFixedQ but carries LocalReactiveCtrl",
                 b.0
             ),
         );
     }
 }
 
+const DOF_VA_ROW: u8 = 1 << 0;
+const DOF_VM_ROW: u8 = 1 << 1;
+const DOF_P_COL: u8 = 1 << 2;
+const DOF_Q_COL: u8 = 1 << 3;
+const DOF_HARD_P: u8 = 1 << 4;
+const DOF_HARD_Q: u8 = 1 << 5;
+
 #[allow(clippy::too_many_arguments)]
-fn gate_values_and_coord_bindings(
+fn gate_dof_ownership_and_bounds(
     grid: Res<HostGrid>,
     buses: Res<HostBusEntities>,
     mut state: ResMut<HostState>,
-    q_va: Query<(
-        &HostBusIndex,
-        &HostOrigBus,
-        &PinVa,
-        Option<&LocalActiveSlack>,
-    )>,
-    q_vm: Query<(
-        &HostBusIndex,
-        &HostOrigBus,
-        &PinVm,
-        Option<&LocalReactiveCtrl>,
-    )>,
-    q_cp: Query<(Entity, &CoordP)>,
-    q_cq: Query<(Entity, &CoordQ)>,
-    q_sp: Query<(&HostBusIndex, &HostOrigBus, &HostIslandId, &ShareActive)>,
-    q_sq: Query<(&HostBusIndex, &HostOrigBus, &HostIslandId, &ShareReactive)>,
+    q_va: Query<(&HostBusIndex, &HostOrigBus, &PinVa, &LocalActiveSlack)>,
+    q_vm: Query<(&HostBusIndex, &HostOrigBus, &PinVm, &LocalReactiveCtrl)>,
+    q_hp: Query<&HostBusIndex, With<HardFixedP>>,
+    q_hq: Query<&HostBusIndex, With<HardFixedQ>>,
+    q_ds: Query<&DistributedSlack>,
+    q_rvc: Query<&CoordinatedRvc>,
 ) {
+    let n_host = grid.n_host;
     let n_active = grid.n_active();
     let npq = grid.npq;
+    let mut dof = vec![0u8; n_host];
 
+    for p in &q_hp {
+        dof[p.0] |= DOF_HARD_P;
+    }
+    for p in &q_hq {
+        dof[p.0] |= DOF_HARD_Q;
+    }
+
+    // 1. Local Bus active constraints
     for (perm, orig, pin, act) in &q_va {
         if !pin.target_va_rad.is_finite() {
             fail_validation(
@@ -467,28 +407,28 @@ fn gate_values_and_coord_bindings(
                 format!("InvalidTarget: non-finite PinVa on bus {}", orig.0),
             );
         }
-        if let Some(a) = act {
-            if perm.0 >= n_active {
-                fail_validation(
-                    &mut state,
-                    format!(
-                        "InvalidLocalActiveSlack: bus {} is already a base reference slack (use CoordP for distributed slack)",
-                        orig.0
-                    ),
-                );
-            }
-            if !a.base_pu.is_finite() || a.min_pu > a.max_pu {
-                fail_validation(
-                    &mut state,
-                    format!(
-                        "InvalidActuator: bad LocalActiveSlack bounds on bus {}",
-                        orig.0
-                    ),
-                );
-            }
+        if perm.0 >= n_active {
+            fail_validation(
+                &mut state,
+                format!(
+                    "InvalidLocalActiveSlack: bus {} is already a base reference slack (use DistributedSlack)",
+                    orig.0
+                ),
+            );
         }
+        if !act.base_pu.is_finite() || act.min_pu > act.max_pu {
+            fail_validation(
+                &mut state,
+                format!(
+                    "InvalidActuator: bad LocalActiveSlack bounds on bus {}",
+                    orig.0
+                ),
+            );
+        }
+        dof[perm.0] |= DOF_VA_ROW | DOF_P_COL;
     }
 
+    // 2. Local Bus reactive constraints
     for (perm, orig, pin, act) in &q_vm {
         if !pin.target_vm_pu.is_finite() || pin.target_vm_pu <= 0.0 {
             fail_validation(
@@ -496,146 +436,211 @@ fn gate_values_and_coord_bindings(
                 format!("InvalidTarget: invalid PinVm on bus {}", orig.0),
             );
         }
-        if let Some(a) = act {
-            if perm.0 >= npq {
-                fail_validation(
-                    &mut state,
-                    format!(
-                        "InvalidLocalReactiveCtrl: bus {} is already PV/Slack in J0 (use MeshedPvSpec for Q_lim)",
-                        orig.0
-                    ),
-                );
-            }
-            if !a.base_pu.is_finite() || a.min_pu > a.max_pu {
-                fail_validation(
-                    &mut state,
-                    format!(
-                        "InvalidActuator: bad LocalReactiveCtrl bounds on bus {}",
-                        orig.0
-                    ),
-                );
-            }
-        }
-    }
-
-    for (e_cp, cp) in &q_cp {
-        if cp.sensor_perm < n_active || cp.sensor_perm >= grid.n_host {
+        if perm.0 >= npq {
             fail_validation(
                 &mut state,
                 format!(
-                    "InvalidCoordP: sensor_perm {} must be a base reference slack bus (>= {n_active})",
-                    cp.sensor_perm
-                ),
-            );
-            continue;
-        }
-        let s_isl = buses.island_of_perm[cp.sensor_perm];
-        let mut count = 0usize;
-        for (_, orig, isl, sa) in &q_sp {
-            if sa.coord == e_cp {
-                count += 1;
-                if !sa.weight.is_finite() || sa.weight <= 0.0 || sa.min_pu > sa.max_pu {
-                    fail_validation(
-                        &mut state,
-                        format!("InvalidActuator: bad ShareActive on bus {}", orig.0),
-                    );
-                }
-                if isl.0 != s_isl {
-                    fail_validation(
-                        &mut state,
-                        format!(
-                            "CrossIslandCoord: ShareActive bus {} not in same island as sensor bus {}",
-                            orig.0, grid.perm_to_orig[cp.sensor_perm]
-                        ),
-                    );
-                }
-            }
-        }
-        if count == 0 {
-            fail_validation(
-                &mut state,
-                format!(
-                    "InvalidCoordBinding: CoordP on bus {} has zero ShareActive members",
-                    grid.perm_to_orig[cp.sensor_perm]
-                ),
-            );
-        }
-    }
-
-    for (_, orig, _, sa) in &q_sp {
-        if q_cp.get(sa.coord).is_err() {
-            fail_validation(
-                &mut state,
-                format!(
-                    "InvalidCoordBinding: ShareActive on bus {} references missing CoordP",
+                    "InvalidLocalReactiveCtrl: bus {} is already PV/Slack in J0 (use MeshedPvSpec for Q_lim)",
                     orig.0
                 ),
             );
         }
-    }
-
-    for (e_cq, cq) in &q_cq {
-        if cq.sensor_perm >= grid.n_host {
+        if !act.base_pu.is_finite() || act.min_pu > act.max_pu {
             fail_validation(
                 &mut state,
                 format!(
-                    "InvalidCoordQ: sensor_perm {} out of bounds",
-                    cq.sensor_perm
+                    "InvalidActuator: bad LocalReactiveCtrl bounds on bus {}",
+                    orig.0
+                ),
+            );
+        }
+        dof[perm.0] |= DOF_VM_ROW | DOF_Q_COL;
+    }
+
+    // 3. External Augmented-Node Entities: DistributedSlack (1 entity = 1 augmented row/col)
+    for ds in &q_ds {
+        if ds.sensor_perm < n_active || ds.sensor_perm >= n_host {
+            fail_validation(
+                &mut state,
+                format!(
+                    "InvalidDistributedSlack: sensor_perm {} must be a base reference slack bus (>= {n_active})",
+                    ds.sensor_perm
                 ),
             );
             continue;
         }
-        let s_isl = buses.island_of_perm[cq.sensor_perm];
-        let mut count = 0usize;
-        for (perm, orig, isl, sq) in &q_sq {
-            if sq.coord == e_cq {
-                count += 1;
-                if perm.0 >= npq {
-                    fail_validation(
-                        &mut state,
-                        format!(
-                            "InvalidShareReactive: bus {} must be in PQ partition for CoordQ RVC",
-                            orig.0
-                        ),
-                    );
-                }
-                if !sq.weight.is_finite() || sq.weight <= 0.0 || sq.min_pu > sq.max_pu {
-                    fail_validation(
-                        &mut state,
-                        format!("InvalidActuator: bad ShareReactive on bus {}", orig.0),
-                    );
-                }
-                if isl.0 != s_isl {
-                    fail_validation(
-                        &mut state,
-                        format!(
-                            "CrossIslandCoord: ShareReactive bus {} not in same island as sensor bus {}",
-                            orig.0, grid.perm_to_orig[cq.sensor_perm]
-                        ),
-                    );
-                }
-            }
-        }
-        if count == 0 {
+        if ds.members.is_empty() {
             fail_validation(
                 &mut state,
                 format!(
-                    "InvalidCoordBinding: CoordQ on bus {} has zero ShareReactive members",
-                    grid.perm_to_orig[cq.sensor_perm]
+                    "InvalidCoordBinding: DistributedSlack on bus {} has zero members",
+                    ds.sensor_orig
                 ),
             );
+            continue;
+        }
+        if (dof[ds.sensor_perm] & DOF_VA_ROW) != 0 {
+            fail_validation(
+                &mut state,
+                format!(
+                    "ConflictingActiveOwnership: multiple active constraints claim reference bus {}",
+                    ds.sensor_orig
+                ),
+            );
+        }
+        dof[ds.sensor_perm] |= DOF_VA_ROW;
+
+        let s_isl = buses.island_of_perm[ds.sensor_perm];
+        for m in &ds.members {
+            if m.perm >= n_host {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "InvalidActuator: DistributedSlack member perm {} out of bounds",
+                        m.perm
+                    ),
+                );
+                continue;
+            }
+            if !m.weight.is_finite()
+                || m.weight <= 0.0
+                || !m.base_pu.is_finite()
+                || m.min_pu > m.max_pu
+            {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "InvalidActuator: bad DistributedSlack member on bus {}",
+                        m.orig
+                    ),
+                );
+            }
+            if buses.island_of_perm[m.perm] != s_isl {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "CrossIslandCoord: DistributedSlack member bus {} not in same island as sensor bus {}",
+                        m.orig, ds.sensor_orig
+                    ),
+                );
+            }
+            if (dof[m.perm] & DOF_HARD_P) != 0 {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "HardFixedPConflict: bus {} is marked HardFixedP but actuated by DistributedSlack",
+                        m.orig
+                    ),
+                );
+            }
+            if (dof[m.perm] & DOF_P_COL) != 0 {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "ConflictingActiveOwnership: bus {} is claimed by multiple active-power actuators",
+                        m.orig
+                    ),
+                );
+            }
+            dof[m.perm] |= DOF_P_COL;
         }
     }
 
-    for (_, orig, _, sq) in &q_sq {
-        if q_cq.get(sq.coord).is_err() {
+    // 4. External Augmented-Node Entities: CoordinatedRvc (1 entity = 1 augmented row/col)
+    for rvc in &q_rvc {
+        if rvc.sensor_perm >= n_host {
             fail_validation(
                 &mut state,
                 format!(
-                    "InvalidCoordBinding: ShareReactive on bus {} references missing CoordQ",
-                    orig.0
+                    "InvalidCoordinatedRvc: sensor_perm {} out of bounds",
+                    rvc.sensor_perm
                 ),
             );
+            continue;
+        }
+        if !rvc.target_vm_pu.is_finite() || rvc.target_vm_pu <= 0.0 {
+            fail_validation(
+                &mut state,
+                format!(
+                    "InvalidTarget: invalid target_vm_pu on CoordinatedRvc bus {}",
+                    rvc.sensor_orig
+                ),
+            );
+        }
+        if rvc.members.is_empty() {
+            fail_validation(
+                &mut state,
+                format!(
+                    "InvalidCoordBinding: CoordinatedRvc on bus {} has zero members",
+                    rvc.sensor_orig
+                ),
+            );
+            continue;
+        }
+        if (dof[rvc.sensor_perm] & DOF_VM_ROW) != 0 {
+            fail_validation(
+                &mut state,
+                format!(
+                    "ConflictingReactiveOwnership: multiple voltage constraints pin bus {}",
+                    rvc.sensor_orig
+                ),
+            );
+        }
+        dof[rvc.sensor_perm] |= DOF_VM_ROW;
+
+        let s_isl = buses.island_of_perm[rvc.sensor_perm];
+        for m in &rvc.members {
+            if m.perm >= npq {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "InvalidShareReactive: CoordinatedRvc actuator bus {} must be in PQ partition",
+                        m.orig
+                    ),
+                );
+                continue;
+            }
+            if !m.weight.is_finite()
+                || m.weight <= 0.0
+                || !m.base_pu.is_finite()
+                || m.min_pu > m.max_pu
+            {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "InvalidActuator: bad CoordinatedRvc member on bus {}",
+                        m.orig
+                    ),
+                );
+            }
+            if buses.island_of_perm[m.perm] != s_isl {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "CrossIslandCoord: CoordinatedRvc member bus {} not in same island as target bus {}",
+                        m.orig, rvc.sensor_orig
+                    ),
+                );
+            }
+            if (dof[m.perm] & DOF_HARD_Q) != 0 {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "HardFixedQConflict: bus {} is marked HardFixedQ but actuated by CoordinatedRvc",
+                        m.orig
+                    ),
+                );
+            }
+            if (dof[m.perm] & DOF_Q_COL) != 0 {
+                fail_validation(
+                    &mut state,
+                    format!(
+                        "ConflictingReactiveOwnership: bus {} is claimed by multiple reactive-power actuators",
+                        m.orig
+                    ),
+                );
+            }
+            dof[m.perm] |= DOF_Q_COL;
         }
     }
 }
@@ -644,11 +649,11 @@ fn gate_values_and_coord_bindings(
 // Plugin 2: `SlackControlPlugin` (Plugs into KronHost Schur AND Global Backends!)
 // ============================================================================
 
-/// Modular Bevy `Plugin` adding multi-fixed-angle Slack, distributed active-power Slack (`CoordP`),
-/// arbitrary PQ voltage pins (`PinVm`), and symmetric `CoordQ` RVC directly into [`KronHost`].
+/// Modular Bevy `Plugin` adding local fixed-angle Slack / PQ voltage pins AND external
+/// augmented-node entities ([`DistributedSlack`], [`CoordinatedRvc`]) directly into [`KronHost`].
 ///
 /// Communicates strictly through `PortStampTable` (Channel A) and `BorderTable` (Channel B) so
-/// both `HostMatrixPlugin` (Wavefront Schur) and `GlobalAugmentedMatrixPlugin` execute it natively!
+/// both `HostMatrixPlugin` (Wavefront Schur) and `GlobalAugmentedMatrixPlugin` execute it natively.
 #[derive(Default)]
 pub struct SlackControlPlugin;
 
@@ -666,7 +671,7 @@ impl Plugin for SlackControlPlugin {
         app.add_systems(SolverReset, slack_control_reset_system);
         app.add_systems(
             SolverValidate,
-            sync_custom_border_reservations_system.after(gate_values_and_coord_bindings),
+            sync_custom_border_reservations_system.after(gate_dof_ownership_and_bounds),
         );
         app.add_systems(
             SolverPre,
@@ -701,7 +706,7 @@ fn slack_control_reset_system(
     }
 }
 
-/// Reserve fixed CSC slots in `CustomBorderRegistry` for `GlobalAugmentedMatrixPlugin` (no-op if validation failed).
+/// Reserve fixed CSC slots in `CustomBorderRegistry` for `GlobalAugmentedMatrixPlugin`.
 #[allow(clippy::too_many_arguments)]
 fn sync_custom_border_reservations_system(
     grid: Res<HostGrid>,
@@ -709,10 +714,8 @@ fn sync_custom_border_reservations_system(
     mut reg: ResMut<CustomBorderRegistry>,
     mut q_lp: Query<(&HostBusIndex, &mut LocalPReaction), (With<PinVa>, With<LocalActiveSlack>)>,
     mut q_lq: Query<(&HostBusIndex, &mut LocalQReaction), (With<PinVm>, With<LocalReactiveCtrl>)>,
-    mut q_cp: Query<(Entity, &CoordP, &mut CoordValue), Without<CoordQ>>,
-    mut q_cq: Query<(Entity, &CoordQ, &mut CoordValue), Without<CoordP>>,
-    q_sp: Query<(&HostBusIndex, &ShareActive)>,
-    q_sq: Query<(&HostBusIndex, &ShareReactive)>,
+    mut q_ds: Query<(&DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
+    mut q_rvc: Query<(&CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
 ) {
     if state.last_error.is_some() {
         return;
@@ -737,13 +740,13 @@ fn sync_custom_border_reservations_system(
         react.custom_slot = Some(id);
     }
 
-    // 3. CoordP (distributed slack anchored at base slack bus r >= n_active)
-    for (e_cp, cp, mut val) in &mut q_cp {
-        let r = cp.sensor_perm;
+    // 3. External Augmented Node: DistributedSlack
+    for (ds, mut val) in &mut q_ds {
+        let r = ds.sensor_perm;
         let mut u_rows = Vec::new();
-        for (perm, sa) in &q_sp {
-            if sa.coord == e_cp && perm.0 < n_active {
-                u_rows.push(perm.0);
+        for m in &ds.members {
+            if m.perm < n_active {
+                u_rows.push(m.perm);
             }
         }
         let mut w_cols = Vec::new();
@@ -767,13 +770,13 @@ fn sync_custom_border_reservations_system(
         val.custom_slot = Some(id);
     }
 
-    // 4. CoordQ (multi-unit RVC)
-    for (e_cq, cq, mut val) in &mut q_cq {
-        let t = cq.sensor_perm;
+    // 4. External Augmented Node: CoordinatedRvc
+    for (rvc, mut val) in &mut q_rvc {
+        let t = rvc.sensor_perm;
         let mut u_rows = Vec::new();
-        for (perm, sq) in &q_sq {
-            if sq.coord == e_cq && perm.0 < npq {
-                u_rows.push(n_active + perm.0);
+        for m in &rvc.members {
+            if m.perm < npq {
+                u_rows.push(n_active + m.perm);
             }
         }
         let mut w_cols = Vec::new();
@@ -788,7 +791,6 @@ fn sync_custom_border_reservations_system(
         val.custom_slot = Some(id);
     }
 
-    // Only mark dirty if reservations actually changed (avoids needless Global symbolic rebuilds!)
     let unchanged = reg.entries.len() == new_entries.len()
         && reg
             .entries
@@ -803,8 +805,8 @@ fn sync_custom_border_reservations_system(
     }
 }
 
-/// Phase 1a (`PreSet::Condense1Port`): inject current actuator P/Q into `PortStampTable`
-/// so `s_calc_total` reflects every active slack, pin, and shared coordination injection.
+/// Phase 1a (`PreSet::Condense1Port`): stamp current P/Q injections from local Bus actuators AND
+/// external augmented-node entities into `PortStampTable`.
 #[allow(clippy::too_many_arguments)]
 fn slack_pre_inject_system(
     grid: Res<HostGrid>,
@@ -812,10 +814,8 @@ fn slack_pre_inject_system(
     mut ports: ResMut<PortStampTable>,
     q_lp: Query<(&HostBusIndex, &LocalActiveSlack, &LocalPReaction), With<PinVa>>,
     q_lq: Query<(&HostBusIndex, &LocalReactiveCtrl, &LocalQReaction), With<PinVm>>,
-    q_cp: Query<(&CoordP, &CoordValue), Without<CoordQ>>,
-    q_cq: Query<(&CoordQ, &CoordValue), Without<CoordP>>,
-    q_sp: Query<(&HostBusIndex, &ShareActive)>,
-    q_sq: Query<(&HostBusIndex, &ShareReactive)>,
+    q_ds: Query<(&DistributedSlack, &CoordValue), Without<CoordinatedRvc>>,
+    q_rvc: Query<(&CoordinatedRvc, &CoordValue), Without<DistributedSlack>>,
 ) {
     let n_active = grid.n_active();
     let iter = state.iter;
@@ -848,43 +848,41 @@ fn slack_pre_inject_system(
         });
     }
 
-    for (perm, sa) in &q_sp {
-        if perm.0 >= n_active {
-            continue; // reference slack bus P balance is emitted as the CoordP border equation
+    for (ds, val) in &q_ds {
+        let enforce = ds.enforce_limits && iter >= 1;
+        for m in &ds.members {
+            if m.perm >= n_active {
+                continue; // reference Slack bus P balance is emitted as the augmented row
+            }
+            let raw = m.base_pu + m.weight * val.value;
+            let p_inj = if enforce {
+                raw.clamp(m.min_pu, m.max_pu)
+            } else {
+                raw
+            };
+            ports.accumulate(PortStampEntry {
+                host_perm_s: m.perm,
+                s_port: Complex64::new(-p_inj, 0.0),
+                ..Default::default()
+            });
         }
-        let Ok((cp, val)) = q_cp.get(sa.coord) else {
-            continue;
-        };
-        let enforce = cp.enforce_limits && iter >= 1;
-        let raw = sa.base_pu + sa.weight * val.value;
-        let p_inj = if enforce {
-            raw.clamp(sa.min_pu, sa.max_pu)
-        } else {
-            raw
-        };
-        ports.accumulate(PortStampEntry {
-            host_perm_s: perm.0,
-            s_port: Complex64::new(-p_inj, 0.0),
-            ..Default::default()
-        });
     }
 
-    for (perm, sq) in &q_sq {
-        let Ok((cq, val)) = q_cq.get(sq.coord) else {
-            continue;
-        };
-        let enforce = cq.enforce_limits && iter >= 1;
-        let raw = sq.base_pu + sq.weight * val.value;
-        let q_inj = if enforce {
-            raw.clamp(sq.min_pu, sq.max_pu)
-        } else {
-            raw
-        };
-        ports.accumulate(PortStampEntry {
-            host_perm_s: perm.0,
-            s_port: Complex64::new(0.0, -q_inj),
-            ..Default::default()
-        });
+    for (rvc, val) in &q_rvc {
+        let enforce = rvc.enforce_limits && iter >= 1;
+        for m in &rvc.members {
+            let raw = m.base_pu + m.weight * val.value;
+            let q_inj = if enforce {
+                raw.clamp(m.min_pu, m.max_pu)
+            } else {
+                raw
+            };
+            ports.accumulate(PortStampEntry {
+                host_perm_s: m.perm,
+                s_port: Complex64::new(0.0, -q_inj),
+                ..Default::default()
+            });
+        }
     }
 }
 
@@ -894,6 +892,7 @@ fn slack_emit_borders_system(
     grid: Res<HostGrid>,
     cfg: Res<QlimControlConfig>,
     ports: Res<PortStampTable>,
+    buses: Res<HostBusEntities>,
     mut border: ResMut<BorderTable>,
     mut state: ResMut<HostState>,
     mut q_lp: Query<(
@@ -908,12 +907,8 @@ fn slack_emit_borders_system(
         &LocalReactiveCtrl,
         &mut LocalQReaction,
     )>,
-    mut q_cp: Query<(Entity, &CoordP, &mut CoordValue), Without<CoordQ>>,
-    mut q_cq: Query<(Entity, &CoordQ, &mut CoordValue), Without<CoordP>>,
-    q_pin_vm: Query<&PinVm>,
-    buses: Res<HostBusEntities>,
-    q_sp: Query<(&HostBusIndex, &ShareActive)>,
-    q_sq: Query<(&HostBusIndex, &ShareReactive)>,
+    mut q_ds: Query<(&DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
+    mut q_rvc: Query<(&CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
 ) {
     let n_active = grid.n_active();
     let npq = grid.npq;
@@ -991,13 +986,13 @@ fn slack_emit_borders_system(
         extra = extra.max(port.phi.abs());
     }
 
-    // 3. CoordP (1-port Distributed Active-Power Slack anchored at base slack bus r >= n_active)
-    for (e_cp, cp, mut val) in &mut q_cp {
-        let r = cp.sensor_perm;
-        if cp.enforce_limits && iter == 0 {
+    // 3. External Augmented Node: DistributedSlack (1 row + 1 col in BorderTable)
+    for (ds, mut val) in &mut q_ds {
+        let r = ds.sensor_perm;
+        if ds.enforce_limits && iter == 0 {
             state.force_continue = true;
         }
-        let enforce = cp.enforce_limits && iter >= 1;
+        let enforce = ds.enforce_limits && iter >= 1;
         let rho = val.value;
 
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
@@ -1006,37 +1001,34 @@ fn slack_emit_borders_system(
         let mut p_act_r = 0.0_f64;
         let mut r_unsat_weight = 0.0_f64;
         let mut any_unsat = false;
-        let mut u_entries: Vec<(usize, f64)> = Vec::new();
+        let mut u_entries: Vec<(usize, f64)> = Vec::with_capacity(ds.members.len());
 
-        for (perm, sa) in &q_sp {
-            if sa.coord != e_cp {
-                continue;
-            }
-            let raw = sa.base_pu + sa.weight * rho;
+        for m in &ds.members {
+            let raw = m.base_pu + m.weight * rho;
             let (p_val, clamped) = if !enforce {
                 (raw, false)
-            } else if raw > sa.max_pu {
-                (sa.max_pu, true)
-            } else if raw < sa.min_pu {
-                (sa.min_pu, true)
+            } else if raw > m.max_pu {
+                (m.max_pu, true)
+            } else if raw < m.min_pu {
+                (m.min_pu, true)
             } else {
                 (raw, false)
             };
-            if perm.0 == r {
+            if m.perm == r {
                 p_act_r += p_val;
                 if !clamped {
-                    r_unsat_weight += sa.weight;
+                    r_unsat_weight += m.weight;
                     any_unsat = true;
                 }
-            } else if perm.0 < n_active && !clamped {
-                u_entries.push((perm.0, -sa.weight));
+            } else if m.perm < n_active && !clamped {
+                u_entries.push((m.perm, -m.weight));
                 any_unsat = true;
             }
         }
 
         if !any_unsat {
             state.last_error = Some(format!(
-                "ActivePowerExhausted: all ShareActive units on island {} saturated simultaneously",
+                "ActivePowerExhausted: all DistributedSlack units on island {} saturated simultaneously",
                 buses.island_of_perm[r]
             ));
             return;
@@ -1094,36 +1086,37 @@ fn slack_emit_borders_system(
         extra = extra.max(phi_r.abs());
     }
 
-    // 4. CoordQ (symmetric multi-unit RVC anchored at sensor_perm)
-    for (e_cq, cq, mut val) in &mut q_cq {
-        let t = cq.sensor_perm;
-        if cq.enforce_limits && iter == 0 {
+    // 4. External Augmented Node: CoordinatedRvc (1 row + 1 col in BorderTable)
+    for (rvc, mut val) in &mut q_rvc {
+        let t = rvc.sensor_perm;
+        if rvc.enforce_limits && iter == 0 {
             state.force_continue = true;
         }
-        let enforce = cq.enforce_limits && iter >= 1;
+        let enforce = rvc.enforce_limits && iter >= 1;
         let rho_q = val.value;
-        let v_set = q_pin_vm
-            .get(buses.by_perm(t))
-            .map_or(1.0, |p| p.target_vm_pu);
 
         let mut m_min = f64::INFINITY;
         let mut m_max = f64::NEG_INFINITY;
-        let mut u_entries: Vec<(usize, f64)> = Vec::new();
-        for (perm, sq) in &q_sq {
-            if sq.coord != e_cq {
-                continue;
-            }
-            m_min = m_min.min((sq.min_pu - sq.base_pu) / sq.weight);
-            m_max = m_max.max((sq.max_pu - sq.base_pu) / sq.weight);
-            let raw = sq.base_pu + sq.weight * rho_q;
-            let clamped = enforce && (raw > sq.max_pu || raw < sq.min_pu);
-            if !clamped && perm.0 < npq {
-                u_entries.push((n_active + perm.0, -sq.weight));
+        let mut u_entries: Vec<(usize, f64)> = Vec::with_capacity(rvc.members.len());
+        for m in &rvc.members {
+            m_min = m_min.min((m.min_pu - m.base_pu) / m.weight);
+            m_max = m_max.max((m.max_pu - m.base_pu) / m.weight);
+            let raw = m.base_pu + m.weight * rho_q;
+            let clamped = enforce && (raw > m.max_pu || raw < m.min_pu);
+            if !clamped && m.perm < npq {
+                u_entries.push((n_active + m.perm, -m.weight));
             }
         }
         let gamma = (cfg.gamma_scale * diag_abs_b(&grid, t)).max(1.0);
-        let (regulating, m_lim) =
-            eval_box_mcp_stateless(rho_q, state.v_m[t], v_set, m_min, m_max, gamma, enforce);
+        let (regulating, m_lim) = eval_box_mcp_stateless(
+            rho_q,
+            state.v_m[t],
+            rvc.target_vm_pu,
+            m_min,
+            m_max,
+            gamma,
+            enforce,
+        );
 
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
         val.border_handle = Some(handle);
@@ -1135,7 +1128,7 @@ fn slack_emit_borders_system(
             } else if perm_to_vm[t] != usize::MAX {
                 port.c_row.push((perm_to_vm[t], 1.0));
             }
-            port.phi = state.v_m[t] - v_set;
+            port.phi = state.v_m[t] - rvc.target_vm_pu;
         } else {
             port.c_row.push((handle.0, 1.0));
             port.phi = rho_q - m_lim;
@@ -1174,7 +1167,7 @@ fn slack_post_update_system(
 }
 
 // ============================================================================
-// Ergonomic Helper API on `KronHost` (Zero Duplication, Works on Schur & Global!)
+// Ergonomic Helper API on `KronHost` (Zero Bus Pollution for Cross-Bus Entities!)
 // ============================================================================
 
 impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<S> {
@@ -1191,7 +1184,7 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
         self.world().get::<HostBusIndex>(ent).map(|i| i.0)
     }
 
-    /// Pin voltage magnitude on a PQ bus `orig_bus` using a flat `PinVm` + `LocalReactiveCtrl` component.
+    /// Pin voltage magnitude on a PQ bus `orig_bus` using local `PinVm` + `LocalReactiveCtrl`.
     pub fn pin_pq_voltage(&mut self, orig_bus: usize, target_vm_pu: f64) {
         self.set_pq_local_reactive(orig_bus, target_vm_pu, LocalReactiveCtrl::unlimited());
     }
@@ -1206,13 +1199,14 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
         let ent = self
             .bus_entity(orig_bus)
             .expect("SlackControlPlugin / ConstraintValidationPlugin must be installed");
-        self.world_mut()
-            .entity_mut(ent)
-            .remove::<(CoordQAnchor, ShareReactive)>()
-            .insert((PinVm { target_vm_pu }, ctrl, LocalQReaction::default()));
+        self.world_mut().entity_mut(ent).insert((
+            PinVm { target_vm_pu },
+            ctrl,
+            LocalQReaction::default(),
+        ));
     }
 
-    /// Pin phase angle on any active bus `orig_bus` (turns it into a 2nd/3rd fixed-angle Slack!).
+    /// Pin phase angle on any active bus `orig_bus` (turns it into a 2nd/3rd fixed-angle Slack).
     pub fn pin_active_angle(&mut self, orig_bus: usize, target_va_rad: f64) {
         self.set_local_active_slack(orig_bus, target_va_rad, LocalActiveSlack::unlimited());
     }
@@ -1227,123 +1221,97 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
         let ent = self
             .bus_entity(orig_bus)
             .expect("SlackControlPlugin / ConstraintValidationPlugin must be installed");
-        self.world_mut()
-            .entity_mut(ent)
-            .remove::<(CoordPAnchor, ShareActive)>()
-            .insert((PinVa { target_va_rad }, ctrl, LocalPReaction::default()));
+        self.world_mut().entity_mut(ent).insert((
+            PinVa { target_va_rad },
+            ctrl,
+            LocalPReaction::default(),
+        ));
     }
 
-    /// Turn any PQ bus into a full fixed `(theta, |V|)` multi-slack reference boundary!
+    /// Turn any PQ bus into a full fixed `(theta, |V|)` multi-slack reference boundary.
     pub fn pin_pq_as_slack(&mut self, orig_bus: usize, target_vm_pu: f64, target_va_rad: f64) {
         self.pin_active_angle(orig_bus, target_va_rad);
         self.pin_pq_voltage(orig_bus, target_vm_pu);
     }
 
-    /// Configure a 1-port distributed active-power Slack (`CoordP` / `rho_P`) anchored at the
-    /// base reference bus `ref_orig_bus`, shared across `members: &[(orig_bus, weight, base_pu, min_pu, max_pu)]`.
-    pub fn set_distributed_slack(
+    /// Spawn a standalone [`DistributedSlack`] augmented-node entity (`1 row + 1 col`), touching
+    /// ZERO components on any Bus entity.
+    pub fn spawn_distributed_slack(
         &mut self,
         ref_orig_bus: usize,
         members: &[(usize, f64, f64, f64, f64)],
         enforce_limits: bool,
     ) -> Entity {
-        let ref_ent = self
-            .bus_entity(ref_orig_bus)
+        let ref_perm = self
+            .bus_perm(ref_orig_bus)
             .expect("SlackControlPlugin must be installed");
-        let ref_perm = self.bus_perm(ref_orig_bus).expect("valid ref bus perm");
-        let ref_va = self.grid().v_init[ref_perm].arg();
-
-        let coord_ent = self
-            .world_mut()
+        let parsed: Vec<CoordMember> = members
+            .iter()
+            .map(|&(orig, weight, base_pu, min_pu, max_pu)| CoordMember {
+                perm: self
+                    .bus_perm(orig)
+                    .expect("valid member bus in HostBusEntities"),
+                orig,
+                weight,
+                base_pu,
+                min_pu,
+                max_pu,
+            })
+            .collect();
+        self.world_mut()
             .spawn((
-                CoordP {
+                DistributedSlack {
                     sensor_perm: ref_perm,
+                    sensor_orig: ref_orig_bus,
                     enforce_limits,
+                    members: parsed,
                 },
                 CoordValue::default(),
             ))
-            .id();
-        self.world_mut()
-            .entity_mut(ref_ent)
-            .remove::<(LocalActiveSlack, LocalPReaction)>()
-            .insert((
-                PinVa {
-                    target_va_rad: ref_va,
-                },
-                CoordPAnchor(coord_ent),
-            ));
-
-        for &(orig, weight, base_pu, min_pu, max_pu) in members {
-            let ent = self
-                .bus_entity(orig)
-                .expect("valid member bus in HostBusEntities");
-            self.world_mut()
-                .entity_mut(ent)
-                .remove::<(LocalActiveSlack, LocalPReaction)>()
-                .insert(ShareActive {
-                    coord: coord_ent,
-                    weight,
-                    base_pu,
-                    min_pu,
-                    max_pu,
-                });
-        }
-        coord_ent
+            .id()
     }
 
-    /// Configure a symmetric 1-port `CoordQ` RVC group anchored at `target_orig_bus` and actuated
-    /// by PQ member buses `members: &[(orig_bus, weight, base_pu, min_pu, max_pu)]`.
-    pub fn set_coord_rvc(
+    /// Spawn a standalone [`CoordinatedRvc`] augmented-node entity (`1 row + 1 col`), touching
+    /// ZERO components on any Bus entity.
+    pub fn spawn_coordinated_rvc(
         &mut self,
         target_orig_bus: usize,
         target_vm_pu: f64,
         members: &[(usize, f64, f64, f64, f64)],
         enforce_limits: bool,
     ) -> Entity {
-        let target_ent = self
-            .bus_entity(target_orig_bus)
-            .expect("SlackControlPlugin must be installed");
         let target_perm = self
             .bus_perm(target_orig_bus)
-            .expect("valid target bus perm");
-
-        let coord_ent = self
-            .world_mut()
-            .spawn((
-                CoordQ {
-                    sensor_perm: target_perm,
-                    enforce_limits,
-                },
-                CoordValue::default(),
-            ))
-            .id();
-        self.world_mut()
-            .entity_mut(target_ent)
-            .remove::<(LocalReactiveCtrl, LocalQReaction)>()
-            .insert((PinVm { target_vm_pu }, CoordQAnchor(coord_ent)));
-
-        for &(orig, weight, base_pu, min_pu, max_pu) in members {
-            let ent = self
-                .bus_entity(orig)
-                .expect("valid member bus in HostBusEntities");
-            let mut em = self.world_mut().entity_mut(ent);
-            em.remove::<(LocalReactiveCtrl, LocalQReaction)>();
-            if orig != target_orig_bus {
-                em.remove::<PinVm>();
-            }
-            em.insert(ShareReactive {
-                coord: coord_ent,
+            .expect("SlackControlPlugin must be installed");
+        let parsed: Vec<CoordMember> = members
+            .iter()
+            .map(|&(orig, weight, base_pu, min_pu, max_pu)| CoordMember {
+                perm: self
+                    .bus_perm(orig)
+                    .expect("valid member bus in HostBusEntities"),
+                orig,
                 weight,
                 base_pu,
                 min_pu,
                 max_pu,
-            });
-        }
-        coord_ent
+            })
+            .collect();
+        self.world_mut()
+            .spawn((
+                CoordinatedRvc {
+                    sensor_perm: target_perm,
+                    sensor_orig: target_orig_bus,
+                    target_vm_pu,
+                    enforce_limits,
+                    members: parsed,
+                },
+                CoordValue::default(),
+            ))
+            .id()
     }
 
     /// Enable bidirectional reactive-power limits (`Vtheta <-> Qtheta`) on a base Slack bus
-    /// by attaching a standard [`MeshedPvSpec`] (`perm_bus >= n_active`) — zero changes to `J_0`!
+    /// by attaching a standard [`MeshedPvSpec`] (`perm_bus >= n_active`) — zero changes to `J_0`.
     pub fn enable_slack_q_lim(&mut self, slack_orig_bus: usize, q_min_pu: f64, q_max_pu: f64) {
         let perm = self
             .bus_perm(slack_orig_bus)

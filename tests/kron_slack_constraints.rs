@@ -2,12 +2,7 @@ use nalgebra::DVector;
 use num_complex::Complex64;
 
 use rustpower::io::pandapower::load_csv_zip;
-use rustpower::kron_ecs::{
-    CoordP, CoordQ, CoordValue, ExtractedGridBundle, GlobalAugmentedMatrixPlugin, HardFixedP,
-    HardFixedQ, HostGrid, HostSolveOptions, KronHost, LocalActiveSlack, LocalPReaction,
-    LocalQReaction, LocalReactiveCtrl, PinVa, PinVm, QlimControlConfig, ShareActive, ShareReactive,
-    SlackControlPlugin, collect_bus_status, collect_full_voltages,
-};
+use rustpower::kron_ecs::*;
 use rustpower::prelude::solver::DefaultSolver;
 use rustpower::prelude::{PPNetwork, PowerFlowResult, default_app};
 use rustpower::qlim::model::BusQStatus;
@@ -295,7 +290,7 @@ fn kron_distributed_slack_sharing_p_lim_and_coupled_slack_q_lim() {
     for host in [&mut schur1, &mut global1] {
         let perm3 = host.bus_perm(3).unwrap();
         host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm3].re -= 1.5;
-        let cp = host.set_distributed_slack(
+        let cp = host.spawn_distributed_slack(
             30,
             &[
                 (30, 0.50, p30_0, -10.0, 10.0),
@@ -325,7 +320,7 @@ fn kron_distributed_slack_sharing_p_lim_and_coupled_slack_q_lim() {
     for host in [&mut schur2, &mut global2] {
         let perm3 = host.bus_perm(3).unwrap();
         host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm3].re -= 1.5;
-        let cp = host.set_distributed_slack(
+        let cp = host.spawn_distributed_slack(
             30,
             &[
                 (30, 0.50, p30_0, -10.0, p30_0 + 0.30),
@@ -355,7 +350,7 @@ fn kron_distributed_slack_sharing_p_lim_and_coupled_slack_q_lim() {
     for host in [&mut schur3, &mut global3] {
         let perm3 = host.bus_perm(3).unwrap();
         host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm3].re -= 1.5;
-        let cp = host.set_distributed_slack(
+        let cp = host.spawn_distributed_slack(
             30,
             &[
                 (30, 0.50, p30_0, -10.0, 10.0),
@@ -390,7 +385,7 @@ fn kron_coord_rvc_sharing_and_full_saturation() {
     let (mut schur, mut global) = build_schur_and_global(&mut app);
     let mut cqs = Vec::new();
     for host in [&mut schur, &mut global] {
-        let cq = host.set_coord_rvc(
+        let cq = host.spawn_coordinated_rvc(
             15,
             v_target,
             &[(14, 0.70, 0.0, -5.0, 5.0), (16, 0.30, 0.0, -5.0, 5.0)],
@@ -412,7 +407,7 @@ fn kron_coord_rvc_sharing_and_full_saturation() {
     let (mut schur_s, mut global_s) = build_schur_and_global(&mut app);
     let mut cqs_s = Vec::new();
     for host in [&mut schur_s, &mut global_s] {
-        let cq = host.set_coord_rvc(
+        let cq = host.spawn_coordinated_rvc(
             15,
             v_target,
             &[(14, 0.70, 0.0, -5.0, q_cap), (16, 0.30, 0.0, -5.0, q_cap)],
@@ -501,59 +496,32 @@ fn kron_pure_ecs_query_gatekeepers_halt_all_conflicts() {
         assert_halted_with(&mut schur, "UnpinnedLocalActuator");
     }
 
-    // 5. LocalActiveSlack AND ShareActive on Bus 15 -> ConflictingActiveOwnership
+    // 5. LocalActiveSlack on Bus 15 AND external DistributedSlack claiming Bus 15 -> ConflictingActiveOwnership
     {
         let (mut schur, _) = build_schur_and_global(&mut app);
         schur.pin_active_angle(15, 0.0);
-        let perm30 = schur.bus_perm(30).unwrap();
-        let coord = schur
-            .world_mut()
-            .spawn((
-                CoordP {
-                    sensor_perm: perm30,
-                    enforce_limits: false,
-                },
-                CoordValue::default(),
-            ))
-            .id();
-        let e15 = schur.bus_entity(15).unwrap();
-        schur.world_mut().entity_mut(e15).insert(ShareActive {
-            coord,
-            weight: 0.5,
-            base_pu: 0.0,
-            min_pu: -5.0,
-            max_pu: 5.0,
-        });
+        schur.spawn_distributed_slack(30, &[(15, 0.5, 0.0, -5.0, 5.0)], false);
         assert_halted_with(&mut schur, "ConflictingActiveOwnership");
     }
 
-    // 6. LocalReactiveCtrl AND ShareReactive on PQ Bus 14 -> ConflictingReactiveOwnership
+    // 6. LocalReactiveCtrl on PQ Bus 14 AND external CoordinatedRvc claiming Bus 14 -> ConflictingReactiveOwnership
     {
         let (mut schur, _) = build_schur_and_global(&mut app);
         schur.pin_pq_voltage(14, 1.02);
-        let perm15 = schur.bus_perm(15).unwrap();
-        let coord = schur
-            .world_mut()
-            .spawn((
-                CoordQ {
-                    sensor_perm: perm15,
-                    enforce_limits: false,
-                },
-                CoordValue::default(),
-            ))
-            .id();
-        let e14 = schur.bus_entity(14).unwrap();
-        schur.world_mut().entity_mut(e14).insert(ShareReactive {
-            coord,
-            weight: 0.5,
-            base_pu: 0.0,
-            min_pu: -5.0,
-            max_pu: 5.0,
-        });
+        schur.spawn_coordinated_rvc(15, 1.03, &[(14, 0.5, 0.0, -5.0, 5.0)], false);
         assert_halted_with(&mut schur, "ConflictingReactiveOwnership");
     }
 
-    // 7. HardFixedP + LocalActiveSlack -> HardFixedPConflict; HardFixedQ + LocalReactiveCtrl -> HardFixedQConflict
+    // 6b. Two external CoordinatedRvc augmented nodes fighting over the SAME target Bus 15 -> ConflictingReactiveOwnership
+    {
+        let (mut schur, _) = build_schur_and_global(&mut app);
+        schur.spawn_coordinated_rvc(15, 1.03, &[(14, 1.0, 0.0, -5.0, 5.0)], false);
+        schur.spawn_coordinated_rvc(15, 1.04, &[(16, 1.0, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "ConflictingReactiveOwnership");
+    }
+
+    // 7. HardFixedP + LocalActiveSlack / DistributedSlack -> HardFixedPConflict;
+    //    HardFixedQ + LocalReactiveCtrl / CoordinatedRvc -> HardFixedQConflict
     {
         let (mut schur, _) = build_schur_and_global(&mut app);
         schur.pin_active_angle(15, 0.0);
@@ -563,17 +531,31 @@ fn kron_pure_ecs_query_gatekeepers_halt_all_conflicts() {
     }
     {
         let (mut schur, _) = build_schur_and_global(&mut app);
+        let e31 = schur.bus_entity(31).unwrap();
+        schur.world_mut().entity_mut(e31).insert(HardFixedP);
+        schur.spawn_distributed_slack(30, &[(31, 1.0, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "HardFixedPConflict");
+    }
+    {
+        let (mut schur, _) = build_schur_and_global(&mut app);
         schur.pin_pq_voltage(5, 1.02);
         let e5 = schur.bus_entity(5).unwrap();
         schur.world_mut().entity_mut(e5).insert(HardFixedQ);
         assert_halted_with(&mut schur, "HardFixedQConflict");
     }
+    {
+        let (mut schur, _) = build_schur_and_global(&mut app);
+        let e14 = schur.bus_entity(14).unwrap();
+        schur.world_mut().entity_mut(e14).insert(HardFixedQ);
+        schur.spawn_coordinated_rvc(15, 1.03, &[(14, 1.0, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "HardFixedQConflict");
+    }
 
-    // 8. All ShareActive units saturate simultaneously -> runtime ActivePowerExhausted (both Schur & Global!)
+    // 8. All DistributedSlack units saturate simultaneously -> runtime ActivePowerExhausted (both Schur & Global!)
     {
         let (mut schur, mut global) = build_schur_and_global(&mut app);
         for host in [&mut schur, &mut global] {
-            host.set_distributed_slack(30, &[(30, 1.0, 0.0, -0.1, 0.1)], true);
+            host.spawn_distributed_slack(30, &[(30, 1.0, 0.0, -0.1, 0.1)], true);
             let rep = host.solve(&opts);
             assert!(!rep.converged);
             let msg = rep.error.expect("expected ActivePowerExhausted error");
