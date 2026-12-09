@@ -21,9 +21,10 @@ use crate::{
 
 use super::{
     contract::{
-        BorderTable, CompileSet, HostGrid, HostSolveOptions, HostState, HostTimings, PortStamp,
-        PortStampTable, PostSet, PowerPort, PreSet, SolveMode, SolverCompile, SolverPost,
-        SolverPre, SolverUpdate,
+        BorderTable, CompileSet, CustomBorderRegistry, DofOwnershipTable, HostGrid,
+        HostSolveOptions, HostState, HostTimings, PortStamp, PortStampTable, PostSet, PowerPort,
+        PreSet, SolveMode, SolverCompile, SolverPost, SolverPre, SolverUpdate, SolverValidate,
+        ValidateSet,
     },
     math::{DenseCols, row_q_pair},
 };
@@ -751,9 +752,45 @@ fn port_stamp_assembly_system(
 
 impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> {
     fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<DofOwnershipTable>() {
+            app.insert_resource(DofOwnershipTable::default());
+        }
+        app.configure_sets(
+            SolverValidate,
+            (
+                ValidateSet::LocalGates,
+                ValidateSet::ClaimDofs,
+                ValidateSet::Finalize,
+            )
+                .chain(),
+        );
         app.configure_sets(
             SolverCompile,
-            (CompileSet::BuildHostGrid, CompileSet::ReserveBorders).chain(),
+            (
+                CompileSet::BuildHostGrid,
+                CompileSet::BeginBorders,
+                CompileSet::ReserveDynamicBuses,
+                CompileSet::ReserveBorders,
+                CompileSet::FinalizeBorders,
+            )
+                .chain(),
+        );
+        app.add_systems(
+            SolverCompile,
+            (
+                (|mut reg: ResMut<CustomBorderRegistry>, state: Res<HostState>| {
+                    if state.last_error.is_none() {
+                        reg.begin_frame();
+                    }
+                })
+                .in_set(CompileSet::BeginBorders),
+                (|mut reg: ResMut<CustomBorderRegistry>, state: Res<HostState>| {
+                    if state.last_error.is_none() {
+                        reg.commit_frame();
+                    }
+                })
+                .in_set(CompileSet::FinalizeBorders),
+            ),
         );
         app.configure_sets(
             SolverPre,
@@ -764,6 +801,7 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> 
                 PreSet::ActivateQlim,
                 PreSet::RegisterVmBorders,
                 PreSet::EmitBorders,
+                PreSet::EmitDynamicBuses,
                 PreSet::EmitOuterBorders,
             )
                 .chain(),

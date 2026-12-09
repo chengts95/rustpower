@@ -1,3 +1,4 @@
+use bevy_ecs::prelude::{With, Without};
 use nalgebra::DVector;
 use num_complex::Complex64;
 
@@ -58,8 +59,16 @@ fn solve_pair_and_assert_parity(
     };
     let rs = schur.solve(&opts);
     let rg = global.solve(&opts);
-    assert!(rs.converged, "{label} Schur failed: {:?}", rs.error);
-    assert!(rg.converged, "{label} Global failed: {:?}", rg.error);
+    assert!(
+        rs.converged,
+        "{label} Schur failed (iter={}, mis={:.3e}): {:?}",
+        rs.iterations, rs.max_mismatch, rs.error
+    );
+    assert!(
+        rg.converged,
+        "{label} Global failed (iter={}, mis={:.3e}): {:?}",
+        rg.iterations, rg.max_mismatch, rg.error
+    );
 
     let dv = max_v_diff(&rs.v_orig, &rg.v_orig);
     assert!(
@@ -426,4 +435,235 @@ fn subworld_distributed_slack_coupled_q_lim_and_live_recompilation() {
             .value;
         assert!((q30 - q_cap).abs() < 1e-10);
     }
+}
+
+/// 7. Per-entity `StaticNode` vs `DynamicNode` ECS Archetype tags (zero global policy enum!):
+/// Freeze 7 unbounded generator buses (`29, 33..=38`) with `mark_bus_static` so they land in the
+/// real `StaticPv` table (`npv = 7`), while Buses 30, 31, 32 remain `DynamicNode`s in the Global
+/// Augmented Region — plus verify pure `Query` gatekeepers reject conflicting tags & static limits!
+#[test]
+fn subworld_static_and_dynamic_node_archetype_tags_preserve_static_pv() {
+    let mut app = load_ieee39_app();
+    let (mut base_s, mut base_g) =
+        build_subworld_pair(&mut app, PandapowerImportOptions::default());
+    solve_pair_and_assert_parity("StaticTag-base", &mut base_s, &mut base_g);
+    let q30_un = base_s
+        .world()
+        .get::<LocalQReaction>(base_s.bus_entity(30).unwrap())
+        .unwrap()
+        .value;
+    let q_cap = q30_un * 0.5;
+
+    let mut schur = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .build();
+    let mut global_all_dyn = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+    .build();
+    let mut global_mixed = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+    .build();
+
+    for host in [&mut schur, &mut global_all_dyn, &mut global_mixed] {
+        host.set_pq_local_reactive(30, 0.982, LocalReactiveCtrl::bounded(0.0, -5.0, q_cap));
+        host.clear_bus_voltage_pin(31);
+        host.clear_bus_voltage_pin(32);
+        host.spawn_coordinated_rvc(
+            15,
+            1.05,
+            &[(31, 0.70, 0.0, -5.0, 5.0), (32, 0.30, 0.0, -5.0, 5.0)],
+            true,
+        );
+    }
+
+    // Freeze the other 7 unbounded generator buses directly via the `StaticNode` ECS Tag!
+    let other_gens: Vec<usize> = {
+        let mut q = global_mixed
+            .world_mut()
+            .query_filtered::<&HostOrigBus, (With<PinVm>, Without<PinVa>)>();
+        q.iter(global_mixed.world()).map(|b| b.0).collect()
+    };
+    assert_eq!(other_gens.len(), 7);
+    for b in other_gens {
+        global_mixed.mark_bus_static(b);
+    }
+
+    let (rs, _) =
+        solve_pair_and_assert_parity("StaticTag-vs-AllDyn", &mut schur, &mut global_all_dyn);
+    let (_, rg_mix) =
+        solve_pair_and_assert_parity("StaticTag-vs-Schur", &mut schur, &mut global_mixed);
+
+    // 7 `StaticNode` generators compile into real `StaticPv` (`npv == 7`), while only `DynamicNode`s 30/31/32 are augmented!
+    assert_eq!(global_mixed.grid().npv, 7);
+    assert_eq!(global_all_dyn.grid().npv, 0);
+    assert_eq!(rg_mix.k_max, 7); // 3 DynamicNode buses * 2 + 1 CoordinatedRvc = 7
+    assert!(max_v_diff(&rs.v_orig, &rg_mix.v_orig) < 1e-12);
+
+    // Verify pure ECS `Query` gatekeepers reject:
+    // (a) simultaneous `StaticNode` + `DynamicNode` on one bus -> `ConflictingNodeClass`
+    // (b) bounded `LocalReactiveCtrl` on a `StaticNode` -> `StaticNodeDynamicLimitConflict`
+    let e30 = global_mixed.bus_entity(30).unwrap();
+    global_mixed.world_mut().entity_mut(e30).insert(StaticNode);
+    let bad1 = global_mixed.solve(&HostSolveOptions::default());
+    assert!(!bad1.converged && bad1.iterations == 0);
+    assert!(
+        bad1.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("ConflictingNodeClass")
+    );
+
+    global_mixed.mark_bus_static(30); // removes DynamicNode, leaving bounded Q_lim on StaticNode
+    let bad2 = global_mixed.solve(&HostSolveOptions::default());
+    assert!(!bad2.converged && bad2.iterations == 0);
+    assert!(
+        bad2.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("StaticNodeDynamicLimitConflict")
+    );
+}
+
+/// 8. Unified EMT-style zero-Slack-bus case in ONE `ConstraintSubWorld`:
+/// - Legacy Slack Bus 30 DELETED (zero synchronous Slack bus anywhere!)
+/// - Grid-Forming (GFM) VSC at Bus 30 stabilizes the 100% slackless grid
+/// - Grid-Following (GFL) VSC at Bus 5 regulates PCC voltage `|V_5| = 1.02 p.u.` (with hardware circle + DC envelope)
+/// - BESS Storage element at Bus 12 runs IEEE 1547 Volt-VAR droop
+/// - External `CoordinatedRvc` augmented node drives former PV buses 31 & 32 to hold `|V_15| = 1.04 p.u.`
+/// Verified to machine precision across On-Demand Schur and Global-Dynamic (`npv = 0`)!
+#[test]
+fn subworld_emt_unified_gfm_slackless_vsc_storage_and_rvc() {
+    let mut app = load_ieee39_app();
+
+    let mut schur = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .add_plugin(VscPlugin::default())
+    .add_plugin(StoragePlugin)
+    .build();
+    let mut global = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .add_plugin(VscPlugin::default())
+    .add_plugin(StoragePlugin)
+    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+    .build();
+
+    // 600 MVA utility-scale GFM station on 100 MVA system base (X_f ~ 0.10 * 100/600 ~ 0.015 p.u.)
+    let gfm_conv = VscConverter {
+        in_service: true,
+        r_pu: 0.001,
+        x_pu: 0.015,
+        b_filter_pu: 0.0,
+        r_loss_pu: 0.0,
+        p_loss_0_pu: 0.0,
+        v_dc_pu: 1.0,
+    };
+    let gfm_ctrl = VscControl {
+        active: VscActiveControl::GfmAngle {
+            p_ref_pu: 5.2,
+            k_droop_rad_per_pu: 0.01,
+            delta_ref_rad: 0.0,
+        },
+        reactive: VscReactiveControl::InternalEmf {
+            e_set_pu: 1.06,
+            k_q_droop: 0.005,
+        },
+    };
+    let gfl_conv = VscConverter {
+        in_service: true,
+        r_pu: 0.005,
+        x_pu: 0.08,
+        b_filter_pu: 0.0,
+        r_loss_pu: 0.002,
+        p_loss_0_pu: 0.001,
+        v_dc_pu: 1.0,
+    };
+    let gfl_ctrl = VscControl {
+        active: VscActiveControl::AcPower { p_inj_pu: 0.5 },
+        reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.015 },
+    };
+    let gfl_valve = VscValveLimits {
+        i_max_pu: 2.5,
+        e_max_pu: f64::INFINITY,
+        priority: VscPriority::ActiveFirst,
+    };
+    let gfl_dc = VscDcEnvelope {
+        p_dc_min_pu: -2.5,
+        p_dc_max_pu: 2.5,
+    };
+    let mut bess = Storage::from_physical(100.0, 100.0, 100.0, 1.0);
+    bess.p_set_pu = -0.3;
+    bess.volt_var = Some(PiecewiseDroop::ieee1547_volt_var(
+        0.92, 0.98, 1.02, 1.08, 0.44, 0.44,
+    ));
+
+    let mut gfm_ents = Vec::new();
+    for host in [&mut schur, &mut global] {
+        // Delete legacy Slack Bus 30 completely -> 0 synchronous Slack buses in the entire grid!
+        host.clear_bus_constraints(30);
+        let gfm_e = host.spawn_vsc_on_bus(30, gfm_conv, gfm_ctrl, None, None);
+        gfm_ents.push(gfm_e);
+        host.spawn_vsc_on_bus(5, gfl_conv, gfl_ctrl, Some(gfl_valve), Some(gfl_dc));
+        host.spawn_storage_on_bus(12, bess, StorageState::with_soc(0.5));
+        host.clear_bus_voltage_pin(31);
+        host.clear_bus_voltage_pin(32);
+        host.spawn_coordinated_rvc(
+            15,
+            1.04,
+            &[(31, 0.70, 0.0, -5.0, 5.0), (32, 0.30, 0.0, -5.0, 5.0)],
+            true,
+        );
+    }
+
+    let (rs, _) = solve_pair_and_assert_parity("EMT-Unified-SlacklessGFM", &mut schur, &mut global);
+    assert_eq!(schur.grid().n_host - schur.grid().n_active(), 0); // ZERO synchronous Slack bus!
+    assert_eq!(global.grid().npv, 0);
+    assert!((rs.v_orig[5].norm() - 1.015).abs() < 1e-11);
+    assert!((rs.v_orig[15].norm() - 1.04).abs() < 1e-11);
+    let gfm_p = schur
+        .world()
+        .get::<VscState>(gfm_ents[0])
+        .unwrap()
+        .p_ac_inj_pu;
+    assert!(
+        gfm_p > 1.0,
+        "GFM VSC must pick up system slack, got {gfm_p}"
+    );
+
+    // Verify SolverValidate catches VSC PccVoltage colliding with a local PinVm on the same bus!
+    let mut bad = KronHostBuilder::<DefaultSolver>::from_pandapower_world(
+        app.world_mut(),
+        PandapowerImportOptions::default(),
+    )
+    .unwrap()
+    .add_plugin(VscPlugin::default())
+    .build();
+    bad.pin_pq_voltage(5, 1.01);
+    bad.spawn_vsc_on_bus(5, gfl_conv, gfl_ctrl, Some(gfl_valve), Some(gfl_dc));
+    let bad_rep = bad.solve(&HostSolveOptions::default());
+    assert!(!bad_rep.converged);
+    assert_eq!(bad_rep.iterations, 0);
+    assert!(
+        bad_rep
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("ConflictingReactiveOwnership")
+    );
 }

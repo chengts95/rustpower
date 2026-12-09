@@ -1,40 +1,39 @@
 //! Modular Nodal & Augmented-Node Constraint Plugins plugged directly into [`KronHost`].
 //!
-//! Strict two-tier ECS ontology (zero second solver, zero duplicate Newton loop):
+//! Strict two-tier ECS ontology (zero second solver, zero duplicate Newton loop, ZERO cross-plugin imports):
 //!
 //! 1. **Bus Entity (1 Host Bus = 1 Entity, purely local `Copy` components, ZERO cross-bus tags)**:
 //!    - Local active-power / angle boundary: [`PinVa`] + [`LocalActiveSlack`] (+ [`LocalPReaction`])
 //!    - Local reactive-power / voltage boundary: [`PinVm`] + [`LocalReactiveCtrl`] (+ [`LocalQReaction`])
 //!    - Hard fixed-injection guards: [`HardFixedP`], [`HardFixedQ`]
-//!    - Bus entities NEVER hold `group` / `coord` / cross-bus coordination fields.
 //!
 //! 2. **Augmented-Node Entity (1 Cross-Bus Constraint = 1 External Entity = 1 Augmented Row/Col)**:
-//!    - [`DistributedSlack`] + [`CoordValue`]: multi-unit active-power sharing (`rho_P`) anchored
-//!      at a reference Slack bus, completely external to all Bus entities.
-//!    - [`CoordinatedRvc`] + [`CoordValue`]: multi-unit remote voltage control (`rho_Q`) anchored
-//!      at a target bus, completely external to all Bus entities.
+//!    - [`DistributedSlack`] + [`CoordValue`]: multi-unit active-power sharing (`rho_P`)
+//!    - [`CoordinatedRvc`] + [`CoordValue`]: multi-unit remote voltage control (`rho_Q`)
 //!
-//! Both tiers communicate with `SolverUpdate` strictly through [`PortStampTable`] (Channel A) and
-//! [`BorderTable`] (Channel B), so **both** Wavefront Schur (`HostMatrixPlugin`) and Global sparse
-//! assembly (`GlobalAugmentedMatrixPlugin`) execute them natively to machine precision.
+//! Communicates with other plugins strictly through contract resources (`DofOwnershipTable`,
+//! `CustomBorderRegistry`, `DynamicBusTable`, `PortStampTable`, `BorderTable`).
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
 use num_complex::Complex64;
 
-use crate::qlim::{kernels::LocalPvMode, model::LocalPvSpec};
+use crate::qlim::model::LocalPvSpec;
 
 use super::{
     super::{
-        constraint_world::{BusNodalBase, ConstraintTopology, DynamicAugmentedBus},
+        constraint_world::{
+            BusNodalBase, ConstraintTopology, DynamicAugmentedBus, DynamicNode, StaticNode,
+        },
         contract::{
-            BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, HostGrid, HostState,
-            PortStampEntry, PortStampTable, PostSet, PreSet, SolveMode, SolverCompile, SolverPost,
-            SolverPre, SolverReset, SolverValidate,
+            BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, DofOwnershipTable,
+            HostGrid, HostState, PortStampEntry, PortStampTable, PostSet, PreSet, SolveMode,
+            SolverCompile, SolverPost, SolverPre, SolverReset, SolverValidate, ValidateSet,
         },
         host::KronHost,
     },
-    ConstraintSchedulePlugin, MeshedPvPlugin, MeshedPvSpec, MeshedPvState, QlimControlConfig,
+    ConstraintSchedulePlugin, DynamicBusPlugin, DynamicBusTable, MeshedPvPlugin, MeshedPvSpec,
+    MeshedPvState, QlimControlConfig,
 };
 
 // ============================================================================
@@ -74,16 +73,13 @@ impl HostBusEntities {
     }
 }
 
-/// Local phase-angle pin `theta[bus] = target_va_rad` on an active host bus entity.
-///
-/// Must pair on the same Bus entity with [`LocalActiveSlack`]. Cross-bus angle/power sharing
-/// lives on an external [`DistributedSlack`] augmented-node entity instead.
+/// Local phase-angle pin `theta[bus] = target_va_rad` on a host bus entity.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PinVa {
     pub target_va_rad: f64,
 }
 
-/// Local active-power actuator on an active host bus (`perm < n_active`, self-contained, no `group`).
+/// Local active-power actuator on a host bus (self-contained, no `group`).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct LocalActiveSlack {
     /// Incremental base active power offset (p.u.) added on top of `HostGrid.s_base_pu[perm].re`.
@@ -121,16 +117,13 @@ pub struct LocalPReaction {
     pub(crate) custom_slot: Option<usize>,
 }
 
-/// Local voltage-magnitude pin `|V[bus]| = target_vm_pu` on a PQ host bus entity (`perm < npq`).
-///
-/// Must pair on the same Bus entity with [`LocalReactiveCtrl`]. Cross-bus remote voltage control
-/// lives on an external [`CoordinatedRvc`] augmented-node entity instead.
+/// Local voltage-magnitude pin `|V[bus]| = target_vm_pu` on a host bus entity.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PinVm {
     pub target_vm_pu: f64,
 }
 
-/// Local reactive-power actuator on a PQ host bus (`perm < npq`, self-contained, no `group`).
+/// Local reactive-power actuator on a host bus (self-contained, no `group`).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct LocalReactiveCtrl {
     pub base_pu: f64,
@@ -191,9 +184,6 @@ pub struct CoordMember {
 }
 
 /// External augmented-node entity for multi-unit distributed active-power sharing (`rho_P`).
-///
-/// Represents 1 augmented row (reference Slack bus active balance) and 1 augmented column
-/// (`-w_i` on each participating bus), touching ZERO components on individual Bus entities.
 #[derive(Component, Clone, Debug)]
 pub struct DistributedSlack {
     pub sensor_perm: usize,
@@ -204,9 +194,6 @@ pub struct DistributedSlack {
 }
 
 /// External augmented-node entity for multi-unit coordinated reactive voltage control (`rho_Q`).
-///
-/// Represents 1 augmented row (`|V_target| = target_vm_pu`) and 1 augmented column (`-w_i` on each
-/// participating PQ actuator bus), touching ZERO components on individual Bus entities.
 #[derive(Component, Clone, Debug)]
 pub struct CoordinatedRvc {
     pub sensor_perm: usize,
@@ -225,14 +212,14 @@ pub struct CoordValue {
 }
 
 // ============================================================================
-// Plugin 1: `ConstraintValidationPlugin` (Local Query + 4-DOF Ownership Gatekeepers)
+// Plugin 1: `ConstraintValidationPlugin` (Local Query + Shared DofOwnershipTable)
 // ============================================================================
 
-/// Installs `HostBusEntities` and conflict gatekeepers into [`SolverValidate`]:
-/// 1. Pure Bevy ECS `Query` gatekeepers for local Bus-entity component conflicts;
-/// 2. 4-bit per-bus DOF ownership table (`VA_ROW | VM_ROW | P_COL | Q_COL`) catching any
-///    conflict between local Bus components and external augmented-node entities (`DistributedSlack`,
-///    `CoordinatedRvc`) or between multiple external augmented-node entities.
+/// Installs `HostBusEntities` and modular conflict gatekeepers across [`ValidateSet`]:
+/// - `LocalGates`: resets [`DofOwnershipTable`] and runs pure single-entity Bus `Query` checks;
+/// - `ClaimDofs`: claims local Bus & `DistributedSlack`/`CoordinatedRvc` DOF bits (independent plugins
+///   like `VscPlugin` claim their own bits in parallel without cross-plugin imports);
+/// - `Finalize`: verifies every synchronous island has at least one angle reference (`VA_ROW | ANGLE_REF`).
 #[derive(Default)]
 pub struct ConstraintValidationPlugin;
 
@@ -242,13 +229,24 @@ impl Plugin for ConstraintValidationPlugin {
         app.add_systems(
             SolverValidate,
             (
+                reset_dof_ownership_table,
+                gate_conflicting_static_dynamic_tag,
+                gate_static_node_dynamic_limits,
                 gate_unactuated_pin_va,
                 gate_unactuated_pin_vm,
                 gate_unpinned_local_actuators,
                 gate_hard_fixed_local_conflicts,
-                gate_dof_ownership_and_bounds,
             )
-                .chain(),
+                .chain()
+                .in_set(ValidateSet::LocalGates),
+        );
+        app.add_systems(
+            SolverValidate,
+            claim_slack_and_local_dofs_system.in_set(ValidateSet::ClaimDofs),
+        );
+        app.add_systems(
+            SolverValidate,
+            finalize_island_angle_references_system.in_set(ValidateSet::Finalize),
         );
     }
 }
@@ -287,6 +285,69 @@ fn ensure_host_bus_entities(world: &mut World) {
 fn fail_validation(state: &mut HostState, msg: String) {
     if state.last_error.is_none() {
         state.last_error = Some(msg);
+    }
+}
+
+fn reset_dof_ownership_table(
+    topo: Option<Res<ConstraintTopology>>,
+    buses: Res<HostBusEntities>,
+    mut dof: ResMut<DofOwnershipTable>,
+) {
+    if let Some(t) = topo.as_ref() {
+        dof.reset(true, t.n_islands, t.island_of_bus.clone());
+    } else {
+        dof.reset(false, buses.n_islands, buses.island_of_perm.clone());
+    }
+}
+
+fn gate_conflicting_static_dynamic_tag(
+    mut state: ResMut<HostState>,
+    q: Query<&HostOrigBus, (With<StaticNode>, With<DynamicNode>)>,
+) {
+    if let Some(b) = q.iter().next() {
+        fail_validation(
+            &mut state,
+            format!(
+                "ConflictingNodeClass: bus {} carries both StaticNode and DynamicNode tags",
+                b.0
+            ),
+        );
+    }
+}
+
+fn gate_static_node_dynamic_limits(
+    mut state: ResMut<HostState>,
+    q: Query<
+        (
+            &HostOrigBus,
+            Option<&LocalActiveSlack>,
+            Option<&LocalReactiveCtrl>,
+        ),
+        With<StaticNode>,
+    >,
+    q_qtheta: Query<&HostOrigBus, (With<StaticNode>, With<PinVa>, Without<PinVm>)>,
+) {
+    if let Some(b) = q_qtheta.iter().next() {
+        fail_validation(
+            &mut state,
+            format!(
+                "StaticNodeAngleWithoutVoltagePin: bus {} is tagged StaticNode with PinVa but no PinVm (tag it DynamicNode)",
+                b.0
+            ),
+        );
+        return;
+    }
+    for (orig, act_p, act_q) in &q {
+        if act_p.is_some_and(|a| a.enforce_limits) || act_q.is_some_and(|a| a.enforce_limits) {
+            fail_validation(
+                &mut state,
+                format!(
+                    "StaticNodeDynamicLimitConflict: bus {} is tagged StaticNode but has bounded limits (tag it DynamicNode)",
+                    orig.0
+                ),
+            );
+            return;
+        }
     }
 }
 
@@ -370,18 +431,10 @@ fn gate_hard_fixed_local_conflicts(
     }
 }
 
-const DOF_VA_ROW: u8 = 1 << 0;
-const DOF_VM_ROW: u8 = 1 << 1;
-const DOF_P_COL: u8 = 1 << 2;
-const DOF_Q_COL: u8 = 1 << 3;
-const DOF_HARD_P: u8 = 1 << 4;
-const DOF_HARD_Q: u8 = 1 << 5;
-
 #[allow(clippy::too_many_arguments)]
-fn gate_dof_ownership_and_bounds(
+fn claim_slack_and_local_dofs_system(
     grid: Res<HostGrid>,
-    topo: Option<Res<ConstraintTopology>>,
-    buses: Res<HostBusEntities>,
+    mut dof: ResMut<DofOwnershipTable>,
     mut state: ResMut<HostState>,
     q_va: Query<(&HostBusIndex, &HostOrigBus, &PinVa, &LocalActiveSlack)>,
     q_vm: Query<(&HostBusIndex, &HostOrigBus, &PinVm, &LocalReactiveCtrl)>,
@@ -390,42 +443,30 @@ fn gate_dof_ownership_and_bounds(
     q_ds: Query<&DistributedSlack>,
     q_rvc: Query<&CoordinatedRvc>,
 ) {
-    let subworld_mode = topo.is_some();
-    let n_slots = topo.as_ref().map_or(grid.n_host, |t| t.n_bus);
+    let subworld = dof.subworld_mode;
+    let n_slots = dof.bits.len();
     let n_active = grid.n_active();
     let npq = grid.npq;
-    let island_of = |slot: usize| -> usize {
-        if let Some(t) = topo.as_ref() {
-            t.island_of_bus[slot]
-        } else {
-            buses.island_of_perm[slot]
-        }
-    };
-    let mut dof = vec![0u8; n_slots];
 
     for (perm, orig) in &q_hp {
-        let s = if subworld_mode { orig.0 } else { perm.0 };
-        if s < n_slots {
-            dof[s] |= DOF_HARD_P;
-        }
+        let s = if subworld { orig.0 } else { perm.0 };
+        dof.set(s, DofOwnershipTable::HARD_P);
     }
     for (perm, orig) in &q_hq {
-        let s = if subworld_mode { orig.0 } else { perm.0 };
-        if s < n_slots {
-            dof[s] |= DOF_HARD_Q;
-        }
+        let s = if subworld { orig.0 } else { perm.0 };
+        dof.set(s, DofOwnershipTable::HARD_Q);
     }
 
     // 1. Local Bus active constraints
     for (perm, orig, pin, act) in &q_va {
-        let s = if subworld_mode { orig.0 } else { perm.0 };
+        let s = if subworld { orig.0 } else { perm.0 };
         if !pin.target_va_rad.is_finite() {
             fail_validation(
                 &mut state,
                 format!("InvalidTarget: non-finite PinVa on bus {}", orig.0),
             );
         }
-        if !subworld_mode && perm.0 >= n_active {
+        if !subworld && perm.0 >= n_active {
             fail_validation(
                 &mut state,
                 format!(
@@ -443,21 +484,28 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        if s < n_slots {
-            dof[s] |= DOF_VA_ROW | DOF_P_COL;
+        if dof.has(s, DofOwnershipTable::VA_ROW) || dof.has(s, DofOwnershipTable::P_COL) {
+            fail_validation(
+                &mut state,
+                format!(
+                    "ConflictingActiveOwnership: multiple active constraints claim bus {}",
+                    orig.0
+                ),
+            );
         }
+        dof.set(s, DofOwnershipTable::VA_ROW | DofOwnershipTable::P_COL);
     }
 
     // 2. Local Bus reactive constraints
     for (perm, orig, pin, act) in &q_vm {
-        let s = if subworld_mode { orig.0 } else { perm.0 };
+        let s = if subworld { orig.0 } else { perm.0 };
         if !pin.target_vm_pu.is_finite() || pin.target_vm_pu <= 0.0 {
             fail_validation(
                 &mut state,
                 format!("InvalidTarget: invalid PinVm on bus {}", orig.0),
             );
         }
-        if !subworld_mode && perm.0 >= npq {
+        if !subworld && perm.0 >= npq {
             fail_validation(
                 &mut state,
                 format!(
@@ -475,19 +523,26 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        if s < n_slots {
-            dof[s] |= DOF_VM_ROW | DOF_Q_COL;
+        if dof.has(s, DofOwnershipTable::VM_ROW) || dof.has(s, DofOwnershipTable::Q_COL) {
+            fail_validation(
+                &mut state,
+                format!(
+                    "ConflictingReactiveOwnership: multiple voltage/reactive constraints claim bus {}",
+                    orig.0
+                ),
+            );
         }
+        dof.set(s, DofOwnershipTable::VM_ROW | DofOwnershipTable::Q_COL);
     }
 
-    // 3. External Augmented-Node Entities: DistributedSlack (1 entity = 1 augmented row/col)
+    // 3. External Augmented-Node Entities: DistributedSlack
     for ds in &q_ds {
-        let s_slot = if subworld_mode {
+        let s_slot = if subworld {
             ds.sensor_orig
         } else {
             ds.sensor_perm
         };
-        if s_slot >= n_slots || (!subworld_mode && ds.sensor_perm < n_active) {
+        if s_slot >= n_slots || (!subworld && ds.sensor_perm < n_active) {
             fail_validation(
                 &mut state,
                 format!(
@@ -516,7 +571,7 @@ fn gate_dof_ownership_and_bounds(
             );
             continue;
         }
-        if (dof[s_slot] & DOF_VA_ROW) != 0 {
+        if dof.has(s_slot, DofOwnershipTable::VA_ROW) {
             fail_validation(
                 &mut state,
                 format!(
@@ -525,11 +580,11 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        dof[s_slot] |= DOF_VA_ROW;
+        dof.set(s_slot, DofOwnershipTable::VA_ROW);
 
-        let s_isl = island_of(s_slot);
+        let s_isl = dof.island_of_slot[s_slot];
         for m in &ds.members {
-            let m_slot = if subworld_mode { m.orig } else { m.perm };
+            let m_slot = if subworld { m.orig } else { m.perm };
             if m_slot >= n_slots {
                 fail_validation(
                     &mut state,
@@ -553,7 +608,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if island_of(m_slot) != s_isl {
+            if dof.island_of_slot[m_slot] != s_isl {
                 fail_validation(
                     &mut state,
                     format!(
@@ -562,7 +617,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m_slot] & DOF_HARD_P) != 0 {
+            if dof.has(m_slot, DofOwnershipTable::HARD_P) {
                 fail_validation(
                     &mut state,
                     format!(
@@ -571,7 +626,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m_slot] & DOF_P_COL) != 0 {
+            if dof.has(m_slot, DofOwnershipTable::P_COL) {
                 fail_validation(
                     &mut state,
                     format!(
@@ -580,13 +635,13 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            dof[m_slot] |= DOF_P_COL;
+            dof.set(m_slot, DofOwnershipTable::P_COL);
         }
     }
 
-    // 4. External Augmented-Node Entities: CoordinatedRvc (1 entity = 1 augmented row/col)
+    // 4. External Augmented-Node Entities: CoordinatedRvc
     for rvc in &q_rvc {
-        let t_slot = if subworld_mode {
+        let t_slot = if subworld {
             rvc.sensor_orig
         } else {
             rvc.sensor_perm
@@ -620,7 +675,7 @@ fn gate_dof_ownership_and_bounds(
             );
             continue;
         }
-        if (dof[t_slot] & DOF_VM_ROW) != 0 {
+        if dof.has(t_slot, DofOwnershipTable::VM_ROW) {
             fail_validation(
                 &mut state,
                 format!(
@@ -629,12 +684,12 @@ fn gate_dof_ownership_and_bounds(
                 ),
             );
         }
-        dof[t_slot] |= DOF_VM_ROW;
+        dof.set(t_slot, DofOwnershipTable::VM_ROW);
 
-        let s_isl = island_of(t_slot);
+        let s_isl = dof.island_of_slot[t_slot];
         for m in &rvc.members {
-            let m_slot = if subworld_mode { m.orig } else { m.perm };
-            if m_slot >= n_slots || (!subworld_mode && m.perm >= npq) {
+            let m_slot = if subworld { m.orig } else { m.perm };
+            if m_slot >= n_slots || (!subworld && m.perm >= npq) {
                 fail_validation(
                     &mut state,
                     format!(
@@ -657,7 +712,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if island_of(m_slot) != s_isl {
+            if dof.island_of_slot[m_slot] != s_isl {
                 fail_validation(
                     &mut state,
                     format!(
@@ -666,7 +721,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m_slot] & DOF_HARD_Q) != 0 {
+            if dof.has(m_slot, DofOwnershipTable::HARD_Q) {
                 fail_validation(
                     &mut state,
                     format!(
@@ -675,7 +730,7 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            if (dof[m_slot] & DOF_Q_COL) != 0 {
+            if dof.has(m_slot, DofOwnershipTable::Q_COL) {
                 fail_validation(
                     &mut state,
                     format!(
@@ -684,27 +739,33 @@ fn gate_dof_ownership_and_bounds(
                     ),
                 );
             }
-            dof[m_slot] |= DOF_Q_COL;
+            dof.set(m_slot, DofOwnershipTable::Q_COL);
         }
     }
+}
 
-    // 5. In Constraint SubWorld mode, every synchronous island must have at least one angle reference (`DOF_VA_ROW`).
-    if let Some(t) = topo.as_ref() {
-        let mut island_has_va = vec![false; t.n_islands];
-        for (b, &bits) in dof.iter().enumerate() {
-            if (bits & DOF_VA_ROW) != 0 {
-                island_has_va[t.island_of_bus[b]] = true;
-            }
+fn finalize_island_angle_references_system(
+    dof: Res<DofOwnershipTable>,
+    mut state: ResMut<HostState>,
+) {
+    if !dof.subworld_mode || state.last_error.is_some() {
+        return;
+    }
+    let mut island_has_va = vec![false; dof.n_islands];
+    let mask = DofOwnershipTable::VA_ROW | DofOwnershipTable::ANGLE_REF;
+    for (slot, &bits) in dof.bits.iter().enumerate() {
+        if (bits & mask) != 0 {
+            island_has_va[dof.island_of_slot[slot]] = true;
         }
-        for (isl, &has_va) in island_has_va.iter().enumerate() {
-            if !has_va {
-                fail_validation(
-                    &mut state,
-                    format!(
-                        "MissingAngleReference: synchronous island {isl} has no PinVa or DistributedSlack"
-                    ),
-                );
-            }
+    }
+    for (isl, &has_va) in island_has_va.iter().enumerate() {
+        if !has_va {
+            fail_validation(
+                &mut state,
+                format!(
+                    "MissingAngleReference: synchronous island {isl} has no PinVa, DistributedSlack, or GFM VSC"
+                ),
+            );
         }
     }
 }
@@ -715,9 +776,6 @@ fn gate_dof_ownership_and_bounds(
 
 /// Modular Bevy `Plugin` adding local fixed-angle Slack / PQ voltage pins AND external
 /// augmented-node entities ([`DistributedSlack`], [`CoordinatedRvc`]) directly into [`KronHost`].
-///
-/// Communicates strictly through `PortStampTable` (Channel A) and `BorderTable` (Channel B) so
-/// both `HostMatrixPlugin` (Wavefront Schur) and `GlobalAugmentedMatrixPlugin` execute it natively.
 #[derive(Default)]
 pub struct SlackControlPlugin;
 
@@ -732,10 +790,13 @@ impl Plugin for SlackControlPlugin {
         if !app.is_plugin_added::<ConstraintValidationPlugin>() {
             app.add_plugins(ConstraintValidationPlugin);
         }
+        if !app.is_plugin_added::<DynamicBusPlugin>() {
+            app.add_plugins(DynamicBusPlugin);
+        }
         app.add_systems(SolverReset, slack_control_reset_system);
         app.add_systems(
             SolverCompile,
-            sync_custom_border_reservations_system.in_set(CompileSet::ReserveBorders),
+            reserve_slack_and_coord_borders_system.in_set(CompileSet::ReserveBorders),
         );
         app.add_systems(
             SolverPre,
@@ -755,7 +816,6 @@ fn slack_control_reset_system(
     mut q_lp: Query<&mut LocalPReaction>,
     mut q_lq: Query<&mut LocalQReaction>,
     mut q_cv: Query<&mut CoordValue>,
-    mut q_dyn: Query<&mut DynamicAugmentedBus>,
 ) {
     for mut r in &mut q_lp {
         r.value = 0.0;
@@ -769,20 +829,17 @@ fn slack_control_reset_system(
         c.value = 0.0;
         c.border_handle = None;
     }
-    for mut d in &mut q_dyn {
-        d.va_border_handle = None;
-        d.vm_border_handle = None;
-        d.q_mode = None;
-    }
 }
 
-/// Reserve fixed CSC slots in `CustomBorderRegistry` for `GlobalAugmentedMatrixPlugin`.
+/// `CompileSet::ReserveBorders`: independently reserve CSC slots for local pins and cross-bus
+/// augmented nodes (`DistributedSlack`, `CoordinatedRvc`), linking to `DynamicBusTable` slots when
+/// operating in Global-Dynamic mode.
 #[allow(clippy::too_many_arguments)]
-fn sync_custom_border_reservations_system(
+fn reserve_slack_and_coord_borders_system(
     grid: Res<HostGrid>,
     state: Res<HostState>,
+    dyn_table: Res<DynamicBusTable>,
     mut reg: ResMut<CustomBorderRegistry>,
-    mut q_dyn: Query<(&HostBusIndex, &mut DynamicAugmentedBus)>,
     mut q_lp: Query<
         (&HostBusIndex, &mut LocalPReaction),
         (
@@ -805,131 +862,32 @@ fn sync_custom_border_reservations_system(
     if state.last_error.is_some() {
         return;
     }
-    let n_host = grid.n_host;
     let n_active = grid.n_active();
     let npq = grid.npq;
 
-    // Pass 1: assign deterministic custom slot IDs first so cross-slot `c_custom_cols` are known.
-    let mut perm_to_va_slot = vec![usize::MAX; n_host];
-    let mut perm_to_vm_slot = vec![usize::MAX; n_host];
-    let mut next_id = 0usize;
-
-    let mut dyn_buses: Vec<(usize, usize, usize)> = Vec::new();
-    for (perm, mut db) in &mut q_dyn {
-        let g = perm.0;
-        if g < n_active || g >= n_host {
-            db.va_custom_slot = None;
-            db.vm_custom_slot = None;
-            continue;
-        }
-        let va_id = next_id;
-        let vm_id = next_id + 1;
-        next_id += 2;
-        db.va_custom_slot = Some(va_id);
-        db.vm_custom_slot = Some(vm_id);
-        perm_to_va_slot[g] = va_id;
-        perm_to_vm_slot[g] = vm_id;
-        dyn_buses.push((g, va_id, vm_id));
-    }
-
-    let mut lp_slots: Vec<(usize, usize)> = Vec::new();
+    // 1. LocalActiveSlack (only active buses `perm < n_active`; statically reduced Slacks need 0 slots)
     for (perm, mut react) in &mut q_lp {
         if perm.0 >= n_active {
             react.custom_slot = None;
             continue;
         }
-        let id = next_id;
-        next_id += 1;
+        let id = reg.push(vec![perm.0], vec![perm.0], Vec::new());
         react.custom_slot = Some(id);
-        lp_slots.push((perm.0, id));
     }
 
-    let mut lq_slots: Vec<(usize, usize)> = Vec::new();
+    // 2. LocalReactiveCtrl (only full-DOF buses `perm < npq`; statically reduced PV/Slacks use MeshedPvPlugin)
     for (perm, mut react) in &mut q_lq {
         if perm.0 >= npq {
             react.custom_slot = None;
             continue;
         }
-        let id = next_id;
-        next_id += 1;
+        let r = n_active + perm.0;
+        let id = reg.push(vec![r], vec![r], Vec::new());
         react.custom_slot = Some(id);
-        lq_slots.push((perm.0, id));
     }
 
-    let mut ds_member_to_slot = vec![usize::MAX; n_host];
-    let mut ds_slots: Vec<usize> = Vec::new();
+    // 3. External Augmented Node: DistributedSlack
     for (ds, mut val) in &mut q_ds {
-        let id = next_id;
-        next_id += 1;
-        val.custom_slot = Some(id);
-        ds_slots.push(id);
-        for m in &ds.members {
-            if m.perm < n_host {
-                ds_member_to_slot[m.perm] = id;
-            }
-        }
-    }
-
-    let mut rvc_member_to_slot = vec![usize::MAX; n_host];
-    let mut rvc_slots: Vec<usize> = Vec::new();
-    for (rvc, mut val) in &mut q_rvc {
-        let id = next_id;
-        next_id += 1;
-        val.custom_slot = Some(id);
-        rvc_slots.push(id);
-        for m in &rvc.members {
-            if m.perm < n_host {
-                rvc_member_to_slot[m.perm] = id;
-            }
-        }
-    }
-
-    // Pass 2: build each custom slot's exact `(u_rows, w_cols, c_vm_buses, c_custom_cols)`.
-    let mut new_entries: Vec<(Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>)> =
-        vec![(Vec::new(), Vec::new(), Vec::new(), Vec::new()); next_id];
-
-    for &(g, va_id, vm_id) in &dyn_buses {
-        let mut u_rows = Vec::new();
-        let mut w_cols = Vec::new();
-        let mut c_cols = Vec::new();
-        let start = grid.y_host.col_offsets()[g];
-        let end = grid.y_host.col_offsets()[g + 1];
-        for p in start..end {
-            let i = grid.y_host.row_indices()[p];
-            if i < npq {
-                u_rows.push(i);
-                u_rows.push(n_active + i);
-                w_cols.push(i);
-                w_cols.push(n_active + i);
-            } else if i < n_active {
-                u_rows.push(i);
-                w_cols.push(i);
-            } else if perm_to_va_slot[i] != usize::MAX {
-                c_cols.push(perm_to_va_slot[i]);
-                c_cols.push(perm_to_vm_slot[i]);
-            }
-        }
-        let mut va_c_cols = c_cols.clone();
-        if ds_member_to_slot[g] != usize::MAX {
-            va_c_cols.push(ds_member_to_slot[g]);
-        }
-        let mut vm_c_cols = c_cols;
-        if rvc_member_to_slot[g] != usize::MAX {
-            vm_c_cols.push(rvc_member_to_slot[g]);
-        }
-        new_entries[va_id] = (u_rows.clone(), w_cols.clone(), Vec::new(), va_c_cols);
-        new_entries[vm_id] = (u_rows, w_cols, Vec::new(), vm_c_cols);
-    }
-
-    for &(p, id) in &lp_slots {
-        new_entries[id] = (vec![p], vec![p], Vec::new(), Vec::new());
-    }
-    for &(p, id) in &lq_slots {
-        let r = n_active + p;
-        new_entries[id] = (vec![r], vec![r], Vec::new(), Vec::new());
-    }
-
-    for ((ds, _), &id) in q_ds.iter().zip(ds_slots.iter()) {
         let r = ds.sensor_perm;
         let mut u_rows = Vec::new();
         for m in &ds.members {
@@ -937,9 +895,9 @@ fn sync_custom_border_reservations_system(
                 u_rows.push(m.perm);
             }
         }
-        if r < n_host && perm_to_va_slot[r] != usize::MAX {
-            // Global Dynamic mode: DistributedSlack row is pure `e_r^T` reading `va_slot[r]`!
-            new_entries[id] = (u_rows, Vec::new(), Vec::new(), vec![perm_to_va_slot[r]]);
+        let id = if let Some(va_slot) = dyn_table.va_slot(r) {
+            // Global-Dynamic mode: pure `e_r^T` phase-angle reference row!
+            reg.push_with_custom_cols(u_rows, Vec::new(), Vec::new(), vec![va_slot])
         } else {
             let mut w_cols = Vec::new();
             let mut c_vm_buses = Vec::new();
@@ -957,11 +915,19 @@ fn sync_custom_border_reservations_system(
                     c_vm_buses.push(i);
                 }
             }
-            new_entries[id] = (u_rows, w_cols, c_vm_buses, Vec::new());
+            reg.push(u_rows, w_cols, c_vm_buses)
+        };
+        val.custom_slot = Some(id);
+        // Link any dynamic member bus's `va_slot` to this `DistributedSlack` column `id`.
+        for m in &ds.members {
+            if let Some(m_va_slot) = dyn_table.va_slot(m.perm) {
+                reg.add_custom_col(m_va_slot, id);
+            }
         }
     }
 
-    for ((rvc, _), &id) in q_rvc.iter().zip(rvc_slots.iter()) {
+    // 4. External Augmented Node: CoordinatedRvc
+    for (rvc, mut val) in &mut q_rvc {
         let t = rvc.sensor_perm;
         let mut u_rows = Vec::new();
         for m in &rvc.members {
@@ -974,42 +940,37 @@ fn sync_custom_border_reservations_system(
         let mut c_cols = Vec::new();
         if t < npq {
             w_cols.push(n_active + t);
-        } else if t < n_host && perm_to_vm_slot[t] != usize::MAX {
-            c_cols.push(perm_to_vm_slot[t]);
+        } else if let Some(t_vm_slot) = dyn_table.vm_slot(t) {
+            c_cols.push(t_vm_slot);
         } else {
             c_vm_buses.push(t);
         }
-        new_entries[id] = (u_rows, w_cols, c_vm_buses, c_cols);
-    }
-
-    let unchanged = reg.entries.len() == new_entries.len()
-        && reg
-            .entries
-            .iter()
-            .zip(new_entries.iter())
-            .all(|(old, (u, w, cv, cc))| {
-                old.u_rows == *u
-                    && old.w_cols == *w
-                    && old.c_vm_buses == *cv
-                    && old.c_custom_cols == *cc
-            });
-    if !unchanged {
-        reg.clear();
-        for (u, w, cv, cc) in new_entries {
-            reg.push_with_custom_cols(u, w, cv, cc);
+        let id = reg.push_with_custom_cols(u_rows, w_cols, c_vm_buses, c_cols);
+        val.custom_slot = Some(id);
+        // Link any dynamic member bus's `vm_slot` to this `CoordinatedRvc` column `id`.
+        for m in &rvc.members {
+            if let Some(m_vm_slot) = dyn_table.vm_slot(m.perm) {
+                reg.add_custom_col(m_vm_slot, id);
+            }
         }
     }
 }
 
-/// Phase 1a (`PreSet::Condense1Port`): stamp current P/Q injections from local Bus actuators AND
-/// external augmented-node entities into `PortStampTable`.
+/// Phase 1a (`PreSet::Condense1Port`): stamp current P/Q injections from active local actuators &
+/// cross-bus entities onto non-dynamic host buses in `PortStampTable`.
 #[allow(clippy::too_many_arguments)]
 fn slack_pre_inject_system(
     grid: Res<HostGrid>,
     state: Res<HostState>,
     mut ports: ResMut<PortStampTable>,
-    q_lp: Query<(&HostBusIndex, &LocalActiveSlack, &LocalPReaction), With<PinVa>>,
-    q_lq: Query<(&HostBusIndex, &LocalReactiveCtrl, &LocalQReaction), With<PinVm>>,
+    q_lp: Query<
+        (&HostBusIndex, &LocalActiveSlack, &LocalPReaction),
+        (With<PinVa>, Without<DynamicAugmentedBus>),
+    >,
+    q_lq: Query<
+        (&HostBusIndex, &LocalReactiveCtrl, &LocalQReaction),
+        (With<PinVm>, Without<DynamicAugmentedBus>),
+    >,
     q_ds: Query<(&DistributedSlack, &CoordValue), Without<CoordinatedRvc>>,
     q_rvc: Query<(&CoordinatedRvc, &CoordValue), Without<DistributedSlack>>,
 ) {
@@ -1019,7 +980,7 @@ fn slack_pre_inject_system(
 
     for (perm, act, react) in &q_lp {
         if perm.0 >= n_active {
-            continue; // statically reduced into J_0's Slack partition
+            continue;
         }
         let enforce = act.enforce_limits && iter >= 1;
         let p_inj = if enforce {
@@ -1036,7 +997,7 @@ fn slack_pre_inject_system(
 
     for (perm, act, react) in &q_lq {
         if perm.0 >= npq {
-            continue; // statically reduced into J_0's PV/Slack partition
+            continue;
         }
         let enforce = act.enforce_limits && iter >= 1;
         let q_inj = if enforce {
@@ -1055,7 +1016,7 @@ fn slack_pre_inject_system(
         let enforce = ds.enforce_limits && iter >= 1;
         for m in &ds.members {
             if m.perm >= n_active {
-                continue; // reference Slack bus P balance is emitted as the augmented row
+                continue;
             }
             let raw = m.base_pu + m.weight * val.value;
             let p_inj = if enforce {
@@ -1075,7 +1036,7 @@ fn slack_pre_inject_system(
         let enforce = rvc.enforce_limits && iter >= 1;
         for m in &rvc.members {
             if m.perm >= npq {
-                continue; // DynamicAugmentedBus members read RVC injection directly in EmitBorders
+                continue;
             }
             let raw = m.base_pu + m.weight * val.value;
             let q_inj = if enforce {
@@ -1092,25 +1053,17 @@ fn slack_pre_inject_system(
     }
 }
 
-/// Phase 1b (`PreSet::EmitBorders`): emit sparse `(u_col, w_row, c_row, phi)` into `BorderTable`.
+/// Phase 1b (`PreSet::EmitBorders`): emit non-dynamic local pins and cross-bus augmented nodes
+/// (`DistributedSlack`, `CoordinatedRvc`), recording any dynamic-bus links into `DynamicBusTable`.
 #[allow(clippy::too_many_arguments)]
 fn slack_emit_borders_system(
     grid: Res<HostGrid>,
     cfg: Res<QlimControlConfig>,
     ports: Res<PortStampTable>,
     buses: Res<HostBusEntities>,
+    mut dyn_table: ResMut<DynamicBusTable>,
     mut border: ResMut<BorderTable>,
     mut state: ResMut<HostState>,
-    mut q_dyn: Query<(
-        &HostBusIndex,
-        &mut DynamicAugmentedBus,
-        Option<&PinVa>,
-        Option<&LocalActiveSlack>,
-        Option<&mut LocalPReaction>,
-        Option<&PinVm>,
-        Option<&LocalReactiveCtrl>,
-        Option<&mut LocalQReaction>,
-    )>,
     mut q_lp: Query<
         (
             &HostBusIndex,
@@ -1132,34 +1085,11 @@ fn slack_emit_borders_system(
     mut q_ds: Query<(&DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
 ) {
-    let n_host = grid.n_host;
     let n_active = grid.n_active();
     let npq = grid.npq;
     let iter = state.iter;
     let alpha_load = state.loading_alpha;
     let mut extra = 0.0_f64;
-
-    // 0. Global Dynamic Augmented Buses: pre-allocate `(va_handle, vm_handle)` so cross-links know every port ID.
-    let mut perm_to_va_handle = vec![usize::MAX; n_host];
-    let mut perm_to_vm_handle = vec![usize::MAX; n_host];
-    let mut has_dynamic_buses = false;
-    for (perm, mut db, ..) in &mut q_dyn {
-        let g = perm.0;
-        if g < n_active || g >= n_host {
-            db.va_border_handle = None;
-            db.vm_border_handle = None;
-            continue;
-        }
-        has_dynamic_buses = true;
-        let va_h = border.alloc_custom_port(db.va_custom_slot.unwrap_or(0));
-        let vm_h = border.alloc_custom_port(db.vm_custom_slot.unwrap_or(0));
-        border.port_mut(va_h).dynamic_va_bus = Some(g);
-        border.port_mut(vm_h).dynamic_vm_bus = Some(g);
-        db.va_border_handle = Some(va_h);
-        db.vm_border_handle = Some(vm_h);
-        perm_to_va_handle[g] = va_h.0;
-        perm_to_vm_handle[g] = vm_h.0;
-    }
 
     // 1. LocalActiveSlack (non-dynamic Schur path)
     for (perm, pin, act, mut react) in &mut q_lp {
@@ -1185,15 +1115,13 @@ fn slack_emit_borders_system(
         }
         let enforce = act.enforce_limits && iter >= 1;
         let m = react.value;
-        let m_min = act.min_pu - act.base_pu;
-        let m_max = act.max_pu - act.base_pu;
         let gamma = (cfg.gamma_scale * diag_abs_b(&grid, p)).max(1.0);
         let (regulating, m_lim) = eval_box_mcp_stateless(
             m,
             state.v_a[p],
             pin.target_va_rad,
-            m_min,
-            m_max,
+            act.min_pu - act.base_pu,
+            act.max_pu - act.base_pu,
             gamma,
             enforce,
         );
@@ -1226,15 +1154,13 @@ fn slack_emit_borders_system(
         }
         let enforce = act.enforce_limits && iter >= 1;
         let m = react.value;
-        let m_min = act.min_pu - act.base_pu;
-        let m_max = act.max_pu - act.base_pu;
         let gamma = (cfg.gamma_scale * diag_abs_b(&grid, p)).max(1.0);
         let (regulating, m_lim) = eval_box_mcp_stateless(
             m,
             state.v_m[p],
             pin.target_vm_pu,
-            m_min,
-            m_max,
+            act.min_pu - act.base_pu,
+            act.max_pu - act.base_pu,
             gamma,
             enforce,
         );
@@ -1253,29 +1179,7 @@ fn slack_emit_borders_system(
         extra = extra.max(port.phi.abs());
     }
 
-    // Per-bus dynamic coordination injections & unsaturated `(coord_handle, -weight)` links
-    let mut dyn_dist_p = if has_dynamic_buses {
-        vec![0.0_f64; n_host]
-    } else {
-        Vec::new()
-    };
-    let mut dyn_dist_link: Vec<Option<(usize, f64)>> = if has_dynamic_buses {
-        vec![None; n_host]
-    } else {
-        Vec::new()
-    };
-    let mut dyn_rvc_q = if has_dynamic_buses {
-        vec![0.0_f64; n_host]
-    } else {
-        Vec::new()
-    };
-    let mut dyn_rvc_link: Vec<Option<(usize, f64)>> = if has_dynamic_buses {
-        vec![None; n_host]
-    } else {
-        Vec::new()
-    };
-
-    // 3. External Augmented Node: DistributedSlack (1 row + 1 col in BorderTable)
+    // 3. External Augmented Node: DistributedSlack
     for (ds, mut val) in &mut q_ds {
         let r = ds.sensor_perm;
         if ds.enforce_limits && iter == 0 {
@@ -1287,7 +1191,7 @@ fn slack_emit_borders_system(
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
         val.border_handle = Some(handle);
 
-        let r_is_dynamic = r < n_host && perm_to_va_handle[r] != usize::MAX;
+        let r_va_handle = dyn_table.va_handle(r);
         let mut p_act_r = 0.0_f64;
         let mut r_unsat_weight = 0.0_f64;
         let mut any_unsat = false;
@@ -1304,10 +1208,10 @@ fn slack_emit_borders_system(
             } else {
                 (raw, false)
             };
-            if r_is_dynamic && m.perm < n_host && perm_to_va_handle[m.perm] != usize::MAX {
-                dyn_dist_p[m.perm] += p_val;
+            if r_va_handle.is_some() && dyn_table.va_handle(m.perm).is_some() {
+                let link = (!clamped).then_some((handle.0, -m.weight));
+                dyn_table.record_active_coord(m.perm, p_val, link);
                 if !clamped {
-                    dyn_dist_link[m.perm] = Some((handle.0, -m.weight));
                     any_unsat = true;
                 }
             } else if m.perm == r {
@@ -1330,11 +1234,11 @@ fn slack_emit_borders_system(
             return;
         }
 
-        if r_is_dynamic {
-            // Global Dynamic mode: pure `e_r^T` phase-angle reference row!
+        if let Some(va_h) = r_va_handle {
+            // Global-Dynamic mode: pure `e_r^T` phase-angle reference row!
             let port = border.port_mut(handle);
             port.u_col.extend(u_entries);
-            port.c_row.push((perm_to_va_handle[r], 1.0));
+            port.c_row.push((va_h, 1.0));
             port.phi = state.v_a[r] - ds.target_va_rad;
             extra = extra.max(port.phi.abs());
         } else {
@@ -1391,7 +1295,7 @@ fn slack_emit_borders_system(
         }
     }
 
-    // 4. External Augmented Node: CoordinatedRvc (1 row + 1 col in BorderTable)
+    // 4. External Augmented Node: CoordinatedRvc
     for (rvc, mut val) in &mut q_rvc {
         let t = rvc.sensor_perm;
         if rvc.enforce_limits && iter == 0 {
@@ -1429,9 +1333,9 @@ fn slack_emit_borders_system(
 
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
         val.border_handle = Some(handle);
-        if has_dynamic_buses {
+        if dyn_table.has_dynamic_buses {
             for m in &rvc.members {
-                if m.perm < n_host && perm_to_vm_handle[m.perm] != usize::MAX {
+                if dyn_table.vm_handle(m.perm).is_some() {
                     let raw = m.base_pu + m.weight * rho_q;
                     let (q_val, clamped) = if !enforce {
                         (raw, false)
@@ -1442,21 +1346,21 @@ fn slack_emit_borders_system(
                     } else {
                         (raw, false)
                     };
-                    dyn_rvc_q[m.perm] += q_val;
-                    if regulating && any_unsat && !clamped {
-                        dyn_rvc_link[m.perm] = Some((handle.0, -m.weight));
-                    }
+                    let link =
+                        (regulating && any_unsat && !clamped).then_some((handle.0, -m.weight));
+                    dyn_table.record_reactive_coord(m.perm, q_val, link);
                 }
             }
         }
 
+        let t_vm_handle = dyn_table.vm_handle(t);
         let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
         if regulating && any_unsat {
             port.u_col.extend(u_entries);
             if t < npq {
                 port.w_row.push((n_active + t, 1.0));
-            } else if t < n_host && perm_to_vm_handle[t] != usize::MAX {
-                port.c_row.push((perm_to_vm_handle[t], 1.0));
+            } else if let Some(vm_h) = t_vm_handle {
+                port.c_row.push((vm_h, 1.0));
             } else if perm_to_vm[t] != usize::MAX {
                 port.c_row.push((perm_to_vm[t], 1.0));
             }
@@ -1466,206 +1370,6 @@ fn slack_emit_borders_system(
             port.phi = rho_q - m_lim;
         }
         extra = extra.max(port.phi.abs());
-    }
-
-    // 5. Emit all Global Dynamic Augmented Buses (`g >= n_active`): ZERO `dQ/dx` or `dP/dx` when pinned!
-    if has_dynamic_buses {
-        let cp = grid.y_host.col_offsets();
-        let ri = grid.y_host.row_indices();
-        let y = grid.y_host.values();
-
-        for (perm, mut db, pin_va, act_p, react_p, pin_vm, act_q, react_q) in &mut q_dyn {
-            let g = perm.0;
-            let (Some(va_h), Some(vm_h)) = (db.va_border_handle, db.vm_border_handle) else {
-                continue;
-            };
-            let vg = state.v[g];
-            let vmg = state.v_m[g];
-            let inv_vg = state.inv_vmag[g];
-            let s_grid_g = state.s_calc_grid[g];
-            let start = cp[g];
-            let end = cp[g + 1];
-
-            // 5a. Emit coupling columns `U_va(g)` and `U_vm(g)` into static rows `0..n_active`.
-            for p in start..end {
-                let i = ri[p];
-                if i < n_active {
-                    let c_ig = state.v[i] * (y[p] * vg).conj();
-                    let va_port = border.port_mut(va_h);
-                    va_port.u_col.push((i, c_ig.im));
-                    if i < npq {
-                        va_port.u_col.push((n_active + i, -c_ig.re));
-                    }
-                    let vm_port = border.port_mut(vm_h);
-                    vm_port.u_col.push((i, c_ig.re * inv_vg));
-                    if i < npq {
-                        vm_port.u_col.push((n_active + i, c_ig.im * inv_vg));
-                    }
-                }
-            }
-
-            // 5b. Active-power / phase-angle row (`va_h`)
-            let p_fixed = grid.effective_s_inj(g, alpha_load).re;
-            let p_gen = state.s_calc_total[g].re - p_fixed;
-            let mut emit_phys_p = true;
-            let mut p_spec_extra = dyn_dist_p[g];
-            if let (Some(pin), Some(act)) = (pin_va, act_p) {
-                if let Some(mut rp) = react_p {
-                    rp.value = p_gen - act.base_pu;
-                    rp.border_handle = None;
-                }
-                if act.enforce_limits && iter == 0 {
-                    state.force_continue = true;
-                }
-                let enforce_p = act.enforce_limits && iter >= 1;
-                if db.sole_va_on_island {
-                    if act.enforce_limits
-                        && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7)
-                    {
-                        if iter >= 2 {
-                            state.last_error = Some(format!(
-                                "ActivePowerExhausted: sole bounded Slack on island {} exceeded P_lim ({p_gen:.4} not in [{:.4}, {:.4}])",
-                                buses.island_of_perm[g], act.min_pu, act.max_pu
-                            ));
-                            return;
-                        }
-                        state.force_continue = true;
-                    }
-                    emit_phys_p = false;
-                    let va_port = border.port_mut(va_h);
-                    va_port.c_row.push((va_h.0, 1.0));
-                    va_port.phi = state.v_a[g] - pin.target_va_rad;
-                    extra = extra.max(va_port.phi.abs());
-                } else {
-                    let gamma = (cfg.gamma_scale * diag_abs_b(&grid, g)).max(1.0);
-                    let (reg_p, p_lim) = eval_box_mcp_stateless(
-                        p_gen,
-                        state.v_a[g],
-                        pin.target_va_rad,
-                        act.min_pu,
-                        act.max_pu,
-                        gamma,
-                        enforce_p,
-                    );
-                    if reg_p {
-                        emit_phys_p = false;
-                        let va_port = border.port_mut(va_h);
-                        va_port.c_row.push((va_h.0, 1.0));
-                        va_port.phi = state.v_a[g] - pin.target_va_rad;
-                        extra = extra.max(va_port.phi.abs());
-                    } else {
-                        p_spec_extra = p_lim;
-                    }
-                }
-            }
-            if emit_phys_p {
-                let va_port = border.port_mut(va_h);
-                for p in start..end {
-                    let j = ri[p];
-                    let y_gj = y[grid.mirror[p]];
-                    if j == g {
-                        let dp_dth = -s_grid_g.im - vmg * vmg * y_gj.im;
-                        let dp_dv = (s_grid_g.re + vmg * vmg * y_gj.re) * inv_vg;
-                        va_port.c_row.push((va_h.0, dp_dth));
-                        va_port.c_row.push((vm_h.0, dp_dv));
-                    } else {
-                        let c_gj = vg * (y_gj * state.v[j]).conj();
-                        let dp_dth = c_gj.im;
-                        let dp_dv = c_gj.re * state.inv_vmag[j];
-                        if j < npq {
-                            va_port.w_row.push((j, dp_dth));
-                            va_port.w_row.push((n_active + j, dp_dv));
-                        } else if j < n_active {
-                            va_port.w_row.push((j, dp_dth));
-                        } else if perm_to_va_handle[j] != usize::MAX {
-                            va_port.c_row.push((perm_to_va_handle[j], dp_dth));
-                            va_port.c_row.push((perm_to_vm_handle[j], dp_dv));
-                        }
-                    }
-                }
-                if let Some((ds_h, neg_w)) = dyn_dist_link[g] {
-                    va_port.c_row.push((ds_h, neg_w));
-                }
-                va_port.phi = p_gen - p_spec_extra;
-                extra = extra.max(va_port.phi.abs());
-            }
-
-            // 5c. Reactive-power / voltage-magnitude row (`vm_h`)
-            let q_fixed = grid.effective_s_inj(g, alpha_load).im;
-            let q_gen = state.s_calc_total[g].im - q_fixed;
-            let mut emit_phys_q = true;
-            let mut q_spec_extra = dyn_rvc_q[g];
-            if let (Some(pin), Some(act)) = (pin_vm, act_q) {
-                if let Some(mut rq) = react_q {
-                    rq.value = q_gen - act.base_pu;
-                    rq.border_handle = None;
-                }
-                let enforce_q = act.enforce_limits && cfg.enable_local_qlim && cfg.qlim_active;
-                if act.enforce_limits && cfg.enable_local_qlim && !cfg.qlim_active {
-                    state.force_continue = true;
-                }
-                let gamma = (cfg.gamma_scale * diag_abs_b(&grid, g)).max(1.0);
-                let (reg_q, q_lim) = eval_box_mcp_stateless(
-                    q_gen,
-                    vmg,
-                    pin.target_vm_pu,
-                    act.min_pu,
-                    act.max_pu,
-                    gamma,
-                    enforce_q,
-                );
-                if reg_q {
-                    emit_phys_q = false;
-                    db.q_mode = Some(LocalPvMode::Pv);
-                    let vm_port = border.port_mut(vm_h);
-                    vm_port.c_row.push((vm_h.0, 1.0));
-                    vm_port.phi = vmg - pin.target_vm_pu;
-                    extra = extra.max(vm_port.phi.abs());
-                } else {
-                    q_spec_extra = q_lim;
-                    db.q_mode = Some(
-                        if (q_lim - act.max_pu).abs() <= (q_lim - act.min_pu).abs() {
-                            LocalPvMode::QMax
-                        } else {
-                            LocalPvMode::QMin
-                        },
-                    );
-                }
-            } else {
-                db.q_mode = None;
-            }
-            if emit_phys_q {
-                let vm_port = border.port_mut(vm_h);
-                for p in start..end {
-                    let j = ri[p];
-                    let y_gj = y[grid.mirror[p]];
-                    if j == g {
-                        let dq_dth = s_grid_g.re - vmg * vmg * y_gj.re;
-                        let dq_dv = (s_grid_g.im - vmg * vmg * y_gj.im) * inv_vg;
-                        vm_port.c_row.push((va_h.0, dq_dth));
-                        vm_port.c_row.push((vm_h.0, dq_dv));
-                    } else {
-                        let c_gj = vg * (y_gj * state.v[j]).conj();
-                        let dq_dth = -c_gj.re;
-                        let dq_dv = c_gj.im * state.inv_vmag[j];
-                        if j < npq {
-                            vm_port.w_row.push((j, dq_dth));
-                            vm_port.w_row.push((n_active + j, dq_dv));
-                        } else if j < n_active {
-                            vm_port.w_row.push((j, dq_dth));
-                        } else if perm_to_va_handle[j] != usize::MAX {
-                            vm_port.c_row.push((perm_to_va_handle[j], dq_dth));
-                            vm_port.c_row.push((perm_to_vm_handle[j], dq_dv));
-                        }
-                    }
-                }
-                if let Some((rvc_h, neg_w)) = dyn_rvc_link[g] {
-                    vm_port.c_row.push((rvc_h, neg_w));
-                }
-                vm_port.phi = q_gen - q_spec_extra;
-                extra = extra.max(vm_port.phi.abs());
-            }
-        }
     }
 
     state.extra_mismatch = state.extra_mismatch.max(extra);
@@ -1716,12 +1420,12 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
         self.world().get::<HostBusIndex>(ent).map(|i| i.0)
     }
 
-    /// Pin voltage magnitude on a PQ bus `orig_bus` using local `PinVm` + `LocalReactiveCtrl`.
+    /// Pin voltage magnitude on a bus using local `PinVm` + `LocalReactiveCtrl`.
     pub fn pin_pq_voltage(&mut self, orig_bus: usize, target_vm_pu: f64) {
         self.set_pq_local_reactive(orig_bus, target_vm_pu, LocalReactiveCtrl::unlimited());
     }
 
-    /// Attach a local reactive-voltage constraint on PQ bus `orig_bus`.
+    /// Attach a local reactive-voltage constraint on bus `orig_bus`.
     pub fn set_pq_local_reactive(
         &mut self,
         orig_bus: usize,
@@ -1731,19 +1435,19 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
         let ent = self
             .bus_entity(orig_bus)
             .expect("SlackControlPlugin / ConstraintValidationPlugin must be installed");
-        self.world_mut().entity_mut(ent).insert((
-            PinVm { target_vm_pu },
-            ctrl,
-            LocalQReaction::default(),
-        ));
+        let mut em = self.world_mut().entity_mut(ent);
+        if em.contains::<StaticNode>() {
+            em.remove::<StaticNode>().insert(DynamicNode);
+        }
+        em.insert((PinVm { target_vm_pu }, ctrl, LocalQReaction::default()));
     }
 
-    /// Pin phase angle on any active bus `orig_bus` (turns it into a 2nd/3rd fixed-angle Slack).
+    /// Pin phase angle on bus `orig_bus` (turns it into a fixed-angle Slack).
     pub fn pin_active_angle(&mut self, orig_bus: usize, target_va_rad: f64) {
         self.set_local_active_slack(orig_bus, target_va_rad, LocalActiveSlack::unlimited());
     }
 
-    /// Attach a local fixed-angle Slack (with optional `P_lim`) on any active bus `orig_bus`.
+    /// Attach a local fixed-angle Slack (with optional `P_lim`) on bus `orig_bus`.
     pub fn set_local_active_slack(
         &mut self,
         orig_bus: usize,
@@ -1753,21 +1457,20 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
         let ent = self
             .bus_entity(orig_bus)
             .expect("SlackControlPlugin / ConstraintValidationPlugin must be installed");
-        self.world_mut().entity_mut(ent).insert((
-            PinVa { target_va_rad },
-            ctrl,
-            LocalPReaction::default(),
-        ));
+        let mut em = self.world_mut().entity_mut(ent);
+        if em.contains::<StaticNode>() {
+            em.remove::<StaticNode>().insert(DynamicNode);
+        }
+        em.insert((PinVa { target_va_rad }, ctrl, LocalPReaction::default()));
     }
 
-    /// Turn any PQ bus into a full fixed `(theta, |V|)` multi-slack reference boundary.
+    /// Turn a bus into a full fixed `(theta, |V|)` multi-slack reference boundary.
     pub fn pin_pq_as_slack(&mut self, orig_bus: usize, target_vm_pu: f64, target_va_rad: f64) {
         self.pin_active_angle(orig_bus, target_va_rad);
         self.pin_pq_voltage(orig_bus, target_vm_pu);
     }
 
-    /// Spawn a standalone [`DistributedSlack`] augmented-node entity (`1 row + 1 col`), touching
-    /// ZERO components on any Bus entity (defaults `target_va_rad` to the reference bus's initial angle).
+    /// Spawn a standalone [`DistributedSlack`] augmented-node entity (`1 row + 1 col`).
     pub fn spawn_distributed_slack(
         &mut self,
         ref_orig_bus: usize,
@@ -1823,8 +1526,7 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
             .id()
     }
 
-    /// Spawn a standalone [`CoordinatedRvc`] augmented-node entity (`1 row + 1 col`), touching
-    /// ZERO components on any Bus entity.
+    /// Spawn a standalone [`CoordinatedRvc`] augmented-node entity (`1 row + 1 col`).
     pub fn spawn_coordinated_rvc(
         &mut self,
         target_orig_bus: usize,
@@ -1897,11 +1599,11 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
 }
 
 // ============================================================================
-// Pure Math Helpers
+// Pure Math Helpers (shared `pub(crate)` with `DynamicBusPlugin`)
 // ============================================================================
 
 #[inline]
-fn eval_box_mcp_stateless(
+pub(crate) fn eval_box_mcp_stateless(
     m: f64,
     x: f64,
     x_set: f64,
@@ -1934,7 +1636,7 @@ fn eval_box_mcp_stateless(
 }
 
 #[inline]
-fn diag_abs_b(grid: &HostGrid, perm: usize) -> f64 {
+pub(crate) fn diag_abs_b(grid: &HostGrid, perm: usize) -> f64 {
     let s = grid.y_host.col_offsets()[perm];
     let e = grid.y_host.col_offsets()[perm + 1];
     for p in s..e {

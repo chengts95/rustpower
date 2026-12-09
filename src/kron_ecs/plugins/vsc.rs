@@ -20,12 +20,13 @@ use crate::qlim::kernels::RemoteMode;
 use super::{
     super::{
         contract::{
-            BorderHandle, BorderTable, HostGrid, HostState, PortStamp, PostSet, PowerPort, PreSet,
-            SolveMode, SolverPost, SolverPre, SolverReset,
+            BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, DofOwnershipTable,
+            HostGrid, HostState, PortStamp, PostSet, PowerPort, PreSet, SolveMode, SolverCompile,
+            SolverPost, SolverPre, SolverReset, SolverValidate, ValidateSet,
         },
         math::classify_scalar_rvc,
     },
-    PiecewiseDroop, host_bus_increment,
+    HostOrigBus, PiecewiseDroop, host_bus_increment,
 };
 
 const MAX_LOC_DIM: usize = 5;
@@ -284,6 +285,7 @@ pub struct VscState {
     ns_z_vm: [f64; MAX_LOC_DIM],
     ns_z_lam: [f64; MAX_LOC_DIM],
     ns_dim: usize,
+    pub(crate) custom_slot: Option<usize>,
 }
 
 impl Default for VscState {
@@ -311,6 +313,7 @@ impl Default for VscState {
             ns_z_vm: [0.0; MAX_LOC_DIM],
             ns_z_lam: [0.0; MAX_LOC_DIM],
             ns_dim: 2,
+            custom_slot: None,
         }
     }
 }
@@ -963,7 +966,9 @@ fn sync_observable_state(
 
 fn vsc_reset_system(mut q: Query<(&mut VscState, &mut PortStamp)>) {
     for (mut st, mut stamp) in &mut q {
+        let custom_slot = st.custom_slot;
         *st = VscState::default();
+        st.custom_slot = custom_slot;
         *stamp = PortStamp::ZERO;
     }
 }
@@ -1100,7 +1105,10 @@ fn vsc_emit_pcc_border_system(
         }
 
         let bus = port.bus;
-        let h = border.alloc_port(None);
+        let h = match st.custom_slot {
+            Some(cid) => border.alloc_custom_port(cid),
+            None => border.alloc_port(None),
+        };
         let bp = border.port_mut(h);
         if st.u_lambda_port[0] != 0.0 {
             bp.u_col.push((bus, st.u_lambda_port[0]));
@@ -1166,10 +1174,79 @@ impl VscPlugin {
     }
 }
 
+fn vsc_claim_dofs_system(
+    mut state: ResMut<HostState>,
+    mut dof: ResMut<DofOwnershipTable>,
+    q_vsc: Query<(&PowerPort, Option<&HostOrigBus>, &VscConverter, &VscControl)>,
+) {
+    if state.last_error.is_some() || dof.bits.is_empty() {
+        return;
+    }
+    for (port, orig, conv, ctrl) in &q_vsc {
+        if !conv.in_service {
+            continue;
+        }
+        let slot = if dof.subworld_mode {
+            orig.map_or(port.bus, |o| o.0)
+        } else {
+            port.bus
+        };
+        if slot >= dof.bits.len() {
+            continue;
+        }
+        if matches!(ctrl.active, VscActiveControl::GfmAngle { .. }) {
+            dof.set(slot, DofOwnershipTable::ANGLE_REF);
+        }
+        if matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. }) {
+            if dof.has(slot, DofOwnershipTable::VM_ROW) {
+                state.last_error = Some(format!(
+                    "ConflictingReactiveOwnership: VSC PccVoltage collides with existing voltage pin on bus {}",
+                    orig.map_or(port.bus, |o| o.0)
+                ));
+                return;
+            }
+            dof.set(slot, DofOwnershipTable::VM_ROW);
+        }
+    }
+}
+
+fn vsc_reserve_pcc_borders_system(
+    grid: Res<HostGrid>,
+    state: Res<HostState>,
+    mut reg: ResMut<CustomBorderRegistry>,
+    mut q_vsc: Query<(&PowerPort, &VscConverter, &VscControl, &mut VscState)>,
+) {
+    if state.last_error.is_some() {
+        return;
+    }
+    let npq = grid.npq;
+    let n_active = grid.n_active();
+    for (port, conv, ctrl, mut st) in &mut q_vsc {
+        if conv.in_service
+            && matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. })
+            && port.bus < npq
+        {
+            let bus = port.bus;
+            let id = reg.push(vec![bus, n_active + bus], vec![n_active + bus], Vec::new());
+            st.custom_slot = Some(id);
+        } else {
+            st.custom_slot = None;
+        }
+    }
+}
+
 impl Plugin for VscPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(self.condense_mode);
         app.add_systems(SolverReset, vsc_reset_system);
+        app.add_systems(
+            SolverValidate,
+            vsc_claim_dofs_system.in_set(ValidateSet::ClaimDofs),
+        );
+        app.add_systems(
+            SolverCompile,
+            vsc_reserve_pcc_borders_system.in_set(CompileSet::ReserveBorders),
+        );
         app.add_systems(
             SolverPre,
             (

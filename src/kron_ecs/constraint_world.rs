@@ -46,7 +46,7 @@ use crate::{
 use super::{
     contract::{
         BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, HostEntityCatalog, HostGrid,
-        HostState, PortStampTable, SolverCompile,
+        HostState, PortStamp, PortStampTable, PowerPort, SolverCompile,
     },
     extract::ensure_prepared_powerflow_mat,
     global::GlobalAssemblyWorkspace,
@@ -56,7 +56,8 @@ use super::{
         ConstraintValidationPlugin, CoordinatedRvc, DistributedSlack, HostBusEntities,
         HostBusIndex, HostIslandId, HostOrigBus, LocalActiveSlack, LocalPReaction, LocalQReaction,
         LocalReactiveCtrl, MeshedPvPlugin, MeshedPvSpec, MeshedPvState, PinVa, PinVm,
-        SlackControlPlugin,
+        SlackControlPlugin, Storage, StorageState, VscControl, VscConverter, VscDcEnvelope,
+        VscState, VscValveLimits,
     },
 };
 
@@ -111,6 +112,25 @@ pub struct DynamicAugmentedBus {
     pub(crate) q_mode: Option<LocalPvMode>,
     pub sole_va_on_island: bool,
 }
+
+/// Zero-size ECS Archetype tag marking a **static (non-dynamic)** Bus Entity whose control mode
+/// is frozen at compile time and cannot switch at runtime.
+///
+/// Bevy ECS stores `With<StaticNode>` and `With<DynamicNode>` in disjoint Archetype tables:
+/// - `StaticNode` without pins -> Static PQ (`0..npq`, filled by `JacobianOperator::fill`);
+/// - `StaticNode` with unbounded `PinVm` -> real Static PV (`npq..n_active`, filled by `JacobianOperator::fill`);
+/// - `StaticNode` with unbounded `PinVa + PinVm` -> Static Slack (`0-DOF`, statically eliminated).
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct StaticNode;
+
+/// Zero-size ECS Archetype tag marking a **dynamic** Bus Entity whose control law may switch at
+/// runtime (e.g. `Q_lim`, `P_lim`, `Vtheta <-> Qtheta`, multi-slack, or cross-bus coordination).
+///
+/// - In **Global** mode: compiled directly into the Dynamic Augmented Region (`DynamicAugmentedBus`),
+///   completely outside `JacobianOperator::fill`.
+/// - In **On-Demand Schur** mode: statically reduced with on-demand `MeshedPvSpec` / `BorderTable`.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct DynamicNode;
 
 /// Options controlling how legacy pandapower `World` DataFrames translate into initial Bus components.
 #[derive(Clone, Copy, Debug, Default)]
@@ -280,8 +300,9 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
                 };
 
                 if m_perm >= n_active_legacy {
-                    // Translate legacy ExtGrid/Slack -> local PinVa + PinVm components
+                    // Translate legacy ExtGrid/Slack -> DynamicNode + local PinVa + PinVm components
                     world.entity_mut(ent).insert((
+                        DynamicNode,
                         PinVa {
                             target_va_rad: v_init.arg(),
                         },
@@ -294,15 +315,19 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
                         LocalQReaction::default(),
                     ));
                 } else if m_perm >= mat.npq {
-                    // Translate legacy PV generator -> local PinVm component
+                    // Translate legacy PV generator -> DynamicNode + local PinVm component
                     let v_set = gen_v_set[orig].unwrap_or_else(|| v_init.norm());
                     world.entity_mut(ent).insert((
+                        DynamicNode,
                         PinVm {
                             target_vm_pu: v_set,
                         },
                         q_ctrl,
                         LocalQReaction::default(),
                     ));
+                } else {
+                    // Pure load / transit bus -> StaticNode (lives in Static PQ Archetype table!)
+                    world.entity_mut(ent).insert(StaticNode);
                 }
                 orig_to_entity.push(Some(ent));
             }
@@ -360,16 +385,90 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         }
     }
 
-    /// Remove ALL local voltage/angle constraints from Bus `orig_bus` (turns it into a plain fixed-P/Q bus).
+    /// Explicitly move Bus `orig_bus` into the [`StaticNode`] Archetype table (frozen at compile time;
+    /// e.g., freezes an unbounded generator bus into a real Static PV / Static Slack in `J_static`).
+    pub fn mark_bus_static(&mut self, orig_bus: usize) {
+        if let Some(ent) = self.bus_entity(orig_bus) {
+            self.world_mut()
+                .entity_mut(ent)
+                .remove::<DynamicNode>()
+                .insert(StaticNode);
+        }
+    }
+
+    /// Explicitly move Bus `orig_bus` into the [`DynamicNode`] Archetype table (can switch modes /
+    /// enforce limits / live in the Global Augmented Region).
+    pub fn mark_bus_dynamic(&mut self, orig_bus: usize) {
+        if let Some(ent) = self.bus_entity(orig_bus) {
+            self.world_mut()
+                .entity_mut(ent)
+                .remove::<StaticNode>()
+                .insert(DynamicNode);
+        }
+    }
+
+    /// Remove ALL local voltage/angle constraints from Bus `orig_bus` and return it to [`StaticNode`].
     pub fn clear_bus_constraints(&mut self, orig_bus: usize) {
         self.clear_bus_angle_pin(orig_bus);
         self.clear_bus_voltage_pin(orig_bus);
+        self.mark_bus_static(orig_bus);
     }
 
-    /// Pin ANY Bus `orig_bus` as a full fixed `(theta, |V|)` Slack boundary (works on any bus in ConstraintWorld!).
+    /// Pin ANY Bus `orig_bus` as a full fixed `(theta, |V|)` Slack boundary (marks it [`DynamicNode`]).
     pub fn pin_bus_slack(&mut self, orig_bus: usize, target_vm_pu: f64, target_va_rad: f64) {
+        self.mark_bus_dynamic(orig_bus);
         self.pin_active_angle(orig_bus, target_va_rad);
         self.pin_pq_voltage(orig_bus, target_vm_pu);
+    }
+
+    /// Spawn a self-contained 1-port VSC element (`VscPlugin`) attached to stable original bus `orig_bus`.
+    ///
+    /// `SolverCompile` automatically keeps `PowerPort.bus` synchronized with `orig_to_perm[orig_bus]`.
+    pub fn spawn_vsc_on_bus(
+        &mut self,
+        orig_bus: usize,
+        conv: VscConverter,
+        ctrl: VscControl,
+        valve: Option<VscValveLimits>,
+        dc_env: Option<VscDcEnvelope>,
+    ) -> Entity {
+        let perm = self.bus_perm(orig_bus).unwrap_or(orig_bus);
+        let mut em = self.world_mut().spawn((
+            HostOrigBus(orig_bus),
+            PowerPort::new(perm),
+            PortStamp::default(),
+            conv,
+            ctrl,
+            VscState::default(),
+        ));
+        if let Some(v) = valve {
+            em.insert(v);
+        }
+        if let Some(d) = dc_env {
+            em.insert(d);
+        }
+        em.id()
+    }
+
+    /// Spawn a self-contained 1-port BESS Storage element (`StoragePlugin`) attached to `orig_bus`.
+    ///
+    /// `SolverCompile` automatically keeps `PowerPort.bus` synchronized with `orig_to_perm[orig_bus]`.
+    pub fn spawn_storage_on_bus(
+        &mut self,
+        orig_bus: usize,
+        storage: Storage,
+        state: StorageState,
+    ) -> Entity {
+        let perm = self.bus_perm(orig_bus).unwrap_or(orig_bus);
+        self.world_mut()
+            .spawn((
+                HostOrigBus(orig_bus),
+                PowerPort::new(perm),
+                PortStamp::default(),
+                storage,
+                state,
+            ))
+            .id()
     }
 }
 
@@ -404,7 +503,7 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         )
     };
 
-    // 1. Snapshot Bus entities and external DistributedSlack sensors purely by stable `orig` ID.
+    // 1. Read the two disjoint ECS Archetype tables (`Without<DynamicNode>` vs `With<DynamicNode>`) directly!
     let mut bus_ent_by_orig = vec![Entity::PLACEHOLDER; n_bus];
     let mut nodal_base = vec![
         BusNodalBase {
@@ -413,13 +512,14 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         };
         n_bus
     ];
+    let mut is_dynamic_tag = vec![false; n_bus];
     let mut pin_va: Vec<Option<PinVa>> = vec![None; n_bus];
     let mut act_p: Vec<Option<LocalActiveSlack>> = vec![None; n_bus];
     let mut pin_vm: Vec<Option<PinVm>> = vec![None; n_bus];
     let mut act_q: Vec<Option<LocalReactiveCtrl>> = vec![None; n_bus];
 
     {
-        let mut q = world.query::<(
+        let mut q_static = world.query_filtered::<(
             Entity,
             &HostOrigBus,
             &BusNodalBase,
@@ -427,12 +527,36 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
             Option<&LocalActiveSlack>,
             Option<&PinVm>,
             Option<&LocalReactiveCtrl>,
-        )>();
-        for (ent, orig, base, va, lp, vm, lq) in q.iter(world) {
+        ), Without<DynamicNode>>();
+        for (ent, orig, base, va, lp, vm, lq) in q_static.iter(world) {
             let b = orig.0;
             if b < n_bus {
                 bus_ent_by_orig[b] = ent;
                 nodal_base[b] = *base;
+                is_dynamic_tag[b] = false;
+                pin_va[b] = va.copied();
+                act_p[b] = lp.copied();
+                pin_vm[b] = vm.copied();
+                act_q[b] = lq.copied();
+            }
+        }
+    }
+    {
+        let mut q_dyn = world.query_filtered::<(
+            Entity,
+            &HostOrigBus,
+            &BusNodalBase,
+            Option<&PinVa>,
+            Option<&LocalActiveSlack>,
+            Option<&PinVm>,
+            Option<&LocalReactiveCtrl>,
+        ), With<DynamicNode>>();
+        for (ent, orig, base, va, lp, vm, lq) in q_dyn.iter(world) {
+            let b = orig.0;
+            if b < n_bus {
+                bus_ent_by_orig[b] = ent;
+                nodal_base[b] = *base;
+                is_dynamic_tag[b] = true;
                 pin_va[b] = va.copied();
                 act_p[b] = lp.copied();
                 pin_vm[b] = vm.copied();
@@ -444,38 +568,40 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     let global_dynamic_mode = world.contains_resource::<GlobalAssemblyWorkspace>();
 
     let mut dist_slack_sensor: Vec<Option<f64>> = vec![None; n_bus];
-    let mut is_dist_slack_member = vec![false; n_bus];
     {
         let mut q = world.query::<&DistributedSlack>();
         for ds in q.iter(world) {
             if ds.sensor_orig < n_bus {
                 dist_slack_sensor[ds.sensor_orig] = Some(ds.target_va_rad);
             }
-            for m in &ds.members {
-                if m.orig < n_bus {
-                    is_dist_slack_member[m.orig] = true;
-                }
-            }
         }
     }
 
-    let mut is_rvc_member = vec![false; n_bus];
+    let mut island_has_gfm_vsc = vec![false; n_islands];
     {
-        let mut q = world.query::<&CoordinatedRvc>();
-        for rvc in q.iter(world) {
-            for m in &rvc.members {
-                if m.orig < n_bus {
-                    is_rvc_member[m.orig] = true;
+        let mut q = world.query::<(Option<&HostOrigBus>, &PowerPort, &VscConverter, &VscControl)>();
+        for (orig, port, conv, ctrl) in q.iter(world) {
+            if conv.in_service
+                && matches!(
+                    ctrl.active,
+                    super::plugins::VscActiveControl::GfmAngle { .. }
+                )
+            {
+                let b = orig.map_or(port.bus, |o| o.0);
+                if b < n_bus {
+                    island_has_gfm_vsc[island_of_bus[b]] = true;
                 }
             }
         }
     }
 
-    // 2. Decide optimal partition purely from ECS constraints (ZERO legacy PQ/PV/Slack!).
-    //    - On-Demand Schur path (`!global_dynamic_mode`): static reduction (`StaticPv` + `StaticSlack` + `MeshedPvSpec`).
-    //    - Global Dynamic path (`global_dynamic_mode`): static `[PQ]` (`npv = 0`) for `JacobianOperator::fill`,
-    //      while EVERY generator / Slack / constrained bus goes into the Dynamic Augmented Region (`perm >= n_active`)!
+    // 2. Partition directly from the two ECS Archetype tables (`StaticNode` vs `DynamicNode`)!
+    //    - `StaticNode` table: compiles into `J_static` (`FullDof` / real `StaticPv` / `StaticSlack`).
+    //    - `DynamicNode` table:
+    //      - Global backend -> enters the Dynamic Augmented Region (`DynamicAugmentedBus`).
+    //      - Schur backend  -> statically reduced in `J_0` + on-demand `MeshedPvSpec` / `BorderTable`.
     let mut part = vec![CompiledPartition::FullDof; n_bus];
+    let mut is_dynamic_augmented = vec![false; n_bus];
     let mut island_va_count = vec![0usize; n_islands];
     for b in 0..n_bus {
         if pin_va[b].is_some() || dist_slack_sensor[b].is_some() {
@@ -485,13 +611,13 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
 
     if global_dynamic_mode {
         for b in 0..n_bus {
-            let is_dynamic_element = pin_va[b].is_some()
-                || pin_vm[b].is_some()
-                || dist_slack_sensor[b].is_some()
-                || is_dist_slack_member[b]
-                || is_rvc_member[b];
-            if is_dynamic_element {
-                part[b] = CompiledPartition::StaticSlack; // perm >= n_active -> Dynamic Augmented Region!
+            if is_dynamic_tag[b] {
+                part[b] = CompiledPartition::StaticSlack;
+                is_dynamic_augmented[b] = true;
+            } else if pin_va[b].is_some() && pin_vm[b].is_some() {
+                part[b] = CompiledPartition::StaticSlack;
+            } else if pin_vm[b].is_some() {
+                part[b] = CompiledPartition::StaticPv;
             }
         }
     } else {
@@ -507,11 +633,9 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
                 part[b] = CompiledPartition::StaticPv;
             }
         }
-        // Ensure every island has at least 1 statically eliminated angle reference so `J_0` is nonsingular
-        // even when the island's ONLY angle reference is a bounded `LocalActiveSlack`.
         for b in 0..n_bus {
             let isl = island_of_bus[b];
-            if !island_has_static_slack[isl] && pin_va[b].is_some() {
+            if !island_has_static_slack[isl] && !island_has_gfm_vsc[isl] && pin_va[b].is_some() {
                 part[b] = CompiledPartition::StaticSlack;
                 island_has_static_slack[isl] = true;
             }
@@ -523,8 +647,8 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     global_dynamic_mode.hash(&mut hasher);
     for b in 0..n_bus {
         (part[b] as u8).hash(&mut hasher);
-        is_dist_slack_member[b].hash(&mut hasher);
-        is_rvc_member[b].hash(&mut hasher);
+        is_dynamic_tag[b].hash(&mut hasher);
+        is_dynamic_augmented[b].hash(&mut hasher);
         nodal_base[b].s_fixed_pu.re.to_bits().hash(&mut hasher);
         nodal_base[b].s_fixed_pu.im.to_bits().hash(&mut hasher);
         nodal_base[b].v_init.re.to_bits().hash(&mut hasher);
@@ -581,7 +705,8 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
     let n_active = npq + npv;
-    if !global_dynamic_mode && (n_active >= n_bus || (npv + 2 * npq) == 0) {
+    let any_gfm = island_has_gfm_vsc.iter().any(|&g| g);
+    if !global_dynamic_mode && ((n_active >= n_bus && !any_gfm) || (npv + 2 * npq) == 0) {
         world.resource_mut::<HostState>().last_error = Some(
             "ConstraintCompileError: compiled matrix has empty active set or zero angle reference"
                 .into(),
@@ -654,20 +779,31 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
 
-    // 6. Synchronize compiled `perm` indices & `DynamicAugmentedBus` tags onto Bus & Augmented Entities.
+    // 6. Synchronize compiled `perm` indices & `DynamicAugmentedBus` tags onto Bus, 1-Port Device, & Augmented Entities.
     for (perm, &ent) in perm_to_entity.iter().enumerate() {
         let orig = perm_to_orig[perm];
         if let Some(mut idx) = world.get_mut::<HostBusIndex>(ent) {
             idx.0 = perm;
         }
-        if global_dynamic_mode && perm >= n_active {
-            let sole_va = pin_va[orig].is_some() && island_va_count[island_of_bus[orig]] == 1;
+        if is_dynamic_augmented[orig] {
+            let sole_va = pin_va[orig].is_some()
+                && island_va_count[island_of_bus[orig]] == 1
+                && !island_has_gfm_vsc[island_of_bus[orig]];
             world.entity_mut(ent).insert(DynamicAugmentedBus {
                 sole_va_on_island: sole_va,
                 ..Default::default()
             });
         } else {
             world.entity_mut(ent).remove::<DynamicAugmentedBus>();
+        }
+    }
+    {
+        // Keep all 1-port device entities (`VscConverter`, `Storage`, etc.) synced to compiled `perm`!
+        let mut q = world.query::<(&HostOrigBus, &mut PowerPort)>();
+        for (orig, mut port) in q.iter_mut(world) {
+            if orig.0 < n_bus {
+                port.bus = orig_to_perm[orig.0];
+            }
         }
     }
     {

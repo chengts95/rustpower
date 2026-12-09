@@ -31,6 +31,18 @@ pub struct SolverReset;
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SolverValidate;
 
+/// Ordered system sets within [`SolverValidate`] so plugins claim DOF ownership independently
+/// with zero cross-plugin imports.
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValidateSet {
+    /// Reset [`DofOwnershipTable`] and run local single-entity `Query` gatekeepers.
+    LocalGates,
+    /// Plugins independently claim per-bus DOF bits (`VA_ROW | VM_ROW | P_COL | Q_COL`).
+    ClaimDofs,
+    /// Verify global invariants (e.g., every synchronous island has at least one angle reference).
+    Finalize,
+}
+
 /// Schedule Phase 0c (pre-solve matrix compilation): compiles ECS constraint entities in the
 /// dedicated Constraint SubWorld directly into [`HostGrid`], [`MatrixWorkspace`], and
 /// [`CustomBorderRegistry`] right before Newton begins.
@@ -42,8 +54,14 @@ pub struct SolverCompile;
 pub enum CompileSet {
     /// Compile Constraint SubWorld entities + unpermuted `Y_bus` into `HostGrid` & `MatrixWorkspace`.
     BuildHostGrid,
-    /// Reserve `CustomBorderRegistry` CSC slots for `GlobalAugmentedMatrixPlugin`.
+    /// Begin a fresh staging pass on [`CustomBorderRegistry`].
+    BeginBorders,
+    /// Reserve dynamic bus `(va, vm)` slots first so cross-bus plugins can reference them.
+    ReserveDynamicBuses,
+    /// Plugins independently push their own `CustomBorderReservation` entries.
     ReserveBorders,
+    /// Diff staged reservations against previous frame and mark `dirty` only if changed.
+    FinalizeBorders,
 }
 
 /// Schedule Phase 1: archetypes, constraint plugins, and nested VPP meshes read
@@ -68,6 +86,8 @@ pub enum PreSet {
     RegisterVmBorders,
     /// Channel B sparse row/col emission (`MeshedPv`, saturated `PoiRvcStar`, `RemoteRvc`, `b>=2` VPP).
     EmitBorders,
+    /// Global-Dynamic bus `(va, vm)` emission after cross-bus plugins record their coordination links.
+    EmitDynamicBuses,
     /// Outer-framework border emission (`CpfBorderPlugin`) that reads all active borders `0..k`.
     EmitOuterBorders,
 }
@@ -498,19 +518,27 @@ pub struct CustomBorderReservation {
 }
 
 /// Registry of modular custom border reservations so `GlobalAugmentedMatrixPlugin` can reserve
-/// fixed CSC slots for any plugin without hard-coding plugin types.
+/// fixed CSC slots for any plugin without hard-coding plugin types or cross-plugin imports.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct CustomBorderRegistry {
     pub entries: Vec<CustomBorderReservation>,
+    staged: Vec<CustomBorderReservation>,
     pub dirty: bool,
 }
 
 impl CustomBorderRegistry {
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.staged.clear();
         self.dirty = true;
     }
 
+    /// Start a staged reservation pass in `CompileSet::BeginBorders`.
+    pub fn begin_frame(&mut self) {
+        self.staged.clear();
+    }
+
+    /// Push a reservation entry into the active staging buffer (returns its deterministic `slot_id`).
     pub fn push(
         &mut self,
         u_rows: Vec<usize>,
@@ -527,16 +555,102 @@ impl CustomBorderRegistry {
         c_vm_buses: Vec<usize>,
         c_custom_cols: Vec<usize>,
     ) -> usize {
-        let slot_id = self.entries.len();
-        self.entries.push(CustomBorderReservation {
+        let slot_id = self.staged.len();
+        self.staged.push(CustomBorderReservation {
             slot_id,
             u_rows,
             w_cols,
             c_vm_buses,
             c_custom_cols,
         });
-        self.dirty = true;
         slot_id
+    }
+
+    /// Replace the pattern of an already-staged `slot_id` (preserving its exact slot ID).
+    pub fn set_staged_pattern(
+        &mut self,
+        slot_id: usize,
+        u_rows: Vec<usize>,
+        w_cols: Vec<usize>,
+        c_vm_buses: Vec<usize>,
+        c_custom_cols: Vec<usize>,
+    ) {
+        if let Some(entry) = self.staged.get_mut(slot_id) {
+            entry.u_rows = u_rows;
+            entry.w_cols = w_cols;
+            entry.c_vm_buses = c_vm_buses;
+            entry.c_custom_cols = c_custom_cols;
+        }
+    }
+
+    /// Append a cross-slot column dependency `other_cid` onto an already-staged `slot_id`.
+    pub fn add_custom_col(&mut self, slot_id: usize, other_cid: usize) {
+        if let Some(entry) = self.staged.get_mut(slot_id) {
+            entry.c_custom_cols.push(other_cid);
+        }
+    }
+
+    /// Commit staged reservations in `CompileSet::FinalizeBorders`, setting `dirty = true` ONLY
+    /// if the sparsity reservation changed (avoids needless Global symbolic rebuilds!).
+    pub fn commit_frame(&mut self) {
+        let unchanged = self.entries.len() == self.staged.len()
+            && self.entries.iter().zip(self.staged.iter()).all(|(a, b)| {
+                a.u_rows == b.u_rows
+                    && a.w_cols == b.w_cols
+                    && a.c_vm_buses == b.c_vm_buses
+                    && a.c_custom_cols == b.c_custom_cols
+            });
+        if !unchanged {
+            self.entries.clear();
+            self.entries.extend(self.staged.drain(..));
+            self.dirty = true;
+        } else {
+            self.staged.clear();
+        }
+    }
+}
+
+/// Per-bus 4-DOF ownership bitmask table shared across independent plugins during [`SolverValidate`].
+///
+/// Any plugin can claim `VA_ROW`, `VM_ROW`, `P_COL`, `Q_COL`, `HARD_P`, or `HARD_Q` bits without
+/// importing any other plugin's components.
+#[derive(Resource, Clone, Debug, Default)]
+pub struct DofOwnershipTable {
+    pub bits: Vec<u8>,
+    pub subworld_mode: bool,
+    pub n_islands: usize,
+    pub island_of_slot: Vec<usize>,
+}
+
+impl DofOwnershipTable {
+    pub const VA_ROW: u8 = 1 << 0;
+    pub const VM_ROW: u8 = 1 << 1;
+    pub const P_COL: u8 = 1 << 2;
+    pub const Q_COL: u8 = 1 << 3;
+    pub const HARD_P: u8 = 1 << 4;
+    pub const HARD_Q: u8 = 1 << 5;
+    /// Non-stiff island angle reference (e.g., GFM VSC behind coupling impedance) that satisfies
+    /// island angle-reference checks without colliding with stiff nodal pins.
+    pub const ANGLE_REF: u8 = 1 << 6;
+
+    pub fn reset(&mut self, subworld_mode: bool, n_islands: usize, island_of_slot: Vec<usize>) {
+        self.bits.clear();
+        self.bits.resize(island_of_slot.len(), 0);
+        self.subworld_mode = subworld_mode;
+        self.n_islands = n_islands;
+        self.island_of_slot = island_of_slot;
+    }
+
+    #[inline]
+    pub fn has(&self, slot: usize, flag: u8) -> bool {
+        self.bits.get(slot).is_some_and(|&b| (b & flag) != 0)
+    }
+
+    #[inline]
+    pub fn set(&mut self, slot: usize, flag: u8) {
+        if let Some(b) = self.bits.get_mut(slot) {
+            *b |= flag;
+        }
     }
 }
 
