@@ -25,9 +25,11 @@ pub use bus::*;
 pub use generator::*;
 pub use line::*;
 pub use load::*;
+pub use pi_branch::*;
 pub use sgen::*;
 pub use shunt::*;
 pub use switch::*;
+pub use trafo3w::*;
 pub use trans::*;
 pub use units::*;
 
@@ -45,6 +47,8 @@ impl SnaptShotRegGroup for DefaultSnapShotReg {
         TransSnapShotReg::register_snap_shot(registry);
         GenSnapShotReg::register_snap_shot(registry);
         LineSnapshotReg::register_snap_shot(registry);
+        PiBranchSnapshotReg::register_snap_shot(registry);
+        Trafo3WSnapshotReg::register_snap_shot(registry);
         LoadSnapshotReg::register_snap_shot(registry);
         ShuntSnapShotReg::register_snap_shot(registry);
         SGenSnapShotReg::register_snap_shot(registry);

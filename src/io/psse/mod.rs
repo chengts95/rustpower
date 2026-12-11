@@ -3,8 +3,9 @@
 //! Parses PSS/E v33 power-flow data (buses, loads, fixed/switched shunts,
 //! generators with native `IREG`/`RMPCT` remote voltage control, transmission
 //! branches, and 2-winding / 3-winding transformers including negative-reactance
-//! star-point equivalents) directly into RustPower's native ECS bundles and
-//! [`Port4MatPatch`] matrices without intermediate Pandapower lossy conversions.
+//! star-point equivalents) directly into RustPower's native first-class ECS
+//! elements ([`PiBranch`], [`Trafo3W`] + [`Port3Bus`]) without ghost
+//! `Port4MatPatch` hacks or fake global `Star_*` buses.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,7 +14,7 @@ use std::path::Path;
 
 use bevy_ecs::name::Name;
 use bevy_ecs::prelude::*;
-use nalgebra::{Complex, DVector, Matrix2};
+use nalgebra::DVector;
 use num_complex::Complex64;
 
 use crate::basic::ecs::elements::PFCommonData;
@@ -21,11 +22,13 @@ use crate::basic::ecs::elements::bus::*;
 use crate::basic::ecs::elements::generator::*;
 use crate::basic::ecs::elements::line::{FromBus, ToBus};
 use crate::basic::ecs::elements::load::*;
+use crate::basic::ecs::elements::pi_branch::PiBranch;
 use crate::basic::ecs::elements::shunt::*;
-use crate::basic::ecs::elements::trans::Port4MatPatch;
+use crate::basic::ecs::elements::trafo3w::{Port3Bus, Trafo3W};
 use crate::basic::ecs::elements::units::{KV, Pair};
 use crate::basic::ecs::network::{DataOps, PowerGrid};
 use crate::bevy_cmdbuffer::buffer::HarvardCommandBuffer;
+use crate::kron_ecs::v2_model::ElementId;
 use crate::qlim::model::RemoteVoltageGroups;
 use crate::qlim::{RemoteVoltageGroup, RemoteVoltageMember};
 
@@ -168,9 +171,10 @@ pub struct PsseRawCase {
 pub struct PsseLoadSummary {
     /// Original PSS/E bus ID -> dense 0-based ECS `BusID` mapping.
     pub bus_id_map: HashMap<i64, usize>,
-    /// Number of total ECS buses (including synthetic 3-winding star-point buses).
+    /// Number of total physical ECS buses loaded from the PSS/E case.
     pub total_buses: usize,
-    /// Number of synthetic 3-winding transformer star-point buses spawned.
+    /// Number of synthetic 3-winding star-point buses spawned (always `0`; `Trafo3W` eliminates
+    /// its internal star point algebraically via exact 3x3 linear Schur condensation).
     pub star_buses: usize,
     /// Initial complex voltage vector (indexed by dense ECS `BusID`) from PSS/E `VM/VA`.
     pub v_init: DVector<Complex64>,
@@ -561,28 +565,6 @@ impl PsseRawCase {
     }
 }
 
-/// Compute exact 2x2 per-unit admittance patch for a generalized tap/phase-shift
-/// branch with series impedance `z_pu`, winding taps `(t1, t2)`, phase shift
-/// `ang1_deg` on winding 1, and port shunts `(y_sh1, y_sh2)`.
-#[inline]
-fn generalized_branch_y_pu(
-    z_pu: Complex64,
-    t1: f64,
-    ang1_deg: f64,
-    t2: f64,
-    y_sh1: Complex64,
-    y_sh2: Complex64,
-) -> Matrix2<Complex<f64>> {
-    let ys = Complex64::new(1.0, 0.0) / z_pu;
-    let a1 = Complex64::from_polar(t1, ang1_deg.to_radians());
-    let a2 = Complex64::new(t2, 0.0);
-    let y11 = (ys + y_sh1) / (a1 * a1.conj());
-    let y22 = (ys + y_sh2) / (a2 * a2.conj());
-    let y12 = -ys / (a1.conj() * a2);
-    let y21 = -ys / (a1 * a2.conj());
-    Matrix2::new(y11, y12, y21, y22)
-}
-
 #[inline]
 fn psse_tap_ratio(cw: i32, windv: f64, bus_base_kv: f64, nomv: f64) -> f64 {
     let r = match cw {
@@ -851,7 +833,7 @@ impl LoadPsseCase for World {
             }
         }
 
-        // 5. Spawn AC transmission branches directly as exact Port4MatPatch (FromBus, ToBus)
+        // 5. Spawn AC transmission branches as first-class PiBranch entities (zero ghost Port4MatPatch)
         for br in &case.branches {
             let (Some(&fi), Some(&ti)) = (bus_id_map.get(&br.from_bus), bus_id_map.get(&br.to_bus))
             else {
@@ -861,27 +843,25 @@ impl LoadPsseCase for World {
             if z.norm_sqr() == 0.0 {
                 continue;
             }
-            let y_pu = generalized_branch_y_pu(
-                z,
-                1.0,
-                0.0,
-                1.0,
-                Complex64::new(br.gi_pu, 0.5 * br.b_pu + br.bi_pu),
-                Complex64::new(br.gj_pu, 0.5 * br.b_pu + br.bj_pu),
-            );
-            let z_base_f = (bus_base_kv[fi] * bus_base_kv[fi]) / sbase;
-            let patch = Port4MatPatch(y_pu.scale(1.0 / z_base_f));
             let e = self.spawn_empty().id();
             buffer.insert(self, e, FromBus(fi as i64));
             buffer.insert(self, e, ToBus(ti as i64));
-            buffer.insert(self, e, patch);
+            buffer.insert(
+                self,
+                e,
+                PiBranch::from_psse_branch(
+                    br.r_pu, br.x_pu, br.b_pu, br.gi_pu, br.bi_pu, br.gj_pu, br.bj_pu, 0.0,
+                ),
+            );
             if br.status != 1 {
                 buffer.insert(self, e, OutOfService);
             }
         }
 
-        // 6. Spawn 2-winding and 3-winding transformers directly as exact Port4MatPatch
-        let mut star_buses = 0usize;
+        // 6. Spawn 2-winding transformers as first-class PiBranch and 3-winding transformers as
+        //    first-class Trafo3W + Port3Bus (exact 3x3 star-point Schur elimination, zero fake Star_* buses!)
+        let star_buses = 0usize;
+        let mut next_trafo3w_id = 1u64;
         for tr in &case.transformers {
             let (Some(&fi), Some(&ti)) = (bus_id_map.get(&tr.i), bus_id_map.get(&tr.j)) else {
                 continue;
@@ -890,112 +870,62 @@ impl LoadPsseCase for World {
             let y_mag = Complex64::new(tr.mag1, tr.mag2);
 
             if tr.k == 0 {
-                // 2-winding transformer
                 let z12 = psse_z_to_sys_pu(tr.cz, tr.r12, tr.x12, tr.sbase12, sbase);
                 if z12.norm_sqr() == 0.0 {
                     continue;
                 }
                 let t1 = psse_tap_ratio(tr.cw, tr.windv1, bus_base_kv[fi], tr.nomv1);
                 let t2 = psse_tap_ratio(tr.cw, tr.windv2, bus_base_kv[ti], tr.nomv2);
-                let mut y_pu = generalized_branch_y_pu(
-                    z12,
-                    t1,
-                    tr.ang1,
-                    t2,
-                    Complex64::new(0.0, 0.0),
-                    Complex64::new(0.0, 0.0),
-                );
-                y_pu[(0, 0)] += y_mag;
-                let z_base_f = (bus_base_kv[fi] * bus_base_kv[fi]) / sbase;
                 let e = self.spawn_empty().id();
                 buffer.insert(self, e, FromBus(fi as i64));
                 buffer.insert(self, e, ToBus(ti as i64));
-                buffer.insert(self, e, Port4MatPatch(y_pu.scale(1.0 / z_base_f)));
+                buffer.insert(
+                    self,
+                    e,
+                    PiBranch::from_psse_trafo2w(
+                        z12.re, z12.im, t1, tr.ang1, t2, y_mag.re, y_mag.im, 0.0,
+                    ),
+                );
                 if oos {
                     buffer.insert(self, e, OutOfService);
                 }
             } else {
-                // 3-winding transformer: spawn star-point PQ bus + 3 winding legs
                 let Some(&ki) = bus_id_map.get(&tr.k) else {
                     continue;
                 };
-                let si = bus_base_kv.len();
-                star_buses += 1;
-                bus_base_kv.push(100.0);
-                v_init_vec.push(Complex64::from_polar(tr.vmstar, tr.anstar.to_radians()));
-
-                let sb = BusBundle {
-                    name: Name::new(format!("Star_{}_{}_{}", tr.i, tr.j, tr.k)),
-                    bus_id: BusID(si as i64),
-                    vm_pu: VmLimit::new(0.9, 1.1),
-                    vn_kv: VNominal(Pair(100.0, PhantomData::<KV>)),
-                    zone: Zone("star".into()),
-                };
-                let es = self.spawn_empty().id();
-                buffer.insert_bundle(self, es, sb);
-                buffer.insert(
-                    self,
-                    es,
-                    VBusPu(Complex64::from_polar(tr.vmstar, tr.anstar.to_radians())),
-                );
-                if oos {
-                    buffer.insert(self, es, OutOfService);
-                }
-
                 let z12 = psse_z_to_sys_pu(tr.cz, tr.r12, tr.x12, tr.sbase12, sbase);
                 let z23 = psse_z_to_sys_pu(tr.cz, tr.r23, tr.x23, tr.sbase23, sbase);
                 let z31 = psse_z_to_sys_pu(tr.cz, tr.r31, tr.x31, tr.sbase31, sbase);
-                let z1 = (z12 + z31 - z23) * 0.5;
-                let z2 = (z12 + z23 - z31) * 0.5;
-                let z3 = (z23 + z31 - z12) * 0.5;
+                let t1 = psse_tap_ratio(tr.cw, tr.windv1, bus_base_kv[fi], tr.nomv1);
+                let t2 = psse_tap_ratio(tr.cw, tr.windv2, bus_base_kv[ti], tr.nomv2);
+                let t3 = psse_tap_ratio(tr.cw, tr.windv3, bus_base_kv[ki], tr.nomv3);
 
-                let legs = [
-                    (
-                        fi,
-                        z1,
-                        psse_tap_ratio(tr.cw, tr.windv1, bus_base_kv[fi], tr.nomv1),
-                        tr.ang1,
-                        y_mag,
-                        tr.status == 0 || tr.status == 4,
-                    ),
-                    (
-                        ti,
-                        z2,
-                        psse_tap_ratio(tr.cw, tr.windv2, bus_base_kv[ti], tr.nomv2),
-                        tr.ang2,
-                        Complex64::new(0.0, 0.0),
-                        tr.status == 0 || tr.status == 2,
-                    ),
-                    (
-                        ki,
-                        z3,
-                        psse_tap_ratio(tr.cw, tr.windv3, bus_base_kv[ki], tr.nomv3),
-                        tr.ang3,
-                        Complex64::new(0.0, 0.0),
-                        tr.status == 0 || tr.status == 3,
-                    ),
-                ];
-                for (wbus, zw, tw, angw, ym, leg_oos) in legs {
-                    if zw.norm_sqr() == 0.0 {
-                        continue;
-                    }
-                    let mut y_pu = generalized_branch_y_pu(
-                        zw,
-                        tw,
-                        angw,
-                        1.0,
-                        Complex64::new(0.0, 0.0),
-                        Complex64::new(0.0, 0.0),
-                    );
-                    y_pu[(0, 0)] += ym;
-                    let z_base_w = (bus_base_kv[wbus] * bus_base_kv[wbus]) / sbase;
-                    let e = self.spawn_empty().id();
-                    buffer.insert(self, e, FromBus(wbus as i64));
-                    buffer.insert(self, e, ToBus(si as i64));
-                    buffer.insert(self, e, Port4MatPatch(y_pu.scale(1.0 / z_base_w)));
-                    if leg_oos {
-                        buffer.insert(self, e, OutOfService);
-                    }
+                let trafo3w = Trafo3W::from_pairwise_pu(
+                    z12,
+                    z23,
+                    z31,
+                    t1,
+                    tr.ang1,
+                    t2,
+                    tr.ang2,
+                    t3,
+                    tr.ang3,
+                    y_mag,
+                    Complex64::new(0.0, 0.0),
+                    [
+                        tr.status != 0 && tr.status != 4,
+                        tr.status != 0 && tr.status != 2,
+                        tr.status != 0 && tr.status != 3,
+                    ],
+                    [0.0, 0.0, 0.0],
+                );
+                let e = self.spawn_empty().id();
+                buffer.insert(self, e, ElementId(next_trafo3w_id));
+                next_trafo3w_id += 1;
+                buffer.insert(self, e, Port3Bus::new(fi as i64, ti as i64, ki as i64));
+                buffer.insert(self, e, trafo3w);
+                if oos {
+                    buffer.insert(self, e, OutOfService);
                 }
             }
         }

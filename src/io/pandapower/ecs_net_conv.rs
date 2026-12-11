@@ -26,6 +26,10 @@ pub fn pandapower_bus_mapping(net: &Network) -> Result<HashMap<i64, i64>, String
         check(line.from_bus, "line.from_bus")?;
         check(line.to_bus, "line.to_bus")?;
     }
+    for imp in net.impedance.iter().flatten().filter(|e| e.in_service) {
+        check(imp.from_bus, "impedance.from_bus")?;
+        check(imp.to_bus, "impedance.to_bus")?;
+    }
     for trafo in net.trafo.iter().flatten().filter(|e| e.in_service) {
         check(trafo.hv_bus, "trafo.hv_bus")?;
         check(trafo.lv_bus, "trafo.lv_bus")?;
@@ -45,6 +49,9 @@ pub fn pandapower_bus_mapping(net: &Network) -> Result<HashMap<i64, i64>, String
     let mut references = Vec::new();
     for line in net.line.iter().flatten() {
         references.extend([line.from_bus, line.to_bus]);
+    }
+    for imp in net.impedance.iter().flatten() {
+        references.extend([imp.from_bus, imp.to_bus]);
     }
     for trafo in net.trafo.iter().flatten() {
         references.extend([trafo.hv_bus, trafo.lv_bus]);
@@ -108,6 +115,34 @@ impl LoadPandapowerNet for World {
             let e = world.spawn_empty().id();
             buffer.insert_bundle(world, e, l);
             buffer.insert(world, e, LineID(line.index.unwrap_or(row as i64)));
+        }
+
+        for imp in net.impedance.iter().flatten() {
+            let e = world.spawn_empty().id();
+            buffer.insert(world, e, FromBus(ids[&imp.from_bus]));
+            buffer.insert(world, e, ToBus(ids[&imp.to_bus]));
+            buffer.insert(
+                world,
+                e,
+                PiBranch::from_pandapower_impedance(
+                    imp.rft_pu,
+                    imp.xft_pu,
+                    imp.rtf_pu,
+                    imp.xtf_pu,
+                    imp.gf_pu.unwrap_or(0.0),
+                    imp.bf_pu.unwrap_or(0.0),
+                    imp.gt_pu.unwrap_or(0.0),
+                    imp.bt_pu.unwrap_or(0.0),
+                    imp.sn_mva,
+                    net.sn_mva,
+                ),
+            );
+            if let Some(name) = &imp.name {
+                buffer.insert(world, e, bevy_ecs::name::Name::new(name.clone()));
+            }
+            if !imp.in_service {
+                buffer.insert(world, e, OutOfService);
+            }
         }
 
         macro_rules! insert_targets {

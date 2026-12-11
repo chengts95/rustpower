@@ -577,6 +577,7 @@ pub fn build_v2_result_registry() -> SnapshotRegistry {
     reg.register_with::<SubstructureSummaryResult, SubstructureSummaryWire>();
     reg.register::<LineResultData>();
     reg.register::<TrafoResultData>();
+    reg.register::<Trafo3WResult>();
     reg
 }
 

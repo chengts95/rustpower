@@ -497,6 +497,7 @@ pub struct SimResult {
     pub storages: Vec<StorageResult>,
     pub substructure_ports: Vec<SubstructurePortResult>,
     pub substructure_summaries: Vec<SubstructureSummaryResult>,
+    pub trafos3w: Vec<Trafo3WResult>,
 }
 
 impl SimResult {
@@ -520,6 +521,9 @@ impl SimResult {
         }
         for &s in &self.substructure_summaries {
             world.spawn(s);
+        }
+        for &t in &self.trafos3w {
+            world.spawn(t);
         }
         world
     }
@@ -557,6 +561,12 @@ impl SimResult {
             .copied()
             .collect();
         r.substructure_summaries.sort_by_key(|x| x.id);
+        r.trafos3w = world
+            .query::<&Trafo3WResult>()
+            .iter(world)
+            .copied()
+            .collect();
+        r.trafos3w.sort_by_key(|x| (x.id, x.bus1, x.bus2, x.bus3));
         r
     }
 
@@ -1267,6 +1277,22 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
             storage_items.sort_by_key(|x| (x.0, x.1));
         }
 
+        let mut trafo3w_items: Vec<(u64, Port3Bus, Trafo3W)> = Vec::new();
+        {
+            let mut q = case_world
+                .query_filtered::<(Option<&ElementId>, &Port3Bus, &Trafo3W), Without<OutOfService>>(
+                );
+            for (eid, ports, tr) in q.iter(case_world) {
+                for bid in [ports.bus1, ports.bus2, ports.bus3] {
+                    if !bus_id_to_orig.contains_key(&bid) {
+                        return Err(format!("Trafo3W references unknown BusID {bid}"));
+                    }
+                }
+                trafo3w_items.push((eid.map_or(0, |e| e.0), *ports, *tr));
+            }
+            trafo3w_items.sort_by_key(|&(id, p, _)| (id, p.bus1, p.bus2, p.bus3));
+        }
+
         // 5. Build final `y_bus_orig` (expanding GsuPlant & StarPlant ONLY under `FlattenAll`).
         let extra_buses = if policy == SubstructurePolicy::FlattenAll {
             gsu_plants.len()
@@ -1584,6 +1610,9 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
                     st,
                     StorageState::with_soc(st.init_soc),
                 ));
+            }
+            for &(eid, ports, tr) in &trafo3w_items {
+                world.spawn((ElementId(eid), ports, tr));
             }
 
             let perm_to_entity: Vec<Entity> = orig_to_entity.iter().map(|e| e.unwrap()).collect();
@@ -2061,6 +2090,30 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         }
         res.substructure_ports.sort_by_key(|x| (x.id, x.port_bus));
         res.substructure_summaries.sort_by_key(|x| x.id);
+
+        // 6. Local EMT-style 3-winding transformer recovery (`V_star` + 3-winding flows & losses)
+        {
+            let mut q = self
+                .world_mut()
+                .query::<(&ElementId, &Port3Bus, &Trafo3W)>();
+            for (eid, ports, tr) in q.iter(self.world()) {
+                if let (Some(&o1), Some(&o2), Some(&o3)) = (
+                    idx_map.bus_id_to_orig.get(&ports.bus1),
+                    idx_map.bus_id_to_orig.get(&ports.bus2),
+                    idx_map.bus_id_to_orig.get(&ports.bus3),
+                ) {
+                    res.trafos3w.push(tr.compute_result(
+                        eid.0,
+                        *ports,
+                        report.v_orig[o1],
+                        report.v_orig[o2],
+                        report.v_orig[o3],
+                        sbase,
+                    ));
+                }
+            }
+            res.trafos3w.sort_by_key(|x| (x.id, x.bus1, x.bus2, x.bus3));
+        }
 
         res
     }

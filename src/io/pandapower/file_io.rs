@@ -536,6 +536,32 @@ impl From<&str> for SwitchType {
     }
 }
 
+/// Represents a pandapower `impedance` element (symmetric or asymmetric per-unit branch).
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "python", pyclass(get_all, set_all))]
+pub struct Impedance {
+    #[serde(default)]
+    pub index: Option<i64>,
+    #[serde(default, deserialize_with = "from_str")]
+    pub name: Option<String>,
+    pub from_bus: i64,
+    pub to_bus: i64,
+    pub rft_pu: f64,
+    pub xft_pu: f64,
+    pub rtf_pu: f64,
+    pub xtf_pu: f64,
+    #[serde(default)]
+    pub gf_pu: Option<f64>,
+    #[serde(default)]
+    pub bf_pu: Option<f64>,
+    #[serde(default)]
+    pub gt_pu: Option<f64>,
+    #[serde(default)]
+    pub bt_pu: Option<f64>,
+    pub sn_mva: f64,
+    pub in_service: bool,
+}
+
 /// Represents a network.
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[cfg_attr(feature = "python", pyclass(get_all, set_all))]
@@ -544,6 +570,8 @@ pub struct Network {
     pub bus: Vec<Bus>,
     pub load: Option<Vec<Load>>,
     pub line: Option<Vec<Line>>,
+    #[serde(default)]
+    pub impedance: Option<Vec<Impedance>>,
     pub trafo: Option<Vec<Transformer>>,
     pub shunt: Option<Vec<Shunt>>,
     pub ext_grid: Option<Vec<ExtGrid>>,
@@ -570,6 +598,7 @@ impl Default for Network {
             bus: Vec::new(),
             load: None,
             line: None,
+            impedance: None,
             trafo: None,
             shunt: None,
             ext_grid: None,
@@ -665,6 +694,7 @@ pub fn load_csv_folder(folder: &str) -> Network {
     let bus = folder.to_owned() + "/bus.csv";
     let r#gen = folder.to_owned() + "/gen.csv";
     let line = folder.to_owned() + "/line.csv";
+    let impedance = folder.to_owned() + "/impedance.csv";
     let shunt = folder.to_owned() + "/shunt.csv";
     let trafo = folder.to_owned() + "/trafo.csv";
     let extgrid = folder.to_owned() + "/ext_grid.csv";
@@ -676,6 +706,7 @@ pub fn load_csv_folder(folder: &str) -> Network {
     read_csv_network_folder!(net,  {
         r#gen: &r#gen,
         line: &line,
+        impedance: &impedance,
         shunt: &shunt,
         trafo: &trafo,
         ext_grid: &extgrid,
@@ -706,6 +737,7 @@ pub fn load_csv_zip(name: &str) -> Result<Network, std::io::Error> {
     read_csv_network!(net, map, {
         r#gen: "gen.csv",
         line: "line.csv",
+        impedance: "impedance.csv",
         shunt: "shunt.csv",
         trafo: "trafo.csv",
         ext_grid: "ext_grid.csv",
@@ -790,6 +822,7 @@ pub fn load_pandapower_json_obj(json: &Map<String, Value>) -> Network {
     read_json_network!(net, object, {
         r#gen: "gen",
         line: "line",
+        impedance: "impedance",
         shunt: "shunt",
         trafo: "trafo",
         ext_grid: "ext_grid",

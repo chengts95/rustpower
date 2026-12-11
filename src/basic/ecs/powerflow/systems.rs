@@ -127,6 +127,8 @@ pub(crate) fn create_y_bus(
         ),
         Without<OutOfService>,
     >,
+    pi_branches: Query<(&PiBranch, &FromBusMatrixIndex, &ToBusMatrixIndex), Without<OutOfService>>,
+    trafos3w: Query<(&Trafo3W, &Port3Bus), Without<OutOfService>>,
 ) -> (CsrMatrix<Complex64>, CscMatrix<Complex64>) {
     let nodes = node_lookup.len();
     let inv_s_base = 1.0 / common.sbase;
@@ -211,6 +213,40 @@ pub(crate) fn create_y_bus(
             coo.push(t, t, p[(1, 1)]);
             coo.push(f, t, p[(0, 1)]);
             coo.push(t, f, p[(1, 0)]);
+        }
+    }
+
+    // 3. Stamp first-class generalized per-unit PiBranch elements directly in system p.u.
+    for (br, from, to) in pi_branches.iter() {
+        let f = from.0;
+        let t = to.0;
+        let p = br.admittance_matrix_pu();
+        coo.push(f, f, p[(0, 0)]);
+        coo.push(t, t, p[(1, 1)]);
+        coo.push(f, t, p[(0, 1)]);
+        coo.push(t, f, p[(1, 0)]);
+    }
+
+    // 4. Stamp first-class 3-winding transformers via exact 3x3 star-point Schur elimination.
+    for (tr, ports) in trafos3w.iter() {
+        let idx_of = |bid: i64| {
+            node_lookup
+                .get_entity(bid)
+                .and_then(|e| node_lookup.matrix_index(e))
+        };
+        if let (Some(i1), Some(i2), Some(i3)) =
+            (idx_of(ports.bus1), idx_of(ports.bus2), idx_of(ports.bus3))
+        {
+            let y3 = tr.admittance_matrix_pu();
+            let idxs = [i1, i2, i3];
+            for r in 0..3 {
+                for c in 0..3 {
+                    let v = y3[(r, c)];
+                    if v.re != 0.0 || v.im != 0.0 {
+                        coo.push(idxs[r], idxs[c], v);
+                    }
+                }
+            }
         }
     }
 

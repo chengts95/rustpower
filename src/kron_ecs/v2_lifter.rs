@@ -271,6 +271,14 @@ pub fn lift_degree1_gsu_plants_pass(world: &mut World) -> Result<(usize, usize),
             protected.insert(tb.0);
         }
     }
+    {
+        let mut q = world.query_filtered::<&Port3Bus, Without<OutOfService>>();
+        for p3 in q.iter(world) {
+            protected.insert(p3.bus1);
+            protected.insert(p3.bus2);
+            protected.insert(p3.bus3);
+        }
+    }
 
     // Collect every in-service 2-port branch (`Port4MatPatch`, `FromBus`, `ToBus`, optional `TransformerDevice`).
     struct BranchRec {
@@ -307,6 +315,28 @@ pub fn lift_degree1_gsu_plants_pass(world: &mut World) -> Result<(usize, usize),
                 to: to.0,
                 patch_pu: patch.0.scale(z_base),
                 sn_mva,
+            });
+            incident.entry(from.0).or_default().push(idx);
+            if to.0 != from.0 {
+                incident.entry(to.0).or_default().push(idx);
+            }
+        }
+    }
+    {
+        let mut q =
+            world.query_filtered::<(Entity, &PiBranch, &FromBus, &ToBus), Without<OutOfService>>();
+        for (ent, br, from, to) in q.iter(world) {
+            let idx = branches.len();
+            branches.push(BranchRec {
+                entity: ent,
+                from: from.0,
+                to: to.0,
+                patch_pu: br.admittance_matrix_pu(),
+                sn_mva: if br.rate_a_mva > 0.0 {
+                    br.rate_a_mva
+                } else {
+                    sbase
+                },
             });
             incident.entry(from.0).or_default().push(idx);
             if to.0 != from.0 {
