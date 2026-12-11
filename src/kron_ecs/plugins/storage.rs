@@ -114,6 +114,11 @@ impl PiecewiseDroop {
     }
 }
 
+#[inline]
+fn default_init_soc() -> f64 {
+    0.5
+}
+
 /// Pure physical parameters of a battery energy storage element (ECS component).
 ///
 /// Knows nothing about bus indices, sparse matrices, or solver backends; pair with
@@ -134,6 +139,9 @@ pub struct Storage {
     pub q_max_pu: f64,
     /// Energy capacity (MWh), matching `pandapower.create_storage(..., max_e_mwh)`.
     pub max_e_mwh: f64,
+    /// Default initial state-of-charge used for stateless solves when no `State` override is given.
+    #[serde(default = "default_init_soc")]
+    pub init_soc: f64,
     pub soc_min: f64,
     pub soc_max: f64,
     pub eta_charge: f64,
@@ -160,6 +168,7 @@ impl Storage {
             q_min_pu: -s_max_pu,
             q_max_pu: s_max_pu,
             max_e_mwh,
+            init_soc: 0.5,
             soc_min: 0.10,
             soc_max: 0.90,
             eta_charge: 0.95,

@@ -250,7 +250,7 @@ impl VscDcEnvelope {
 }
 
 /// Active hardware/energy constraint flags exposed for diagnostics after solving.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VscLimitFlags {
     pub current_circle: bool,
     pub modulation_ceiling: bool,

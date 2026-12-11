@@ -1,0 +1,764 @@
+//! Strictly Separated 3-Tier RustPower v2 Archive (`v2_archive`).
+//!
+//! Provides three completely disjoint `bevy_archive::SnapshotRegistry` layers across
+//! `AuroraWorldManifest` (`.toml` / `.json`), `MsgPackArchive` (`.msgpack`), and
+//! `WorldArrowSnapshot` (`.zip`, under feature `arrow`):
+//! 1. **Tier 1 — `Case` (`build_v2_case_registry`)**: Human-editable physical network,
+//!    self-contained substructures (`GsuPlant`, `StarPlant`), constraints (`BusID`-addressed),
+//!    and 1-port devices (`Vsc`, `Storage`). **ZERO `Y_bus`, ZERO `orig/perm`, ZERO `State`/`Result`.**
+//! 2. **Tier 2 — `State` (`build_v2_state_registry`)**: Lightweight forkable Monte Carlo / QSTS /
+//!    warm-start snapshots (`VBusState`, `CoordState`, `StorageSoc`, `VscInternalState`, scenario overrides).
+//! 3. **Tier 3 — `Result` (`build_v2_result_registry`)**: Read-only columnar outputs (`BusConstraintResult`,
+//!    `CoordResult`, `VscResult`, `StorageResult`, `SubstructurePortResult`, `SubstructureSummaryResult`,
+//!    `LineResultData`, `TrafoResultData`, `SolveDiagnostics`).
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use bevy_archive::binary_archive::MsgPackArchive;
+#[cfg(feature = "arrow")]
+use bevy_archive::binary_archive::WorldArrowSnapshot;
+use bevy_archive::prelude::*;
+use bevy_archive::traits::Archive;
+use bevy_ecs::prelude::*;
+use num_complex::Complex64;
+use serde::{Deserialize, Serialize};
+
+use crate::basic::ecs::{elements::*, post_processing::*};
+
+use super::{constraint_world::*, plugins::*, subworld_archive::*, v2_model::*};
+
+// ============================================================================
+// Arrow/JSON-Lossless Flat Wire DTOs (for ±f64::INFINITY & nested structs)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct GsuPlantWire {
+    in_service: bool,
+    y_gg_re: f64,
+    y_gg_im: f64,
+    y_gs_re: f64,
+    y_gs_im: f64,
+    y_sg_re: f64,
+    y_sg_im: f64,
+    y_ss_re: f64,
+    y_ss_im: f64,
+    sn_mva: f64,
+    p_spec_pu: f64,
+    q_fixed_pu: f64,
+    v_set_pu: f64,
+    q_min_pu: Option<f64>,
+    q_max_pu: Option<f64>,
+    enforce_limits: bool,
+}
+
+impl From<&GsuPlant> for GsuPlantWire {
+    fn from(v: &GsuPlant) -> Self {
+        Self {
+            in_service: v.in_service,
+            y_gg_re: v.branch.y_gg.re,
+            y_gg_im: v.branch.y_gg.im,
+            y_gs_re: v.branch.y_gs.re,
+            y_gs_im: v.branch.y_gs.im,
+            y_sg_re: v.branch.y_sg.re,
+            y_sg_im: v.branch.y_sg.im,
+            y_ss_re: v.branch.y_ss.re,
+            y_ss_im: v.branch.y_ss.im,
+            sn_mva: v.branch.sn_mva,
+            p_spec_pu: v.p_spec_pu,
+            q_fixed_pu: v.q_fixed_pu,
+            v_set_pu: v.v_set_pu,
+            q_min_pu: encode_min_limit(v.q_min_pu),
+            q_max_pu: encode_max_limit(v.q_max_pu),
+            enforce_limits: v.enforce_limits,
+        }
+    }
+}
+
+impl From<GsuPlantWire> for GsuPlant {
+    fn from(w: GsuPlantWire) -> Self {
+        Self {
+            in_service: w.in_service,
+            branch: GsuBranch {
+                y_gg: Complex64::new(w.y_gg_re, w.y_gg_im),
+                y_gs: Complex64::new(w.y_gs_re, w.y_gs_im),
+                y_sg: Complex64::new(w.y_sg_re, w.y_sg_im),
+                y_ss: Complex64::new(w.y_ss_re, w.y_ss_im),
+                sn_mva: w.sn_mva,
+            },
+            p_spec_pu: w.p_spec_pu,
+            q_fixed_pu: w.q_fixed_pu,
+            v_set_pu: w.v_set_pu,
+            q_min_pu: decode_min_limit(w.q_min_pu),
+            q_max_pu: decode_max_limit(w.q_max_pu),
+            enforce_limits: w.enforce_limits,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct StarPlantWire {
+    in_service: bool,
+    v_set_pu: f64,
+    enforce_limits: bool,
+    y_gg_re: Vec<f64>,
+    y_gg_im: Vec<f64>,
+    y_gs_re: Vec<f64>,
+    y_gs_im: Vec<f64>,
+    y_sg_re: Vec<f64>,
+    y_sg_im: Vec<f64>,
+    y_ss_re: Vec<f64>,
+    y_ss_im: Vec<f64>,
+    sn_mva: Vec<f64>,
+    p_spec_pu: Vec<f64>,
+    q_fixed_pu: Vec<f64>,
+    alpha: Vec<f64>,
+    q0_pu: Vec<f64>,
+    q_min_pu: Vec<Option<f64>>,
+    q_max_pu: Vec<Option<f64>>,
+}
+
+impl From<&StarPlant> for StarPlantWire {
+    fn from(sp: &StarPlant) -> Self {
+        let n = sp.units.len();
+        let mut w = Self {
+            in_service: sp.in_service,
+            v_set_pu: sp.v_set_pu,
+            enforce_limits: sp.enforce_limits,
+            y_gg_re: Vec::with_capacity(n),
+            y_gg_im: Vec::with_capacity(n),
+            y_gs_re: Vec::with_capacity(n),
+            y_gs_im: Vec::with_capacity(n),
+            y_sg_re: Vec::with_capacity(n),
+            y_sg_im: Vec::with_capacity(n),
+            y_ss_re: Vec::with_capacity(n),
+            y_ss_im: Vec::with_capacity(n),
+            sn_mva: Vec::with_capacity(n),
+            p_spec_pu: Vec::with_capacity(n),
+            q_fixed_pu: Vec::with_capacity(n),
+            alpha: Vec::with_capacity(n),
+            q0_pu: Vec::with_capacity(n),
+            q_min_pu: Vec::with_capacity(n),
+            q_max_pu: Vec::with_capacity(n),
+        };
+        for u in &sp.units {
+            w.y_gg_re.push(u.branch.y_gg.re);
+            w.y_gg_im.push(u.branch.y_gg.im);
+            w.y_gs_re.push(u.branch.y_gs.re);
+            w.y_gs_im.push(u.branch.y_gs.im);
+            w.y_sg_re.push(u.branch.y_sg.re);
+            w.y_sg_im.push(u.branch.y_sg.im);
+            w.y_ss_re.push(u.branch.y_ss.re);
+            w.y_ss_im.push(u.branch.y_ss.im);
+            w.sn_mva.push(u.branch.sn_mva);
+            w.p_spec_pu.push(u.p_spec_pu);
+            w.q_fixed_pu.push(u.q_fixed_pu);
+            w.alpha.push(u.alpha);
+            w.q0_pu.push(u.q0_pu);
+            w.q_min_pu.push(encode_min_limit(u.q_min_pu));
+            w.q_max_pu.push(encode_max_limit(u.q_max_pu));
+        }
+        w
+    }
+}
+
+impl From<StarPlantWire> for StarPlant {
+    fn from(w: StarPlantWire) -> Self {
+        let n = w.p_spec_pu.len();
+        let units = (0..n)
+            .map(|i| StarPlantUnit {
+                branch: GsuBranch {
+                    y_gg: Complex64::new(w.y_gg_re[i], w.y_gg_im[i]),
+                    y_gs: Complex64::new(w.y_gs_re[i], w.y_gs_im[i]),
+                    y_sg: Complex64::new(w.y_sg_re[i], w.y_sg_im[i]),
+                    y_ss: Complex64::new(w.y_ss_re[i], w.y_ss_im[i]),
+                    sn_mva: w.sn_mva[i],
+                },
+                p_spec_pu: w.p_spec_pu[i],
+                q_fixed_pu: w.q_fixed_pu[i],
+                alpha: w.alpha[i],
+                q0_pu: w.q0_pu[i],
+                q_min_pu: decode_min_limit(w.q_min_pu[i]),
+                q_max_pu: decode_max_limit(w.q_max_pu[i]),
+            })
+            .collect();
+        Self {
+            in_service: w.in_service,
+            v_set_pu: w.v_set_pu,
+            enforce_limits: w.enforce_limits,
+            units,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CoordMembersCaseWire {
+    bus: Vec<i64>,
+    weight: Vec<f64>,
+    base_pu: Vec<f64>,
+    min_pu: Vec<Option<f64>>,
+    max_pu: Vec<Option<f64>>,
+}
+
+impl CoordMembersCaseWire {
+    fn from_slice(ms: &[CoordMemberCase]) -> Self {
+        let n = ms.len();
+        let mut w = Self {
+            bus: Vec::with_capacity(n),
+            weight: Vec::with_capacity(n),
+            base_pu: Vec::with_capacity(n),
+            min_pu: Vec::with_capacity(n),
+            max_pu: Vec::with_capacity(n),
+        };
+        for m in ms {
+            w.bus.push(m.bus);
+            w.weight.push(m.weight);
+            w.base_pu.push(m.base_pu);
+            w.min_pu.push(encode_min_limit(m.min_pu));
+            w.max_pu.push(encode_max_limit(m.max_pu));
+        }
+        w
+    }
+
+    fn into_members(self) -> Vec<CoordMemberCase> {
+        (0..self.bus.len())
+            .map(|i| CoordMemberCase {
+                bus: self.bus[i],
+                weight: self.weight[i],
+                base_pu: self.base_pu[i],
+                min_pu: decode_min_limit(self.min_pu[i]),
+                max_pu: decode_max_limit(self.max_pu[i]),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct DistributedSlackCaseWire {
+    sensor_bus: i64,
+    target_va_rad: f64,
+    enforce_limits: bool,
+    members: CoordMembersCaseWire,
+}
+
+impl From<&DistributedSlackCase> for DistributedSlackCaseWire {
+    fn from(v: &DistributedSlackCase) -> Self {
+        Self {
+            sensor_bus: v.sensor_bus,
+            target_va_rad: v.target_va_rad,
+            enforce_limits: v.enforce_limits,
+            members: CoordMembersCaseWire::from_slice(&v.members),
+        }
+    }
+}
+
+impl From<DistributedSlackCaseWire> for DistributedSlackCase {
+    fn from(w: DistributedSlackCaseWire) -> Self {
+        Self {
+            sensor_bus: w.sensor_bus,
+            target_va_rad: w.target_va_rad,
+            enforce_limits: w.enforce_limits,
+            members: w.members.into_members(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CoordinatedRvcCaseWire {
+    sensor_bus: i64,
+    target_vm_pu: f64,
+    enforce_limits: bool,
+    members: CoordMembersCaseWire,
+}
+
+impl From<&CoordinatedRvcCase> for CoordinatedRvcCaseWire {
+    fn from(v: &CoordinatedRvcCase) -> Self {
+        Self {
+            sensor_bus: v.sensor_bus,
+            target_vm_pu: v.target_vm_pu,
+            enforce_limits: v.enforce_limits,
+            members: CoordMembersCaseWire::from_slice(&v.members),
+        }
+    }
+}
+
+impl From<CoordinatedRvcCaseWire> for CoordinatedRvcCase {
+    fn from(w: CoordinatedRvcCaseWire) -> Self {
+        Self {
+            sensor_bus: w.sensor_bus,
+            target_vm_pu: w.target_vm_pu,
+            enforce_limits: w.enforce_limits,
+            members: w.members.into_members(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct VscInternalStateWire {
+    id: u64,
+    v_c_re: f64,
+    v_c_im: f64,
+    lambda_q: f64,
+    mu0: f64,
+    mu1: f64,
+    mu2: f64,
+}
+
+impl From<&VscInternalState> for VscInternalStateWire {
+    fn from(v: &VscInternalState) -> Self {
+        Self {
+            id: v.id,
+            v_c_re: v.v_c.re,
+            v_c_im: v.v_c.im,
+            lambda_q: v.lambda_q,
+            mu0: v.mu[0],
+            mu1: v.mu[1],
+            mu2: v.mu[2],
+        }
+    }
+}
+
+impl From<VscInternalStateWire> for VscInternalState {
+    fn from(w: VscInternalStateWire) -> Self {
+        Self {
+            id: w.id,
+            v_c: Complex64::new(w.v_c_re, w.v_c_im),
+            lambda_q: w.lambda_q,
+            mu: [w.mu0, w.mu1, w.mu2],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct QLimitOverrideWire {
+    bus: i64,
+    min_pu: Option<f64>,
+    max_pu: Option<f64>,
+    enforce_limits: bool,
+}
+
+impl From<&QLimitOverride> for QLimitOverrideWire {
+    fn from(v: &QLimitOverride) -> Self {
+        Self {
+            bus: v.bus,
+            min_pu: encode_min_limit(v.min_pu),
+            max_pu: encode_max_limit(v.max_pu),
+            enforce_limits: v.enforce_limits,
+        }
+    }
+}
+
+impl From<QLimitOverrideWire> for QLimitOverride {
+    fn from(w: QLimitOverrideWire) -> Self {
+        Self {
+            bus: w.bus,
+            min_pu: decode_min_limit(w.min_pu),
+            max_pu: decode_max_limit(w.max_pu),
+            enforce_limits: w.enforce_limits,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct VscResultWire {
+    id: u64,
+    bus: i64,
+    p_ac_mw: f64,
+    q_ac_mvar: f64,
+    p_dc_mw: f64,
+    p_loss_mw: f64,
+    i_mag_pu: f64,
+    e_mag_pu: f64,
+    current_circle: bool,
+    modulation_ceiling: bool,
+    dc_power_min: bool,
+    dc_power_max: bool,
+}
+
+impl From<&VscResult> for VscResultWire {
+    fn from(v: &VscResult) -> Self {
+        Self {
+            id: v.id,
+            bus: v.bus,
+            p_ac_mw: v.p_ac_mw,
+            q_ac_mvar: v.q_ac_mvar,
+            p_dc_mw: v.p_dc_mw,
+            p_loss_mw: v.p_loss_mw,
+            i_mag_pu: v.i_mag_pu,
+            e_mag_pu: v.e_mag_pu,
+            current_circle: v.limit_flags.current_circle,
+            modulation_ceiling: v.limit_flags.modulation_ceiling,
+            dc_power_min: v.limit_flags.dc_power_min,
+            dc_power_max: v.limit_flags.dc_power_max,
+        }
+    }
+}
+
+impl From<VscResultWire> for VscResult {
+    fn from(w: VscResultWire) -> Self {
+        Self {
+            id: w.id,
+            bus: w.bus,
+            p_ac_mw: w.p_ac_mw,
+            q_ac_mvar: w.q_ac_mvar,
+            p_dc_mw: w.p_dc_mw,
+            p_loss_mw: w.p_loss_mw,
+            i_mag_pu: w.i_mag_pu,
+            e_mag_pu: w.e_mag_pu,
+            limit_flags: VscLimitFlags {
+                current_circle: w.current_circle,
+                modulation_ceiling: w.modulation_ceiling,
+                dc_power_min: w.dc_power_min,
+                dc_power_max: w.dc_power_max,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct StorageResultWire {
+    id: u64,
+    bus: i64,
+    p_abs_mw: f64,
+    q_abs_mvar: f64,
+    soc_end: f64,
+    limit_status: u8,
+}
+
+impl From<&StorageResult> for StorageResultWire {
+    fn from(v: &StorageResult) -> Self {
+        Self {
+            id: v.id,
+            bus: v.bus,
+            p_abs_mw: v.p_abs_mw,
+            q_abs_mvar: v.q_abs_mvar,
+            soc_end: v.soc_end,
+            limit_status: match v.limit_status {
+                StorageLimitStatus::Interior => 0,
+                StorageLimitStatus::OutOfService => 1,
+                StorageLimitStatus::ActiveBoxLimited => 2,
+                StorageLimitStatus::ActiveSocLimited => 3,
+                StorageLimitStatus::ReactiveBoxLimited => 4,
+                StorageLimitStatus::ApparentPowerCircle => 5,
+            },
+        }
+    }
+}
+
+impl From<StorageResultWire> for StorageResult {
+    fn from(w: StorageResultWire) -> Self {
+        Self {
+            id: w.id,
+            bus: w.bus,
+            p_abs_mw: w.p_abs_mw,
+            q_abs_mvar: w.q_abs_mvar,
+            soc_end: w.soc_end,
+            limit_status: match w.limit_status {
+                1 => StorageLimitStatus::OutOfService,
+                2 => StorageLimitStatus::ActiveBoxLimited,
+                3 => StorageLimitStatus::ActiveSocLimited,
+                4 => StorageLimitStatus::ReactiveBoxLimited,
+                5 => StorageLimitStatus::ApparentPowerCircle,
+                _ => StorageLimitStatus::Interior,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+struct SubstructureSummaryWire {
+    id: u64,
+    poi_bus: i64,
+    p_net_mw: f64,
+    q_net_mvar: f64,
+    p_loss_internal_mw: f64,
+    q_loss_internal_mvar: f64,
+    q_headroom_up_mvar: Option<f64>,
+    q_headroom_down_mvar: Option<f64>,
+    saturated_units: u32,
+    unit_count: u32,
+}
+
+impl From<&SubstructureSummaryResult> for SubstructureSummaryWire {
+    fn from(v: &SubstructureSummaryResult) -> Self {
+        Self {
+            id: v.id,
+            poi_bus: v.poi_bus,
+            p_net_mw: v.p_net_mw,
+            q_net_mvar: v.q_net_mvar,
+            p_loss_internal_mw: v.p_loss_internal_mw,
+            q_loss_internal_mvar: v.q_loss_internal_mvar,
+            q_headroom_up_mvar: encode_max_limit(v.q_headroom_up_mvar),
+            q_headroom_down_mvar: encode_max_limit(v.q_headroom_down_mvar),
+            saturated_units: v.saturated_units,
+            unit_count: v.unit_count,
+        }
+    }
+}
+
+impl From<SubstructureSummaryWire> for SubstructureSummaryResult {
+    fn from(w: SubstructureSummaryWire) -> Self {
+        Self {
+            id: w.id,
+            poi_bus: w.poi_bus,
+            p_net_mw: w.p_net_mw,
+            q_net_mvar: w.q_net_mvar,
+            p_loss_internal_mw: w.p_loss_internal_mw,
+            q_loss_internal_mvar: w.q_loss_internal_mvar,
+            q_headroom_up_mvar: decode_max_limit(w.q_headroom_up_mvar),
+            q_headroom_down_mvar: decode_max_limit(w.q_headroom_down_mvar),
+            saturated_units: w.saturated_units,
+            unit_count: w.unit_count,
+        }
+    }
+}
+
+// ============================================================================
+// 3 Disjoint SnapshotRegistries (`Case`, `State`, `Result`)
+// ============================================================================
+
+/// **Tier 1 (`Case`)**: Human-editable physical grid + self-contained substructures + constraints.
+/// Contains **ZERO `Y_bus`**, **ZERO `orig/perm`**, **ZERO `State` / `Result`**.
+pub fn build_v2_case_registry() -> SnapshotRegistry {
+    let mut reg = build_snapshot_registry();
+    reg.resource_register::<PFCommonData>();
+
+    // Stable non-bus ID & native ZST tags
+    reg.register::<ElementId>();
+    reg.register::<StaticNode>();
+    reg.register::<DynamicNode>();
+    reg.register::<HardFixedP>();
+    reg.register::<HardFixedQ>();
+
+    // Local nodal constraints
+    reg.register::<PinVa>();
+    reg.register_with::<LocalActiveSlack, LocalActiveSlackWire>();
+    reg.register::<PinVm>();
+    reg.register_with::<LocalReactiveCtrl, LocalReactiveCtrlWire>();
+
+    // Cross-bus coordination constraints (BusID-addressed)
+    reg.register_with::<DistributedSlackCase, DistributedSlackCaseWire>();
+    reg.register_with::<CoordinatedRvcCase, CoordinatedRvcCaseWire>();
+
+    // Self-contained 1-port substructures & power-electronic / storage devices
+    reg.register_with::<GsuPlant, GsuPlantWire>();
+    reg.register_with::<StarPlant, StarPlantWire>();
+    reg.register::<VscConverter>();
+    reg.register_with::<VscControl, VscControlWire>();
+    reg.register_with::<VscValveLimits, VscValveLimitsWire>();
+    reg.register_with::<VscDcEnvelope, VscDcEnvelopeWire>();
+    reg.register_with::<Storage, StorageWire>();
+
+    reg
+}
+
+/// **Tier 2 (`State`)**: Lightweight forkable Monte Carlo / QSTS / warm-start state registry.
+pub fn build_v2_state_registry() -> SnapshotRegistry {
+    let mut reg = SnapshotRegistry::default();
+    reg.register::<VBusState>();
+    reg.register::<CoordState>();
+    reg.register::<StorageSoc>();
+    reg.register_with::<VscInternalState, VscInternalStateWire>();
+    reg.register::<InjectionOverride>();
+    reg.register::<SetpointOverride>();
+    reg.register_with::<QLimitOverride, QLimitOverrideWire>();
+    reg
+}
+
+/// **Tier 3 (`Result`)**: Read-only columnar outputs (Arrow/Parquet analytics ready).
+pub fn build_v2_result_registry() -> SnapshotRegistry {
+    let mut reg = SnapshotRegistry::default();
+    reg.resource_register::<SolveDiagnostics>();
+    reg.register::<BusConstraintResult>();
+    reg.register::<CoordResult>();
+    reg.register_with::<VscResult, VscResultWire>();
+    reg.register_with::<StorageResult, StorageResultWire>();
+    reg.register::<SubstructurePortResult>();
+    reg.register_with::<SubstructureSummaryResult, SubstructureSummaryWire>();
+    reg.register::<LineResultData>();
+    reg.register::<TrafoResultData>();
+    reg
+}
+
+// ============================================================================
+// Safe Generic Load/Save Helpers (Bevy 0.19 `apply_with_remap` Entity Safety)
+// ============================================================================
+
+fn apply_archive_fresh<A: Archive>(archive: &A, reg: &SnapshotRegistry) -> Result<World, String> {
+    let mut world = World::new();
+    let old_ids = archive.get_entities();
+    let mut mapper: HashMap<u32, Entity> = HashMap::with_capacity(old_ids.len());
+    for &old in &old_ids {
+        mapper.insert(old, world.spawn_empty().id());
+    }
+    archive
+        .apply_with_remap(&mut world, reg, &IDRemapRegistry::default(), &mapper)
+        .map_err(|e| format!("v2 archive apply_with_remap failed: {e}"))?;
+    Ok(world)
+}
+
+pub fn save_v2_case_toml(case_world: &World, path: impl AsRef<Path>) -> Result<(), String> {
+    let reg = build_v2_case_registry();
+    let archive = AuroraWorldManifest::create(case_world, &reg)
+        .map_err(|e| format!("v2 case manifest create failed: {e}"))?;
+    archive
+        .save_to(path)
+        .map_err(|e| format!("save_v2_case_toml failed: {e}"))
+}
+
+pub fn load_v2_case_toml(path: impl AsRef<Path>) -> Result<World, String> {
+    let reg = build_v2_case_registry();
+    let archive = AuroraWorldManifest::load_from(path)
+        .map_err(|e| format!("load_v2_case_toml failed: {e}"))?;
+    apply_archive_fresh(&archive, &reg)
+}
+
+pub fn save_v2_case_msgpack(case_world: &World, path: impl AsRef<Path>) -> Result<(), String> {
+    let reg = build_v2_case_registry();
+    let archive = MsgPackArchive::create(case_world, &reg)
+        .map_err(|e| format!("v2 case msgpack create failed: {e}"))?;
+    archive
+        .save_to(path)
+        .map_err(|e| format!("save_v2_case_msgpack failed: {e}"))
+}
+
+pub fn load_v2_case_msgpack(path: impl AsRef<Path>) -> Result<World, String> {
+    let reg = build_v2_case_registry();
+    let archive =
+        MsgPackArchive::load_from(path).map_err(|e| format!("load_v2_case_msgpack failed: {e}"))?;
+    apply_archive_fresh(&archive, &reg)
+}
+
+#[cfg(feature = "arrow")]
+pub fn save_v2_case_arrow_zip(case_world: &World, path: impl AsRef<Path>) -> Result<(), String> {
+    let reg = build_v2_case_registry();
+    let archive = WorldArrowSnapshot::create(case_world, &reg)
+        .map_err(|e| format!("v2 case arrow create failed: {e}"))?;
+    archive
+        .save_to(path)
+        .map_err(|e| format!("save_v2_case_arrow_zip failed: {e}"))
+}
+
+#[cfg(feature = "arrow")]
+pub fn load_v2_case_arrow_zip(path: impl AsRef<Path>) -> Result<World, String> {
+    let reg = build_v2_case_registry();
+    let archive = WorldArrowSnapshot::load_from(path)
+        .map_err(|e| format!("load_v2_case_arrow_zip failed: {e}"))?;
+    apply_archive_fresh(&archive, &reg)
+}
+
+impl SimState {
+    pub fn save_toml(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let world = self.to_world();
+        let reg = build_v2_state_registry();
+        let archive = AuroraWorldManifest::create(&world, &reg)
+            .map_err(|e| format!("v2 state manifest create failed: {e}"))?;
+        archive
+            .save_to(path)
+            .map_err(|e| format!("SimState::save_toml failed: {e}"))
+    }
+
+    pub fn load_toml(path: impl AsRef<Path>) -> Result<Self, String> {
+        let reg = build_v2_state_registry();
+        let archive = AuroraWorldManifest::load_from(path)
+            .map_err(|e| format!("SimState::load_toml failed: {e}"))?;
+        let mut world = apply_archive_fresh(&archive, &reg)?;
+        Ok(Self::from_world(&mut world))
+    }
+
+    pub fn save_msgpack(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let world = self.to_world();
+        let reg = build_v2_state_registry();
+        let archive = MsgPackArchive::create(&world, &reg)
+            .map_err(|e| format!("v2 state msgpack create failed: {e}"))?;
+        archive
+            .save_to(path)
+            .map_err(|e| format!("SimState::save_msgpack failed: {e}"))
+    }
+
+    pub fn load_msgpack(path: impl AsRef<Path>) -> Result<Self, String> {
+        let reg = build_v2_state_registry();
+        let archive = MsgPackArchive::load_from(path)
+            .map_err(|e| format!("SimState::load_msgpack failed: {e}"))?;
+        let mut world = apply_archive_fresh(&archive, &reg)?;
+        Ok(Self::from_world(&mut world))
+    }
+
+    #[cfg(feature = "arrow")]
+    pub fn save_arrow_zip(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let world = self.to_world();
+        let reg = build_v2_state_registry();
+        let archive = WorldArrowSnapshot::create(&world, &reg)
+            .map_err(|e| format!("v2 state arrow create failed: {e}"))?;
+        archive
+            .save_to(path)
+            .map_err(|e| format!("SimState::save_arrow_zip failed: {e}"))
+    }
+
+    #[cfg(feature = "arrow")]
+    pub fn load_arrow_zip(path: impl AsRef<Path>) -> Result<Self, String> {
+        let reg = build_v2_state_registry();
+        let archive = WorldArrowSnapshot::load_from(path)
+            .map_err(|e| format!("SimState::load_arrow_zip failed: {e}"))?;
+        let mut world = apply_archive_fresh(&archive, &reg)?;
+        Ok(Self::from_world(&mut world))
+    }
+}
+
+impl SimResult {
+    pub fn save_toml(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let world = self.to_world();
+        let reg = build_v2_result_registry();
+        let archive = AuroraWorldManifest::create(&world, &reg)
+            .map_err(|e| format!("v2 result manifest create failed: {e}"))?;
+        archive
+            .save_to(path)
+            .map_err(|e| format!("SimResult::save_toml failed: {e}"))
+    }
+
+    pub fn load_toml(path: impl AsRef<Path>) -> Result<Self, String> {
+        let reg = build_v2_result_registry();
+        let archive = AuroraWorldManifest::load_from(path)
+            .map_err(|e| format!("SimResult::load_toml failed: {e}"))?;
+        let mut world = apply_archive_fresh(&archive, &reg)?;
+        Ok(Self::from_world(&mut world))
+    }
+
+    pub fn save_msgpack(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let world = self.to_world();
+        let reg = build_v2_result_registry();
+        let archive = MsgPackArchive::create(&world, &reg)
+            .map_err(|e| format!("v2 result msgpack create failed: {e}"))?;
+        archive
+            .save_to(path)
+            .map_err(|e| format!("SimResult::save_msgpack failed: {e}"))
+    }
+
+    pub fn load_msgpack(path: impl AsRef<Path>) -> Result<Self, String> {
+        let reg = build_v2_result_registry();
+        let archive = MsgPackArchive::load_from(path)
+            .map_err(|e| format!("SimResult::load_msgpack failed: {e}"))?;
+        let mut world = apply_archive_fresh(&archive, &reg)?;
+        Ok(Self::from_world(&mut world))
+    }
+
+    #[cfg(feature = "arrow")]
+    pub fn save_arrow_zip(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        let world = self.to_world();
+        let reg = build_v2_result_registry();
+        let archive = WorldArrowSnapshot::create(&world, &reg)
+            .map_err(|e| format!("v2 result arrow create failed: {e}"))?;
+        archive
+            .save_to(path)
+            .map_err(|e| format!("SimResult::save_arrow_zip failed: {e}"))
+    }
+
+    #[cfg(feature = "arrow")]
+    pub fn load_arrow_zip(path: impl AsRef<Path>) -> Result<Self, String> {
+        let reg = build_v2_result_registry();
+        let archive = WorldArrowSnapshot::load_from(path)
+            .map_err(|e| format!("SimResult::load_arrow_zip failed: {e}"))?;
+        let mut world = apply_archive_fresh(&archive, &reg)?;
+        Ok(Self::from_world(&mut world))
+    }
+}

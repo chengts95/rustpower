@@ -22,6 +22,10 @@ pub mod plugins;
 pub mod study;
 #[cfg(feature = "archive")]
 pub mod subworld_archive;
+#[cfg(feature = "archive")]
+pub mod v2_archive;
+pub mod v2_lifter;
+pub mod v2_model;
 pub mod vpp;
 
 #[cfg(test)]
@@ -39,4 +43,8 @@ pub use plugins::*;
 pub use study::*;
 #[cfg(feature = "archive")]
 pub use subworld_archive::*;
+#[cfg(feature = "archive")]
+pub use v2_archive::*;
+pub use v2_lifter::*;
+pub use v2_model::*;
 pub use vpp::*;

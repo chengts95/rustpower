@@ -33,27 +33,27 @@ use super::{constraint_world::*, contract::*, host::*, plugins::*};
 // ============================================================================
 
 #[inline]
-fn encode_min_limit(v: f64) -> Option<f64> {
+pub(crate) fn encode_min_limit(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
 #[inline]
-fn decode_min_limit(v: Option<f64>) -> f64 {
+pub(crate) fn decode_min_limit(v: Option<f64>) -> f64 {
     v.unwrap_or(f64::NEG_INFINITY)
 }
 
 #[inline]
-fn encode_max_limit(v: f64) -> Option<f64> {
+pub(crate) fn encode_max_limit(v: f64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
 #[inline]
-fn decode_max_limit(v: Option<f64>) -> f64 {
+pub(crate) fn decode_max_limit(v: Option<f64>) -> f64 {
     v.unwrap_or(f64::INFINITY)
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct LocalActiveSlackWire {
+pub(crate) struct LocalActiveSlackWire {
     base_pu: f64,
     min_pu: Option<f64>,
     max_pu: Option<f64>,
@@ -83,7 +83,7 @@ impl From<LocalActiveSlackWire> for LocalActiveSlack {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct LocalReactiveCtrlWire {
+pub(crate) struct LocalReactiveCtrlWire {
     base_pu: f64,
     min_pu: Option<f64>,
     max_pu: Option<f64>,
@@ -220,7 +220,7 @@ impl From<CoordinatedRvcWire> for CoordinatedRvc {
 
 /// Flat primitive columnar wire DTO for [`VscControl`] (avoids tagged unions in Arrow/Parquet).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct VscControlWire {
+pub(crate) struct VscControlWire {
     active_kind: u8,
     p_or_pref: f64,
     k_droop_rad_per_pu: f64,
@@ -337,7 +337,7 @@ impl From<VscControlWire> for VscControl {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct VscValveLimitsWire {
+pub(crate) struct VscValveLimitsWire {
     i_max_pu: Option<f64>,
     e_max_pu: Option<f64>,
     priority: u8,
@@ -372,7 +372,7 @@ impl From<VscValveLimitsWire> for VscValveLimits {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct VscDcEnvelopeWire {
+pub(crate) struct VscDcEnvelopeWire {
     p_dc_min_pu: Option<f64>,
     p_dc_max_pu: Option<f64>,
 }
@@ -396,7 +396,7 @@ impl From<VscDcEnvelopeWire> for VscDcEnvelope {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-struct StorageWire {
+pub(crate) struct StorageWire {
     sbase_mva: f64,
     in_service: bool,
     p_set_pu: f64,
@@ -407,6 +407,7 @@ struct StorageWire {
     q_min_pu: Option<f64>,
     q_max_pu: Option<f64>,
     max_e_mwh: f64,
+    init_soc: f64,
     soc_min: f64,
     soc_max: f64,
     eta_charge: f64,
@@ -444,6 +445,7 @@ impl From<&Storage> for StorageWire {
             q_min_pu: encode_min_limit(s.q_min_pu),
             q_max_pu: encode_max_limit(s.q_max_pu),
             max_e_mwh: s.max_e_mwh,
+            init_soc: s.init_soc,
             soc_min: s.soc_min,
             soc_max: s.soc_max,
             eta_charge: s.eta_charge,
@@ -492,6 +494,7 @@ impl From<StorageWire> for Storage {
             q_min_pu: decode_min_limit(w.q_min_pu),
             q_max_pu: decode_max_limit(w.q_max_pu),
             max_e_mwh: w.max_e_mwh,
+            init_soc: w.init_soc,
             soc_min: w.soc_min,
             soc_max: w.soc_max,
             eta_charge: w.eta_charge,

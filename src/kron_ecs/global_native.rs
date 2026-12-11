@@ -24,6 +24,7 @@ use crate::{
 
 use super::{
     constraint_world::*, contract::*, kernel::*, plugins::slack_constraints::*, plugins::*,
+    v2_model::*,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -137,6 +138,7 @@ impl NativeGlobalWorkspace {
         q_ds: &Query<(&PermIdx, &DistributedSlack)>,
         q_rvc: &Query<(&PermIdx, &CoordinatedRvc)>,
         q_vsc: &Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+        q_star: &Query<(&PermIdx, &PowerPort, &StarPlant)>,
         ws: &mut MatrixWorkspace<S>,
     ) {
         let n0 = grid.n_state();
@@ -252,6 +254,29 @@ impl NativeGlobalWorkspace {
                 || !matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. })
                 || !grid.is_aux_perm(perm.0)
             {
+                continue;
+            }
+            let a = perm.0 - grid.n_host;
+            let aux_col = n0 + 2 * n_dyn + a;
+            let bus = port.bus;
+            let sensor_col = grid.global_vm_idx(bus);
+            let p_row = grid.global_va_idx(bus);
+            let q_row = grid.global_vm_idx(bus);
+            aux_raw[a].sensor_col = sensor_col;
+            aux_raw[a].vsc_p_row = p_row;
+            aux_raw[a].vsc_q_row = q_row;
+            if sensor_col != usize::MAX {
+                extra_rows[sensor_col].push(aux_col);
+            }
+            if p_row != usize::MAX {
+                extra_rows[aux_col].push(p_row);
+            }
+            if q_row != usize::MAX {
+                extra_rows[aux_col].push(q_row);
+            }
+        }
+        for (perm, port, plant) in q_star {
+            if !plant.in_service || !grid.is_aux_perm(perm.0) {
                 continue;
             }
             let a = perm.0 - grid.n_host;
@@ -458,6 +483,7 @@ pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
     q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+    q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
     mut ws: ResMut<MatrixWorkspace<S>>,
     mut native: ResMut<NativeGlobalWorkspace>,
 ) {
@@ -466,7 +492,7 @@ pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
     }
     let compile_gen = topo.compile_generation();
     if native.compiled_generation != compile_gen {
-        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &mut ws);
+        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &q_star, &mut ws);
     }
 }
 
@@ -560,6 +586,7 @@ pub fn native_global_eval_system(
     mut q_ds: Query<(&PermIdx, &DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&PermIdx, &CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
     q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl, &VscState)>,
+    q_star: Query<(&PermIdx, &PowerPort, &StarPlant, &StarPlantState)>,
     mut q_dyn: Query<(
         &PermIdx,
         &mut DynamicAugmentedBus,
@@ -733,6 +760,25 @@ pub fn native_global_eval_system(
         }
     }
 
+    // 3b. Evaluate External Aux: StarPlant (self-contained 1-port multi-unit GSU plant)
+    for (perm, port, plant, st) in &q_star {
+        if !plant.in_service || !grid.is_aux_perm(perm.0) {
+            continue;
+        }
+        let a = perm.0 - grid.n_host;
+        if st.mode == RemoteMode::Regulating {
+            let phi = state.v_m[port.bus] - plant.v_set_pu;
+            native.aux_active[a] = true;
+            native.aux_vsc_u[a] = st.u_lambda_port;
+            native.aux_rhs[a] = -phi;
+            extra = extra.max(phi.abs());
+        } else {
+            state.z[a] = st.lambda;
+            native.aux_active[a] = false;
+            native.aux_rhs[a] = 0.0;
+        }
+    }
+
     // 4. Evaluate all DynamicNode buses (`perm ∈ n_static_buses .. n_host`)
     for (perm, mut db, pin_va, act_p, react_p, pin_vm, act_q, react_q) in &mut q_dyn {
         let g = perm.0;
@@ -883,6 +929,7 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
     q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+    q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
     mut state: ResMut<HostState>,
     mut ws: ResMut<MatrixWorkspace<S>>,
     mut native: ResMut<NativeGlobalWorkspace>,
@@ -893,7 +940,7 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     let t_asm = Instant::now();
     let compile_gen = topo.compile_generation();
     if native.compiled_generation != compile_gen {
-        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &mut ws);
+        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &q_star, &mut ws);
     }
 
     let n0 = grid.n_state();

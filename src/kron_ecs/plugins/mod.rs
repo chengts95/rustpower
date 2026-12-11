@@ -320,14 +320,18 @@ pub fn collect_bus_status(world: &mut World) -> Vec<BusQStatus> {
     {
         let mut q = world.query::<(&TerminalUnitSpec, &TerminalUnitState)>();
         for (spec, st) in q.iter(world) {
-            status[spec.orig_g] = map_mode(st.mode);
+            if spec.orig_g < status.len() {
+                status[spec.orig_g] = map_mode(st.mode);
+            }
         }
     }
     {
         let mut q = world.query::<&PoiRvcStarSpec>();
         for spec in q.iter(world) {
             for u in &spec.units {
-                status[u.orig_g] = BusQStatus::RemoteControlledGen;
+                if u.orig_g < status.len() {
+                    status[u.orig_g] = BusQStatus::RemoteControlledGen;
+                }
             }
         }
     }

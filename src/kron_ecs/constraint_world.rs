@@ -33,7 +33,10 @@ use crate::{
     qlim::{kernels::LocalPvMode, model::*},
 };
 
-use super::{contract::*, extract::*, global::*, global_native::*, host::*, kernel::*, plugins::*};
+use super::{
+    contract::*, extract::*, global::*, global_native::*, host::*, kernel::*, plugins::*,
+    v2_model::*,
+};
 
 /// Unpermuted pure network topology resource owned by the Constraint SubWorld (`0..n_bus`).
 ///
@@ -1071,6 +1074,19 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         pcc_vscs.sort_unstable();
         aux_entities.extend(pcc_vscs);
     }
+    {
+        let mut q = world.query::<(Entity, &StarPlant)>();
+        let mut star_ents: Vec<Entity> = Vec::new();
+        for (ent, sp) in q.iter(world) {
+            if sp.in_service {
+                star_ents.push(ent);
+            } else {
+                non_aux_vscs.push(ent);
+            }
+        }
+        star_ents.sort_unstable();
+        aux_entities.extend(star_ents);
+    }
 
     // 4. Build strictly contiguous 5-segment permutation over uncondensed host buses (`0..n_host`):
     //    `[0..npq StaticPQ | npq..n_active StaticPV | n_active..n_static_buses StaticSlack | n_static_buses..n_host DynamicNode | n_host..n_host+n_aux Aux]`.
@@ -1294,6 +1310,54 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         };
         let st = TerminalUnitState::from_spec(&spec);
         world.spawn((spec, st, CompiledTerminalUnit));
+    }
+    let stale_gsu: Vec<Entity> = {
+        let mut q = world.query_filtered::<Entity, With<CompiledGsuPlant>>();
+        q.iter(world).collect()
+    };
+    for ent in stale_gsu {
+        world.despawn(ent);
+    }
+    let gsu_raw: Vec<(u64, usize, GsuPlant)> = {
+        let mut q = world.query::<(Option<&ElementId>, &HostOrigBus, &GsuPlant)>();
+        q.iter(world)
+            .filter(|(_, _, gp)| gp.in_service)
+            .map(|(eid, orig, gp)| (eid.map_or(0, |e| e.0), orig.0, *gp))
+            .collect()
+    };
+    for (eid, poi_orig, gp) in gsu_raw {
+        if poi_orig >= n_bus {
+            continue;
+        }
+        let host_perm_s = orig_to_perm[poi_orig];
+        if host_perm_s >= n_host {
+            continue;
+        }
+        let (q_min_pu, q_max_pu) = if gp.enforce_limits {
+            (gp.q_min_pu, gp.q_max_pu)
+        } else {
+            (f64::NEG_INFINITY, f64::INFINITY)
+        };
+        let b = gp.branch;
+        let spec = TerminalUnitSpec {
+            orig_g: usize::MAX,
+            orig_s: poi_orig,
+            host_perm_s,
+            bus_entity: None,
+            y_gg: b.y_gg,
+            y_gs: b.y_gs,
+            y_sg: b.y_sg,
+            y_ss: b.y_ss,
+            p_spec_pu: gp.p_spec_pu,
+            q_fixed_pu: gp.q_fixed_pu,
+            q_min_pu,
+            q_max_pu,
+            v_set_pu: gp.v_set_pu,
+            b_scale: b.y_gg.im.abs().max(1.0),
+            v_init: Complex64::from_polar(gp.v_set_pu, nodal_base[poi_orig].v_init.arg()),
+        };
+        let st = TerminalUnitState::from_spec(&spec);
+        world.spawn((ElementId(eid), spec, st, CompiledGsuPlant));
     }
 
     // 8. Install freshly compiled `HostGrid`, `HostState`, `MatrixWorkspace<S>`, and mark borders dirty.
