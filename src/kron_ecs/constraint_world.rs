@@ -946,6 +946,13 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
             }
         }
     }
+    if let Some(dof) = world.get_resource::<DofOwnershipTable>() {
+        for b in 0..n_bus.min(dof.bits.len()) {
+            if (dof.bits[b] & DofOwnershipTable::EXTERNAL_PORT) != 0 {
+                bus_has_external_ref[b] = true;
+            }
+        }
+    }
 
     let mut island_has_gfm_vsc = vec![false; n_islands];
     {
@@ -1125,7 +1132,14 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
     let n_dyn = perm_to_orig.len() - (n_active + n_static_slack);
     let n_aux = aux_entities.len();
     let any_gfm = island_has_gfm_vsc.iter().any(|&g| g);
-    if !global_dynamic_mode && ((n_active >= n_host && !any_gfm) || (npv + 2 * npq) == 0) {
+    let any_external_angle_ref = world.get_resource::<DofOwnershipTable>().is_some_and(|d| {
+        d.bits
+            .iter()
+            .any(|&b| (b & DofOwnershipTable::ANGLE_REF) != 0)
+    });
+    if !global_dynamic_mode
+        && ((n_active >= n_host && !any_gfm && !any_external_angle_ref) || (npv + 2 * npq) == 0)
+    {
         world.resource_mut::<HostState>().last_error = Some(
             "ConstraintCompileError: compiled matrix has empty active set or zero angle reference"
                 .into(),

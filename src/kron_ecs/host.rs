@@ -346,16 +346,9 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             .post_update += dt;
     }
 
-    /// Execute a full explicit Newton-Raphson power-flow solve.
-    pub fn solve(&mut self, opts: &HostSolveOptions) -> HostSolveReport {
-        let started = Instant::now();
-        *self.world.resource_mut::<HostSolveOptions>() = *opts;
-        self.world
-            .resource_mut::<MatrixWorkspace<S>>()
-            .reset_run_stats();
-
-        // Phase 0a & 0b: flush explicit `ConstraintCommandPipe` (numeric diffs run in-place with
-        // 0 recompiles; `RebuildStructure` runs `SolverValidate -> SolverCompile` once; empty pipe = 0.00 ms).
+    /// Explicitly drain `ConstraintCommandPipe` and run `SolverValidate -> SolverCompile` when
+    /// structural compilation is pending (used by both top-level `solve()` and recursive subdomains).
+    pub fn ensure_compiled(&mut self) -> Result<(), String> {
         let run_validate_compile = if self
             .world
             .contains_resource::<super::constraint_world::ConstraintCommandPipe>()
@@ -368,13 +361,29 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             self.world.resource_mut::<HostState>().last_error = None;
             self.world.run_schedule(SolverValidate);
             if let Some(val_err) = self.world.resource::<HostState>().last_error.clone() {
-                return self.build_early_error_report(started, val_err);
+                return Err(val_err);
             }
 
             self.world.run_schedule(SolverCompile);
             if let Some(compile_err) = self.world.resource::<HostState>().last_error.clone() {
-                return self.build_early_error_report(started, compile_err);
+                return Err(compile_err);
             }
+        }
+        Ok(())
+    }
+
+    /// Execute a full explicit Newton-Raphson power-flow solve.
+    pub fn solve(&mut self, opts: &HostSolveOptions) -> HostSolveReport {
+        let started = Instant::now();
+        *self.world.resource_mut::<HostSolveOptions>() = *opts;
+        self.world
+            .resource_mut::<MatrixWorkspace<S>>()
+            .reset_run_stats();
+
+        // Phase 0a & 0b: flush explicit `ConstraintCommandPipe` (numeric diffs run in-place with
+        // 0 recompiles; `RebuildStructure` runs `SolverValidate -> SolverCompile` once; empty pipe = 0.00 ms).
+        if let Err(err) = self.ensure_compiled() {
+            return self.build_early_error_report(started, err);
         }
 
         // Phase 0c: apply queued commands & reset solver state for fresh Newton solve.

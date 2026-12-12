@@ -715,6 +715,8 @@ impl DofOwnershipTable {
     /// Non-stiff island angle reference (e.g., GFM VSC behind coupling impedance) that satisfies
     /// island angle-reference checks without colliding with stiff nodal pins.
     pub const ANGLE_REF: u8 = 1 << 6;
+    /// External multi-port / tie-line attachment preventing degree-1 leaf condensation of this bus.
+    pub const EXTERNAL_PORT: u8 = 1 << 7;
 
     pub fn reset(&mut self, subworld_mode: bool, n_islands: usize, island_of_slot: Vec<usize>) {
         self.bits.clear();

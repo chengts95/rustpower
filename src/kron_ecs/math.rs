@@ -25,7 +25,7 @@ pub struct TwoPortAdmittance {
 }
 
 /// Exact power flows and `2 x 2` polar Jacobian blocks `(dP, dQ) / d(theta, |V|)` for a 2-port branch.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TwoPortLinearization {
     /// Complex power leaving internal bus `g` into the 2-port branch.
     pub s_g: Complex64,

@@ -20,6 +20,7 @@ pub mod kernel;
 pub mod math;
 pub mod plugins;
 pub mod study;
+pub mod subdomain;
 #[cfg(feature = "archive")]
 pub mod subworld_archive;
 #[cfg(feature = "archive")]
@@ -41,6 +42,7 @@ pub use host::*;
 pub use kernel::*;
 pub use plugins::*;
 pub use study::*;
+pub use subdomain::*;
 #[cfg(feature = "archive")]
 pub use subworld_archive::*;
 #[cfg(feature = "archive")]

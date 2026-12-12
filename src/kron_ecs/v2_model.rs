@@ -35,7 +35,9 @@ use crate::{
     qlim::kernels::{LocalPvMode, RemoteMode},
 };
 
-use super::{constraint_world::*, contract::*, global_native::*, host::*, math::*, plugins::*};
+use super::{
+    constraint_world::*, contract::*, global_native::*, host::*, math::*, plugins::*, subdomain::*,
+};
 
 // ============================================================================
 // 1. Stable POD Keys & v2 Case Components (Zero Entity Refs, Zero Y_bus)
@@ -282,6 +284,8 @@ pub struct SimState {
     pub injection_overrides: Vec<InjectionOverride>,
     pub setpoint_overrides: Vec<SetpointOverride>,
     pub qlimit_overrides: Vec<QLimitOverride>,
+    /// Optional recursive child-subdomain states keyed by subdomain [`ElementId`] (`u64`).
+    pub subgrids: Vec<(u64, SimState)>,
 }
 
 impl SimState {
@@ -401,6 +405,17 @@ impl SimState {
             self.storage_socs.push(StorageSoc { id, soc });
         }
     }
+
+    /// Return a mutable reference to the nested [`SimState`] for subdomain `id` (creating if absent).
+    pub fn subgrid_mut(&mut self, id: u64) -> &mut SimState {
+        if let Some(pos) = self.subgrids.iter().position(|(sid, _)| *sid == id) {
+            &mut self.subgrids[pos].1
+        } else {
+            self.subgrids.push((id, SimState::default()));
+            let last = self.subgrids.len() - 1;
+            &mut self.subgrids[last].1
+        }
+    }
 }
 
 // ============================================================================
@@ -490,6 +505,7 @@ pub struct SolveDiagnostics {
 /// Read-only converged simulation outputs ready for Arrow/Parquet export & analytics.
 #[derive(Clone, Debug, Default)]
 pub struct SimResult {
+    pub status: SubdomainStatus,
     pub diagnostics: SolveDiagnostics,
     pub buses: Vec<BusConstraintResult>,
     pub coords: Vec<CoordResult>,
@@ -498,6 +514,9 @@ pub struct SimResult {
     pub substructure_ports: Vec<SubstructurePortResult>,
     pub substructure_summaries: Vec<SubstructureSummaryResult>,
     pub trafos3w: Vec<Trafo3WResult>,
+    pub tie_flows: Vec<TieFlowResult>,
+    /// Recursive converged outputs of attached child subdomains keyed by [`ElementId`] (`u64`).
+    pub subgrids: Vec<(u64, SimResult)>,
 }
 
 impl SimResult {
@@ -575,6 +594,14 @@ impl SimResult {
             .binary_search_by_key(&bus_id, |b| b.bus)
             .ok()
             .map(|i| self.buses[i].v_pu)
+    }
+
+    /// Look up the converged nested [`SimResult`] for child subdomain `id`.
+    pub fn subgrid(&self, id: u64) -> Option<&SimResult> {
+        self.subgrids
+            .iter()
+            .find(|(sid, _)| *sid == id)
+            .map(|(_, r)| r)
     }
 }
 
@@ -1724,8 +1751,11 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         }
 
         // 2. Apply new warm-start voltages & scenario overrides via `ConstraintCommandPipe`.
+        //    Skip zeroed/blacked-out voltages (`|V| < 0.1`) so cold re-energization starts cleanly.
         for v in &state_in.bus_voltages {
-            if let Some(&orig) = idx_map.bus_id_to_orig.get(&v.bus) {
+            if v.v_pu.norm() >= 0.1
+                && let Some(&orig) = idx_map.bus_id_to_orig.get(&v.bus)
+            {
                 self.push_constraint_command(ConstraintCommand::SetBusInitVoltage {
                     orig_bus: orig,
                     v_init: v.v_pu,
@@ -1799,10 +1829,51 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         map_mut.prev_inj_buses = new_inj;
         map_mut.prev_sp_buses = new_sp;
         map_mut.prev_qlim_buses = new_qlim;
+
+        // 4. Recursively apply child subdomain states (zero recompiles at every tree level!)
+        let sub_states: HashMap<u64, SimState> = state_in.subgrids.iter().cloned().collect();
+        let default_state = SimState::default();
+        let mut sub_err: Option<String> = None;
+        {
+            let mut q = self
+                .world_mut()
+                .query::<(&ElementId, &mut SubdomainHost<S>)>();
+            for (eid, mut sub) in q.iter_mut(self.world_mut()) {
+                let child_in = sub_states.get(&eid.0).unwrap_or(&default_state);
+                if let Err(err) = sub.child.apply_v2_state(child_in) {
+                    sub_err = Some(err);
+                    break;
+                }
+                let _ = sub.child.ensure_compiled();
+                if !child_in.bus_voltages.is_empty() {
+                    sub.child.push_command(HostCommand::ResetVoltagesToInit);
+                    sub.child.flush_commands();
+                }
+            }
+        }
+        if let Some(err) = sub_err {
+            return Err(err);
+        }
         Ok(())
     }
 
+    fn current_v_orig(&self) -> Vec<Complex64> {
+        let grid = self.grid();
+        let state = self.state();
+        let mut v_orig = vec![Complex64::new(1.0, 0.0); grid.n_orig_buses];
+        for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
+            if orig < v_orig.len() && perm < state.v.len() {
+                v_orig[orig] = state.v[perm];
+            }
+        }
+        v_orig
+    }
+
     fn extract_v2_state(&mut self, report: &HostSolveReport, state_in: &SimState) -> SimState {
+        self.extract_v2_state_with_v(report.v_orig.as_slice(), state_in)
+    }
+
+    fn extract_v2_state_with_v(&mut self, v_orig: &[Complex64], state_in: &SimState) -> SimState {
         let idx_map = self.world().resource::<V2HostIndexMap>().clone();
         let mut out = SimState {
             injection_overrides: state_in.injection_overrides.clone(),
@@ -1815,7 +1886,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         for orig in 0..idx_map.n_host_case_buses {
             out.bus_voltages.push(VBusState {
                 bus: idx_map.orig_to_bus_id[orig],
-                v_pu: report.v_orig[orig],
+                v_pu: v_orig[orig],
             });
         }
         out.bus_voltages.sort_by_key(|x| x.bus);
@@ -1866,23 +1937,57 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             out.vsc_states.sort_by_key(|x| x.id);
         }
 
+        // Recursively extract child subdomain states!
+        let sub_in: HashMap<u64, SimState> = state_in.subgrids.iter().cloned().collect();
+        let empty_st = SimState::default();
+        {
+            let mut q = self
+                .world_mut()
+                .query::<(&ElementId, &mut SubdomainHost<S>)>();
+            for (eid, mut sub) in q.iter_mut(self.world_mut()) {
+                let is_blackout = sub
+                    .child
+                    .world()
+                    .resource::<SubdomainCondensedFrame>()
+                    .status
+                    == SubdomainStatus::IslandedBlackout;
+                let cv = sub.child.current_v_orig();
+                let cin = sub_in.get(&eid.0).unwrap_or(&empty_st);
+                let mut cst = sub.child.extract_v2_state_with_v(&cv, cin);
+                if is_blackout {
+                    cst.bus_voltages.clear();
+                }
+                out.subgrids.push((eid.0, cst));
+            }
+            out.subgrids.sort_by_key(|(id, _)| *id);
+        }
+
         out
     }
 
     fn extract_v2_result(&mut self, report: &HostSolveReport, elapsed_ms: f64) -> SimResult {
+        let diag = SolveDiagnostics {
+            converged: report.converged,
+            iterations: report.iterations as u64,
+            max_mismatch: report.max_mismatch,
+            k_max: report.k_max as u64,
+            symbolic_builds: report.symbolic_builds as u64,
+            elapsed_ms,
+        };
+        self.extract_v2_result_with_v(report.v_orig.as_slice(), diag)
+    }
+
+    fn extract_v2_result_with_v(
+        &mut self,
+        v_orig: &[Complex64],
+        diagnostics: SolveDiagnostics,
+    ) -> SimResult {
         let idx_map = self.world().resource::<V2HostIndexMap>().clone();
         let sbase = self.grid().sbase;
         let q_statuses = collect_bus_status(self.world_mut());
 
         let mut res = SimResult {
-            diagnostics: SolveDiagnostics {
-                converged: report.converged,
-                iterations: report.iterations as u64,
-                max_mismatch: report.max_mismatch,
-                k_max: report.k_max as u64,
-                symbolic_builds: report.symbolic_builds as u64,
-                elapsed_ms,
-            },
+            diagnostics,
             ..Default::default()
         };
 
@@ -1914,7 +2019,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             };
             res.buses.push(BusConstraintResult {
                 bus,
-                v_pu: report.v_orig[orig],
+                v_pu: v_orig[orig],
                 s_net_pu: s_net,
                 p_react_pu: p_react,
                 q_react_pu: q_react,
@@ -1985,7 +2090,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             ), With<CompiledGsuPlant>>();
             for (eid, spec, st) in q.iter(self.world()) {
                 let poi_bus = idx_map.orig_to_bus_id[spec.orig_s];
-                let v_s = report.v_orig[spec.orig_s];
+                let v_s = v_orig[spec.orig_s];
                 let v_g = st.v_g;
                 let i_s = spec.y_sg * v_g + spec.y_ss * v_s;
                 let i_g = spec.y_gg * v_g + spec.y_gs * v_s;
@@ -2036,7 +2141,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 .query::<(&ElementId, &HostOrigBus, &StarPlant, &StarPlantState)>();
             for (eid, orig, plant, st) in q.iter(self.world()) {
                 let poi_bus = idx_map.orig_to_bus_id[orig.0];
-                let v_s = report.v_orig[orig.0];
+                let v_s = v_orig[orig.0];
                 let mut s_poi_inj = Complex64::new(0.0, 0.0);
                 let mut s_loss = Complex64::new(0.0, 0.0);
                 let mut q_up = 0.0_f64;
@@ -2102,17 +2207,65 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                     idx_map.bus_id_to_orig.get(&ports.bus2),
                     idx_map.bus_id_to_orig.get(&ports.bus3),
                 ) {
-                    res.trafos3w.push(tr.compute_result(
-                        eid.0,
-                        *ports,
-                        report.v_orig[o1],
-                        report.v_orig[o2],
-                        report.v_orig[o3],
-                        sbase,
-                    ));
+                    res.trafos3w.push(
+                        tr.compute_result(eid.0, *ports, v_orig[o1], v_orig[o2], v_orig[o3], sbase),
+                    );
                 }
             }
             res.trafos3w.sort_by_key(|x| (x.id, x.bus1, x.bus2, x.bus3));
+        }
+
+        // 7. Recursively extract tie-line flows & nested child subdomain results!
+        {
+            let mut q = self
+                .world_mut()
+                .query::<(&ElementId, &TieLinePorts, &mut SubdomainHost<S>)>();
+            for (eid, ties, mut sub) in q.iter_mut(self.world_mut()) {
+                let (exports, child_mis, child_status) = {
+                    let c = sub.child.world().resource::<SubdomainCondensedFrame>();
+                    (c.tie_export_pu.clone(), c.child_mismatch, c.status)
+                };
+                for tie in &ties.ties {
+                    let s_exp = if tie.in_service {
+                        exports
+                            .get(tie.slot)
+                            .copied()
+                            .unwrap_or(Complex64::new(0.0, 0.0))
+                    } else {
+                        Complex64::new(0.0, 0.0)
+                    };
+                    res.tie_flows.push(TieFlowResult {
+                        id: tie.tie_id,
+                        subdomain_id: eid.0,
+                        parent_bus: tie.parent_bus_id,
+                        child_bus: tie.child_bus_id,
+                        in_service: tie.in_service,
+                        p_export_mw: s_exp.re * sbase,
+                        q_export_mvar: s_exp.im * sbase,
+                    });
+                }
+                let (child_sym, child_k_max) = {
+                    let ws = sub
+                        .child
+                        .world()
+                        .resource::<crate::kron_ecs::MatrixWorkspace<S>>();
+                    (ws.symbolic_builds as u64, ws.k_max as u64)
+                };
+                let cv = sub.child.current_v_orig();
+                let cdiag = SolveDiagnostics {
+                    converged: diagnostics.converged,
+                    iterations: diagnostics.iterations,
+                    max_mismatch: child_mis,
+                    k_max: child_k_max,
+                    symbolic_builds: child_sym,
+                    elapsed_ms: 0.0,
+                };
+                let mut cres = sub.child.extract_v2_result_with_v(&cv, cdiag);
+                cres.status = child_status;
+                res.subgrids.push((eid.0, cres));
+            }
+            res.tie_flows.sort_by_key(|x| x.id);
+            res.subgrids.sort_by_key(|(id, _)| *id);
         }
 
         res

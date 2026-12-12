@@ -218,6 +218,40 @@ impl PiBranch {
         )
     }
 
+    /// Construct an exact generalized [`PiBranch`] directly from any 2x2 per-unit admittance matrix
+    /// `Y = [[y11, y12], [y21, y22]]` (preserving off-nominal taps, phase shifts, and asymmetries
+    /// to machine precision `< 1e-16` with `tap_from = tap_to = 1.0`).
+    pub fn from_admittance_matrix_pu(y: Matrix2<Complex64>, rate_a_mva: f64) -> Self {
+        let y_ft = -y[(0, 1)];
+        let y_tf = -y[(1, 0)];
+        let z_ft = if y_ft.norm_sqr() > 1e-24 {
+            Complex64::new(1.0, 0.0) / y_ft
+        } else {
+            Complex64::new(0.0, 0.0)
+        };
+        let z_tf = if y_tf.norm_sqr() > 1e-24 {
+            Complex64::new(1.0, 0.0) / y_tf
+        } else {
+            Complex64::new(0.0, 0.0)
+        };
+        let y_sh_from = y[(0, 0)] - y_ft;
+        let y_sh_to = y[(1, 1)] - y_tf;
+        Self {
+            r_pu: z_ft.re,
+            x_pu: z_ft.im,
+            r_tf_pu: z_tf.re,
+            x_tf_pu: z_tf.im,
+            g_from_pu: y_sh_from.re,
+            b_from_pu: y_sh_from.im,
+            g_to_pu: y_sh_to.re,
+            b_to_pu: y_sh_to.im,
+            tap_from: 1.0,
+            shift_from_deg: 0.0,
+            tap_to: 1.0,
+            rate_a_mva,
+        }
+    }
+
     /// Exact 2x2 branch admittance matrix in system per-unit.
     #[inline]
     pub fn admittance_matrix_pu(&self) -> Matrix2<Complex64> {

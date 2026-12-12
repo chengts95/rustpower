@@ -15,7 +15,9 @@ use crate::basic::jacobian_operator::JacobianBlock;
 use crate::basic::solver::{DefaultSolver, Solve};
 use crate::qlim::model::PreparedRemoteGroup;
 
-use super::{contract::*, cpf_adapter::*, global_native::*, kernel::*, plugins::*, vpp::*};
+use super::{
+    contract::*, cpf_adapter::*, global_native::*, kernel::*, plugins::*, subdomain::*, vpp::*,
+};
 
 #[derive(Clone, Debug)]
 struct FixedPortLayout {
@@ -454,6 +456,7 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
     border: Res<BorderTable>,
     mut custom_reg: ResMut<CustomBorderRegistry>,
     vpps: Query<&VirtualPowerPlantMesh<S>>,
+    subdomains: Query<&SubdomainHost<S>>,
     poi: Query<&PoiRvcStarSpec>,
     meshed: Query<&MeshedPvSpec>,
     remote: Query<(&RemoteRvcSpec, &RemoteRvcState)>,
@@ -465,9 +468,9 @@ pub fn global_augmented_matrix_update_system<S: Solve + Default + Send + Sync + 
     state.last_error = None;
     state.schur_fallback_used = false;
 
-    if state.mode == SolveMode::Condense || !vpps.is_empty() {
+    if state.mode == SolveMode::Condense || !vpps.is_empty() || !subdomains.is_empty() {
         state.last_error = Some(
-            "GlobalAugmentedMatrixPlugin does not support VPP condensation; use HostMatrixPlugin"
+            "GlobalAugmentedMatrixPlugin does not support recursive subdomain/VPP condensation; use HostMatrixPlugin"
                 .into(),
         );
         return;
