@@ -206,6 +206,22 @@ pub struct SubdomainHost<S: Solve + Default + Send + Sync + 'static = DefaultSol
     pub child: KronHost<S>,
 }
 
+/// Optional pure-data ECS component attached to a [`SubdomainHost`] entity to freeze the external
+/// subdomain at its converged base-case multi-port Schur tangent `(v_ref, s_ref, dj_ref)`
+/// (**Tier 1 Generalized Ward / Frozen-Schur Equivalent**).
+///
+/// While attached, Parent evaluates the exact first-order external grid response in `O(b^2)` with
+/// **zero solves on `SubdomainHost.child`**, reducing truncation error from `O(dS * Z_ext)`
+/// (Dirichlet frozen-`V`) to `O(||dV_Gamma||^2)`. Removing the component immediately restores
+/// exact Tier 2 bidirectional GFEM (`< 1e-13`).
+#[derive(Component, Clone, Debug)]
+pub struct FrozenExternalEquivalent {
+    pub v_ref_va: Vec<f64>,
+    pub v_ref_vm: Vec<f64>,
+    pub s_ref: Vec<Complex64>,
+    pub dj_ref: Vec<[[f64; 2]; 2]>,
+}
+
 /// Child-side plugin registering [`TieBoundaryPort`] into Child's standard schedules:
 /// - `SolverValidate / ClaimDofs`: claims `ANGLE_REF` so slackless islands pass gatekeepers natively;
 /// - `SolverCompile / ReserveBorders`: syncs `child_orig -> child_perm`;
@@ -1274,6 +1290,66 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         self.push_tie_line_command(TieLineCommand::SetInService { tie_id, in_service });
     }
 
+    /// Snapshot the converged base-case multi-port Schur tangent `(V_ref, S_ref, dJ_ref)` of
+    /// attached subdomain `subdomain_id` into a [`FrozenExternalEquivalent`] component (**Tier 1**).
+    /// Subsequent local solves on this host never factorize or solve that child subdomain!
+    pub fn freeze_subdomain_schur(&mut self, subdomain_id: u64) -> Result<(), String> {
+        let state_v = self.world().resource::<HostState>().v.clone();
+        let target = {
+            let mut q = self
+                .world_mut()
+                .query::<(Entity, &ElementId, &TieLinePorts, &SubdomainHost<S>)>();
+            let mut found = None;
+            for (ent, eid, ties, sub) in q.iter(self.world()) {
+                if eid.0 == subdomain_id {
+                    let c = sub.child.world().resource::<SubdomainCondensedFrame>();
+                    let b = ties.ties.len();
+                    if c.s_parent.len() != b || c.dj_ties.len() != b * b {
+                        return Err(format!(
+                            "Subdomain {subdomain_id} has not been solved yet (call solve/step before freeze)"
+                        ));
+                    }
+                    let mut v_ref_va = vec![0.0; b];
+                    let mut v_ref_vm = vec![1.0; b];
+                    for tie in &ties.ties {
+                        let v = state_v[tie.parent_perm];
+                        v_ref_va[tie.slot] = v.arg();
+                        v_ref_vm[tie.slot] = v.norm();
+                    }
+                    found = Some((
+                        ent,
+                        FrozenExternalEquivalent {
+                            v_ref_va,
+                            v_ref_vm,
+                            s_ref: c.s_parent.clone(),
+                            dj_ref: c.dj_ties.clone(),
+                        },
+                    ));
+                    break;
+                }
+            }
+            found.ok_or_else(|| format!("Subdomain {subdomain_id} not found on host"))?
+        };
+        self.world_mut().entity_mut(target.0).insert(target.1);
+        Ok(())
+    }
+
+    /// Remove [`FrozenExternalEquivalent`] from `subdomain_id`, immediately restoring exact
+    /// **Tier 2** bidirectional GFEM condensation (`< 1e-13`) with zero recompiles.
+    pub fn unfreeze_subdomain(&mut self, subdomain_id: u64) {
+        let ent = {
+            let mut q = self.world_mut().query::<(Entity, &ElementId)>();
+            q.iter(self.world())
+                .find(|(_, eid)| eid.0 == subdomain_id)
+                .map(|(e, _)| e)
+        };
+        if let Some(e) = ent {
+            self.world_mut()
+                .entity_mut(e)
+                .remove::<FrozenExternalEquivalent>();
+        }
+    }
+
     /// Returns `true` iff this host (or any active attached descendant subdomain) holds an
     /// **internal** angle reference (`PinVa`, `DistributedSlack`, or in-service `GfmAngle` VSC),
     /// excluding inbound parent [`TieBoundaryPort`]s.
@@ -1893,6 +1969,7 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for SubdomainPlugin<S> {
             (
                 drain_tie_line_commands_system::<S>.before(subdomain_condense_sync_system::<S>),
                 subdomain_condense_sync_system::<S>,
+                frozen_subdomain_eval_system::<S>.after(drain_tie_line_commands_system::<S>),
             )
                 .in_set(PreSet::Condense1Port),
         );
@@ -2063,7 +2140,7 @@ fn compile_and_sync_subdomains_system<S: Solve + Default + Send + Sync + 'static
 }
 
 fn reset_subdomains_system<S: Solve + Default + Send + Sync + 'static>(
-    mut q: Query<&mut SubdomainHost<S>>,
+    mut q: Query<&mut SubdomainHost<S>, Without<FrozenExternalEquivalent>>,
 ) {
     for mut sub in &mut q {
         sub.child.push_command(HostCommand::ResetVoltagesToInit);
@@ -2072,12 +2149,80 @@ fn reset_subdomains_system<S: Solve + Default + Send + Sync + 'static>(
     }
 }
 
+fn frozen_subdomain_eval_system<S: Solve + Default + Send + Sync + 'static>(
+    mut ports: ResMut<PortStampTable>,
+    state: Res<HostState>,
+    mut q: Query<(
+        &TieLinePorts,
+        &FrozenExternalEquivalent,
+        &mut SubdomainHost<S>,
+    )>,
+) {
+    if state.last_error.is_some() {
+        return;
+    }
+    for (ties, eq, mut sub) in &mut q {
+        let b = ties.ties.len();
+        if b == 0 {
+            continue;
+        }
+        let mut dx = vec![[0.0_f64; 2]; b];
+        for tie in &ties.ties {
+            let p = tie.parent_perm;
+            let mut dva = state.v_a[p] - eq.v_ref_va[tie.slot];
+            // Wrap angle delta into (-pi, pi]
+            while dva > std::f64::consts::PI {
+                dva -= 2.0 * std::f64::consts::PI;
+            }
+            while dva < -std::f64::consts::PI {
+                dva += 2.0 * std::f64::consts::PI;
+            }
+            dx[tie.slot] = [dva, state.v_m[p] - eq.v_ref_vm[tie.slot]];
+        }
+        let mut condensed = sub
+            .child
+            .world_mut()
+            .resource_mut::<SubdomainCondensedFrame>();
+        condensed.status = SubdomainStatus::Interconnected;
+        condensed.n_ties = b;
+        condensed.s_parent.resize(b, Complex64::new(0.0, 0.0));
+        condensed.tie_export_pu.resize(b, Complex64::new(0.0, 0.0));
+        condensed.dj_ties.resize(b * b, [[0.0; 2]; 2]);
+        condensed.dj_ties.copy_from_slice(&eq.dj_ref);
+        condensed.child_mismatch = 0.0;
+        condensed.child_force_continue = false;
+
+        for tie in &ties.ties {
+            if !tie.in_service {
+                continue;
+            }
+            let r = tie.slot;
+            let mut dp = 0.0;
+            let mut dq = 0.0;
+            for q_idx in 0..b {
+                let blk = eq.dj_ref[r * b + q_idx];
+                dp += blk[0][0] * dx[q_idx][0] + blk[0][1] * dx[q_idx][1];
+                dq += blk[1][0] * dx[q_idx][0] + blk[1][1] * dx[q_idx][1];
+            }
+            let s_r = eq.s_ref[r] + Complex64::new(dp, dq);
+            condensed.s_parent[r] = s_r;
+            condensed.tie_export_pu[r] = -s_r;
+            ports.accumulate(PortStampEntry {
+                host_perm_s: tie.parent_perm,
+                s_port: s_r,
+                dj: eq.dj_ref[r * b + r],
+                ..Default::default()
+            });
+        }
+    }
+}
+
 fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
     opts: Res<HostSolveOptions>,
     cfg: Res<QlimControlConfig>,
     mut ports: ResMut<PortStampTable>,
     mut state: ResMut<HostState>,
-    mut q: Query<(&TieLinePorts, &mut SubdomainHost<S>)>,
+    mut q: Query<(&TieLinePorts, &mut SubdomainHost<S>), Without<FrozenExternalEquivalent>>,
 ) {
     let s = state.as_mut();
     if s.last_error.is_some() {
@@ -2213,7 +2358,7 @@ fn subdomain_compute_damping_system<S: Solve + Default + Send + Sync + 'static>(
     grid: Res<HostGrid>,
     border: Res<BorderTable>,
     mut state: ResMut<HostState>,
-    mut q: Query<(&TieLinePorts, &mut SubdomainHost<S>)>,
+    mut q: Query<(&TieLinePorts, &mut SubdomainHost<S>), Without<FrozenExternalEquivalent>>,
 ) {
     if guard.0 || state.mode != SolveMode::Newton || state.last_error.is_some() {
         return;
@@ -2242,7 +2387,7 @@ fn subdomain_compute_damping_system<S: Solve + Default + Send + Sync + 'static>(
 
 fn subdomain_apply_recovery_system<S: Solve + Default + Send + Sync + 'static>(
     state: Res<HostState>,
-    mut q: Query<&mut SubdomainHost<S>>,
+    mut q: Query<&mut SubdomainHost<S>, Without<FrozenExternalEquivalent>>,
 ) {
     if state.mode != SolveMode::Newton || state.last_error.is_some() {
         return;
