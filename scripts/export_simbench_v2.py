@@ -68,11 +68,13 @@ def trafo_to_pibranch(net, idx):
     vn_hv_tr = float(t.vn_hv_kv)
     vn_lv_tr = float(t.vn_lv_kv)
 
-    # Tap ratio (pandapower convention)
-    tap_pos = 0.0 if np.isnan(t.tap_pos) else float(t.tap_pos)
+    # Tap ratio (pandapower 3.x convention: tap_pos only active when tap_changer_type is set)
+    tct = t.get("tap_changer_type", "Ratio") if hasattr(t, "get") else "Ratio"
+    tap_active = tct is not None and not (isinstance(tct, float) and np.isnan(tct)) and str(tct) != "None"
+    tap_pos = 0.0 if (not tap_active or np.isnan(t.tap_pos)) else float(t.tap_pos)
     tap_neut = 0.0 if np.isnan(t.tap_neutral) else float(t.tap_neutral)
     tap_step = 0.0 if np.isnan(t.tap_step_percent) else float(t.tap_step_percent)
-    tap_diff = tap_pos - tap_neut
+    tap_diff = (tap_pos - tap_neut) if tap_active else 0.0
     n_tap = 1.0 + tap_diff * tap_step / 100.0
     if str(t.tap_side) == "lv":
         vn_lv_tr *= n_tap

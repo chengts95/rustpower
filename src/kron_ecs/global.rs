@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use bevy_ecs::schedule::{Schedule, Schedules};
+use bevy_ecs::schedule::Schedules;
 
 use crate::basic::jacobian_operator::JacobianBlock;
 use crate::basic::solver::{DefaultSolver, Solve};
@@ -606,7 +606,7 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for GlobalAugmentedMatri
         );
         app.world_mut()
             .resource_mut::<Schedules>()
-            .insert(Schedule::new(SolverUpdate));
+            .insert(super::host::single_threaded_schedule(SolverUpdate));
         app.add_systems(
             SolverUpdate,
             (

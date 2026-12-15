@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use bevy_ecs::schedule::Schedule;
+use bevy_ecs::schedule::{Schedule, ScheduleLabel, SingleThreadedExecutor};
 use nalgebra::DVector;
 use num_complex::Complex64;
 
@@ -133,6 +133,13 @@ impl HostGrid {
     }
 }
 
+#[inline]
+pub(crate) fn single_threaded_schedule(label: impl ScheduleLabel) -> Schedule {
+    let mut schedule = Schedule::new(label);
+    schedule.set_executor(SingleThreadedExecutor::new());
+    schedule
+}
+
 /// Composable builder assembling a [`KronHost`] via standard Bevy [`Plugin`]s.
 pub struct KronHostBuilder<S: Solve + Default + Send + Sync + 'static = DefaultSolver> {
     app: App,
@@ -142,12 +149,16 @@ pub struct KronHostBuilder<S: Solve + Default + Send + Sync + 'static = DefaultS
 impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
     pub fn new(grid: HostGrid, catalog: HostEntityCatalog) -> Self {
         let mut app = App::new();
-        app.add_schedule(Schedule::new(SolverReset));
-        app.add_schedule(Schedule::new(SolverValidate));
-        app.add_schedule(Schedule::new(SolverCompile));
-        app.add_schedule(Schedule::new(SolverPre));
-        app.add_schedule(Schedule::new(SolverUpdate));
-        app.add_schedule(Schedule::new(SolverPost));
+        for schedule in [
+            single_threaded_schedule(SolverReset),
+            single_threaded_schedule(SolverValidate),
+            single_threaded_schedule(SolverCompile),
+            single_threaded_schedule(SolverPre),
+            single_threaded_schedule(SolverUpdate),
+            single_threaded_schedule(SolverPost),
+        ] {
+            app.add_schedule(schedule);
+        }
 
         let n_host = grid.n_host;
         let state = HostState::from_grid(&grid);

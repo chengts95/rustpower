@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::basic::ecs::{elements::*, post_processing::*};
 
-use super::{constraint_world::*, plugins::*, subworld_archive::*, v2_model::*};
+use super::{constraint_world::*, plugins::*, subdomain::*, subworld_archive::*, v2_model::*};
 
 // ============================================================================
 // Arrow/JSON-Lossless Flat Wire DTOs (for ±f64::INFINITY & nested structs)
@@ -549,6 +549,11 @@ pub fn build_v2_case_registry() -> SnapshotRegistry {
     reg.register_with::<VscDcEnvelope, VscDcEnvelopeWire>();
     reg.register_with::<Storage, StorageWire>();
 
+    // Compositional multi-subgrid Aurora archive metadata (zero `ChildOf`, pure CSV tables!)
+    reg.register::<CompositeRootMeta>();
+    reg.register::<SubgridArchiveLink>();
+    reg.register::<SubgridTieMeta>();
+
     reg
 }
 
@@ -646,6 +651,240 @@ pub fn load_v2_case_arrow_zip(path: impl AsRef<Path>) -> Result<World, String> {
     let archive = WorldArrowSnapshot::load_from(path)
         .map_err(|e| format!("load_v2_case_arrow_zip failed: {e}"))?;
     apply_archive_fresh(&archive, &reg)
+}
+
+// ============================================================================
+// Compositional Multi-Subgrid Aurora / Arrow Archive (Pure ECS CSV Tables!)
+// ============================================================================
+
+/// Optional compositional metadata tagging the logical [`CompositeCase::id`] of an archived `World`.
+#[derive(Component, Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct CompositeRootMeta {
+    pub root_id: u64,
+}
+
+/// Pure compositional ECS component referencing a child subgrid's Aurora / Arrow archive file
+/// via a portable Unix-style relative path (zero `ChildOf`, zero monolithic nested JSON).
+#[derive(Component, Clone, Debug, Serialize, Deserialize)]
+pub struct SubgridArchiveLink {
+    pub subgrid_id: u64,
+    pub path: String,
+}
+
+/// Pure compositional ECS component describing one physical AC tie-line attaching a child subgrid
+/// to its parent. Paired with a sibling [`PiBranch`] component on the same entity!
+#[derive(Component, Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SubgridTieMeta {
+    pub subgrid_id: u64,
+    pub tie_id: u64,
+    pub parent_bus: i64,
+    pub child_bus: i64,
+    pub in_service: bool,
+}
+
+fn save_v2_composite_generic<A: Archive>(
+    comp: &mut CompositeCase,
+    open_ties: &[u64],
+    root_path: &Path,
+    child_ext: &str,
+) -> Result<(), String> {
+    let parent_dir = root_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent_dir)
+        .map_err(|e| format!("create_dir_all({}) failed: {e}", parent_dir.display()))?;
+
+    let open_set: std::collections::HashSet<u64> = open_ties.iter().copied().collect();
+    let mut temp_entities: Vec<Entity> = Vec::new();
+
+    if !comp.subgrids.is_empty() {
+        let sub_dir = parent_dir.join("subgrids");
+        std::fs::create_dir_all(&sub_dir)
+            .map_err(|e| format!("create_dir_all({}) failed: {e}", sub_dir.display()))?;
+    }
+
+    // 1. Recursively save each child subgrid as its own standalone Aurora / Arrow archive
+    let mut links_to_spawn: Vec<SubgridArchiveLink> = Vec::with_capacity(comp.subgrids.len());
+    let mut ties_to_spawn: Vec<(SubgridTieMeta, PiBranch)> = Vec::new();
+    for att in &mut comp.subgrids {
+        let sid = att.subgrid.id;
+        let rel_unix = format!("subgrids/subgrid_{sid}.{child_ext}");
+        let child_path = parent_dir.join(&rel_unix);
+        save_v2_composite_generic::<A>(&mut att.subgrid, open_ties, &child_path, child_ext)?;
+
+        links_to_spawn.push(SubgridArchiveLink {
+            subgrid_id: sid,
+            path: rel_unix,
+        });
+        for tie in &att.tie_branches {
+            ties_to_spawn.push((
+                SubgridTieMeta {
+                    subgrid_id: sid,
+                    tie_id: tie.id,
+                    parent_bus: tie.parent_bus,
+                    child_bus: tie.child_bus,
+                    in_service: !open_set.contains(&tie.id),
+                },
+                tie.branch,
+            ));
+        }
+    }
+
+    // 2. Temporarily attach compositional link & tie archetypes onto parent World, archive, and clean up!
+    if comp.id != 0 || !comp.subgrids.is_empty() {
+        temp_entities.push(
+            comp.case_world
+                .spawn(CompositeRootMeta { root_id: comp.id })
+                .id(),
+        );
+    }
+    for link in links_to_spawn {
+        temp_entities.push(comp.case_world.spawn(link).id());
+    }
+    for (meta, br) in ties_to_spawn {
+        temp_entities.push(comp.case_world.spawn((meta, br)).id());
+    }
+
+    let reg = build_v2_case_registry();
+    let save_res = A::create(&comp.case_world, &reg)
+        .map_err(|e| format!("v2 composite archive create failed: {e}"))
+        .and_then(|arc| {
+            arc.save_to(root_path).map_err(|e| {
+                format!(
+                    "v2 composite archive save({}) failed: {e}",
+                    root_path.display()
+                )
+            })
+        });
+
+    for ent in temp_entities {
+        let _ = comp.case_world.despawn(ent);
+    }
+    save_res
+}
+
+fn load_v2_composite_generic<A: Archive>(
+    root_path: &Path,
+    open_ties_out: &mut Vec<u64>,
+) -> Result<CompositeCase, String> {
+    let parent_dir = root_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let reg = build_v2_case_registry();
+    let archive = A::load_from(root_path).map_err(|e| {
+        format!(
+            "v2 composite archive load({}) failed: {e}",
+            root_path.display()
+        )
+    })?;
+    let mut world = apply_archive_fresh(&archive, &reg)?;
+    let root_meta_ents: Vec<(Entity, u64)> = {
+        let mut q = world.query::<(Entity, &CompositeRootMeta)>();
+        q.iter(&world).map(|(e, m)| (e, m.root_id)).collect()
+    };
+    let root_id = root_meta_ents.first().map_or(0, |(_, id)| *id);
+    for (e, _) in root_meta_ents {
+        let _ = world.despawn(e);
+    }
+
+    // Extract & despawn compositional SubgridArchiveLink entities
+    let mut links: Vec<(Entity, SubgridArchiveLink)> = {
+        let mut q = world.query::<(Entity, &SubgridArchiveLink)>();
+        q.iter(&world).map(|(e, l)| (e, l.clone())).collect()
+    };
+    links.sort_by_key(|(_, l)| l.subgrid_id);
+    for (e, _) in &links {
+        let _ = world.despawn(*e);
+    }
+
+    // Extract & despawn compositional (SubgridTieMeta, PiBranch) entities
+    let mut ties_by_sub: HashMap<u64, Vec<TieBranchCase>> = HashMap::new();
+    let tie_ents: Vec<(Entity, SubgridTieMeta, PiBranch)> = {
+        let mut q = world.query::<(Entity, &SubgridTieMeta, &PiBranch)>();
+        q.iter(&world).map(|(e, m, b)| (e, *m, *b)).collect()
+    };
+    for (e, m, br) in tie_ents {
+        let _ = world.despawn(e);
+        if !m.in_service {
+            open_ties_out.push(m.tie_id);
+        }
+        ties_by_sub
+            .entry(m.subgrid_id)
+            .or_default()
+            .push(TieBranchCase {
+                id: m.tie_id,
+                parent_bus: m.parent_bus,
+                child_bus: m.child_bus,
+                branch: br,
+            });
+    }
+    for list in ties_by_sub.values_mut() {
+        list.sort_by_key(|t| t.id);
+    }
+
+    let mut subgrids = Vec::with_capacity(links.len());
+    for (_, link) in links {
+        let child_path = parent_dir.join(&link.path);
+        let mut child = load_v2_composite_generic::<A>(&child_path, open_ties_out)?;
+        child.id = link.subgrid_id;
+        let tie_branches = ties_by_sub.remove(&link.subgrid_id).unwrap_or_default();
+        subgrids.push(SubgridAttachment {
+            subgrid: child,
+            tie_branches,
+            cross_q_controls: Vec::new(),
+            active_interchanges: Vec::new(),
+        });
+    }
+
+    Ok(CompositeCase {
+        id: root_id,
+        case_world: world,
+        subgrids,
+    })
+}
+
+/// Save a recursive [`CompositeCase`] directly as compositional **Aurora Format** (`.toml` + CSV
+/// archetype tables, with child subgrids stored as standalone Aurora files under `subgrids/`).
+pub fn save_v2_composite_aurora(
+    comp: &mut CompositeCase,
+    open_ties: &[u64],
+    root_path: impl AsRef<Path>,
+) -> Result<(), String> {
+    save_v2_composite_generic::<AuroraWorldManifest>(comp, open_ties, root_path.as_ref(), "toml")
+}
+
+/// Load a recursive [`CompositeCase`] + initial open tie IDs from compositional **Aurora Format** (`.toml`).
+pub fn load_v2_composite_aurora(
+    root_path: impl AsRef<Path>,
+) -> Result<(CompositeCase, Vec<u64>), String> {
+    let mut open_ties = Vec::new();
+    let comp =
+        load_v2_composite_generic::<AuroraWorldManifest>(root_path.as_ref(), &mut open_ties)?;
+    open_ties.sort_unstable();
+    Ok((comp, open_ties))
+}
+
+/// Save a recursive [`CompositeCase`] as Apache Arrow / Parquet `.zip` archives (`WorldArrowSnapshot`).
+#[cfg(feature = "arrow")]
+pub fn save_v2_composite_arrow_zip(
+    comp: &mut CompositeCase,
+    open_ties: &[u64],
+    root_path: impl AsRef<Path>,
+) -> Result<(), String> {
+    save_v2_composite_generic::<WorldArrowSnapshot>(comp, open_ties, root_path.as_ref(), "zip")
+}
+
+/// Load a recursive [`CompositeCase`] + initial open tie IDs from Apache Arrow / Parquet `.zip` archives.
+#[cfg(feature = "arrow")]
+pub fn load_v2_composite_arrow_zip(
+    root_path: impl AsRef<Path>,
+) -> Result<(CompositeCase, Vec<u64>), String> {
+    let mut open_ties = Vec::new();
+    let comp = load_v2_composite_generic::<WorldArrowSnapshot>(root_path.as_ref(), &mut open_ties)?;
+    open_ties.sort_unstable();
+    Ok((comp, open_ties))
 }
 
 impl SimState {

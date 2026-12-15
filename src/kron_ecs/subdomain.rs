@@ -2199,10 +2199,22 @@ fn frozen_subdomain_eval_system<S: Solve + Default + Send + Sync + 'static>(
             let r = tie.slot;
             let mut dp = 0.0;
             let mut dq = 0.0;
-            for q_idx in 0..b {
+            let mut dj_same_bus = [[0.0; 2]; 2];
+            for tie_q in &ties.ties {
+                if !tie_q.in_service {
+                    continue;
+                }
+                let q_idx = tie_q.slot;
                 let blk = eq.dj_ref[r * b + q_idx];
                 dp += blk[0][0] * dx[q_idx][0] + blk[0][1] * dx[q_idx][1];
                 dq += blk[1][0] * dx[q_idx][0] + blk[1][1] * dx[q_idx][1];
+                // Collapse parallel ties landing on the SAME parent bus into Channel A (zero fill-in!)
+                if tie_q.parent_perm == tie.parent_perm {
+                    dj_same_bus[0][0] += blk[0][0];
+                    dj_same_bus[0][1] += blk[0][1];
+                    dj_same_bus[1][0] += blk[1][0];
+                    dj_same_bus[1][1] += blk[1][1];
+                }
             }
             let s_r = eq.s_ref[r] + Complex64::new(dp, dq);
             condensed.s_parent[r] = s_r;
@@ -2210,7 +2222,7 @@ fn frozen_subdomain_eval_system<S: Solve + Default + Send + Sync + 'static>(
             ports.accumulate(PortStampEntry {
                 host_perm_s: tie.parent_perm,
                 s_port: s_r,
-                dj: eq.dj_ref[r * b + r],
+                dj: dj_same_bus,
                 ..Default::default()
             });
         }
@@ -2267,10 +2279,21 @@ fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
                 continue;
             }
             let r = tie.slot;
+            let mut dj_same_bus = [[0.0; 2]; 2];
+            for tie_q in &ties.ties {
+                if !tie_q.in_service || tie_q.parent_perm != tie.parent_perm {
+                    continue;
+                }
+                let blk = condensed.dj_ties[r * b + tie_q.slot];
+                dj_same_bus[0][0] += blk[0][0];
+                dj_same_bus[0][1] += blk[0][1];
+                dj_same_bus[1][0] += blk[1][0];
+                dj_same_bus[1][1] += blk[1][1];
+            }
             ports.accumulate(PortStampEntry {
                 host_perm_s: tie.parent_perm,
                 s_port: condensed.s_parent[r],
-                dj: condensed.dj_ties[r * b + r],
+                dj: dj_same_bus,
                 ..Default::default()
             });
         }
@@ -2314,7 +2337,8 @@ fn subdomain_emit_tie_borders_system<S: Solve + Default + Send + Sync + 'static>
                         continue;
                     }
                     let r_idx = tie_r.slot;
-                    if r_idx == q_idx {
+                    // Same-parent-bus parallel ties are already collapsed into Channel A above!
+                    if r_idx == q_idx || tie_r.parent_perm == q_bus {
                         continue;
                     }
                     let p_bus = tie_r.parent_perm;
