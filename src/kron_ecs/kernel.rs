@@ -90,6 +90,13 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
         n_state: usize,
         rhs_and_out: &mut [f64],
     ) -> Result<(), String> {
+        if n_state == 0 {
+            if !self.symbolic_ready {
+                self.symbolic_ready = true;
+                self.symbolic_builds += 1;
+            }
+            return Ok(());
+        }
         let t_fac = Instant::now();
         self.solver
             .solve(
@@ -128,7 +135,7 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
         nrhs: usize,
         strip_width: usize,
     ) -> Result<(), String> {
-        if nrhs == 0 {
+        if nrhs == 0 || n_state == 0 {
             return Ok(());
         }
         let t_res = Instant::now();
@@ -216,6 +223,20 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
                 self.timings.schur += t_sch.elapsed();
                 return Ok((du.iter().copied().collect(), used_fallback));
             }
+        }
+
+        // 0-DOF fixed-voltage host (`n_state == 0`): solve pure `C * du = rhs_u` directly.
+        if n_state == 0 {
+            let t_sch = Instant::now();
+            let schur_rhs = DVector::from_column_slice(rhs_u);
+            let Some((du, used_fallback)) =
+                solve_dense_schur(&c_mat, &schur_rhs, opts.schur_damping)
+            else {
+                self.timings.schur += t_sch.elapsed();
+                return Err("BorderTable dense Schur complement solve failed (n_state=0)".into());
+            };
+            self.timings.schur += t_sch.elapsed();
+            return Ok((du.iter().copied().collect(), used_fallback));
         }
 
         // General blocked multi-RHS Schur fallback (exact for all n_state and k >= 1).
@@ -323,35 +344,39 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
 
         // Factor the k x k dense Schur complement S = C - W J_host^{-1} U once for all `n_cols`.
         let ports = border.ports();
-        let needed_z = n_state * k;
-        if self.schur_z_buf.len() < needed_z {
-            self.schur_z_buf.resize(needed_z, 0.0);
-        }
-        self.schur_z_buf[..needed_z].fill(0.0);
-        for (j, port) in ports.iter().enumerate() {
-            let off = j * n_state;
-            for &(row, val) in &port.u_col {
-                self.schur_z_buf[off + row] += val;
-            }
-        }
-        let t_res = Instant::now();
-        for chunk in self.schur_z_buf[..needed_z].chunks_mut(n_state * strip.max(1)) {
-            self.solver
-                .resolve_multi(chunk, chunk.len() / n_state)
-                .map_err(|e| format!("multi-RHS bordered U resolve failed: {e}"))?;
-        }
-        self.timings.resolve += t_res.elapsed();
-        self.resolves += k;
-
         let mut s_mat = DMatrix::<f64>::zeros(k, k);
         for (i, port) in ports.iter().enumerate() {
             for &(c, val) in &port.c_row {
                 s_mat[(i, c)] += val;
             }
-            for j in 0..k {
-                let z_col = &self.schur_z_buf[j * n_state..(j + 1) * n_state];
-                let w_dot_z: f64 = port.w_row.iter().map(|&(col, val)| val * z_col[col]).sum();
-                s_mat[(i, j)] -= w_dot_z;
+        }
+        if n_state > 0 {
+            let needed_z = n_state * k;
+            if self.schur_z_buf.len() < needed_z {
+                self.schur_z_buf.resize(needed_z, 0.0);
+            }
+            self.schur_z_buf[..needed_z].fill(0.0);
+            for (j, port) in ports.iter().enumerate() {
+                let off = j * n_state;
+                for &(row, val) in &port.u_col {
+                    self.schur_z_buf[off + row] += val;
+                }
+            }
+            let t_res = Instant::now();
+            for chunk in self.schur_z_buf[..needed_z].chunks_mut(n_state * strip.max(1)) {
+                self.solver
+                    .resolve_multi(chunk, chunk.len() / n_state)
+                    .map_err(|e| format!("multi-RHS bordered U resolve failed: {e}"))?;
+            }
+            self.timings.resolve += t_res.elapsed();
+            self.resolves += k;
+
+            for (i, port) in ports.iter().enumerate() {
+                for j in 0..k {
+                    let z_col = &self.schur_z_buf[j * n_state..(j + 1) * n_state];
+                    let w_dot_z: f64 = port.w_row.iter().map(|&(col, val)| val * z_col[col]).sum();
+                    s_mat[(i, j)] -= w_dot_z;
+                }
             }
         }
 
@@ -360,7 +385,11 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
             let x_col = rhs_0.col_mut(col_idx);
             let u_col = rhs_u.col_mut(col_idx);
             for (i, port) in ports.iter().enumerate() {
-                let w_dot_x: f64 = port.w_row.iter().map(|&(c, val)| val * x_col[c]).sum();
+                let w_dot_x: f64 = if n_state > 0 {
+                    port.w_row.iter().map(|&(c, val)| val * x_col[c]).sum()
+                } else {
+                    0.0
+                };
                 schur_rhs[i] = u_col[i] - w_dot_x;
             }
             let Some((du_sol, _)) = solve_dense_schur(&s_mat, &schur_rhs, opts.schur_damping)
@@ -368,14 +397,16 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
                 return Err(format!("multi-RHS dense Schur solve failed (k={k})"));
             };
             u_col.copy_from_slice(du_sol.as_slice());
-            for j in 0..k {
-                let du_j = du_sol[j];
-                if du_j == 0.0 {
-                    continue;
-                }
-                let z_col = &self.schur_z_buf[j * n_state..(j + 1) * n_state];
-                for r in 0..n_state {
-                    x_col[r] -= du_j * z_col[r];
+            if n_state > 0 {
+                for j in 0..k {
+                    let du_j = du_sol[j];
+                    if du_j == 0.0 {
+                        continue;
+                    }
+                    let z_col = &self.schur_z_buf[j * n_state..(j + 1) * n_state];
+                    for r in 0..n_state {
+                        x_col[r] -= du_j * z_col[r];
+                    }
                 }
             }
         }
@@ -462,6 +493,9 @@ pub(crate) fn assemble_host_jacobian_into(
     block: JacobianBlock<'_>,
     j_values: &mut [f64],
 ) {
+    if grid.n_state() == 0 {
+        return;
+    }
     let npq = grid.npq;
     let npv = grid.npv;
     let n_active = npq + npv;

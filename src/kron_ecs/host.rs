@@ -69,10 +69,8 @@ impl HostGrid {
             return Err("HostGrid: empty network (0 buses)".into());
         }
         let n_active = mat.npq + mat.npv;
-        if n_active >= n_host || (mat.npv + 2 * mat.npq) == 0 {
-            return Err(
-                "HostGrid: invalid bus partition (missing slack or empty active set)".into(),
-            );
+        if n_active >= n_host {
+            return Err("HostGrid: invalid bus partition (missing slack bus)".into());
         }
 
         let mirror = mirror_positions(&mat.y_bus);

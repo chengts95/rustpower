@@ -598,3 +598,232 @@ fn v2_monte_carlo_state_branching_zero_recompile_symbolic_reuse() {
     );
     let _ = DVector::<Complex64>::zeros(0);
 }
+
+#[test]
+fn v2_smib_zero_dof_slack_host_with_gsu_plant_pv_and_vsc() {
+    use rustpower::io::v2::*;
+
+    let opts = HostSolveOptions {
+        tol: 1e-12,
+        max_iter: 40,
+        ..Default::default()
+    };
+
+    // 1. Classic 2-bus SMIB (1 Slack + 1 PV, 0 PQ): lossless line x = 0.1 pu, V0=1.0, V1=1.05, P1=0.8 pu
+    //    Analytical exact solution: theta1 = asin(0.8 * 0.1 / (1.0 * 1.05))
+    let smib_pv = V2CaseFile {
+        schema_version: 2,
+        name: "SMIB_1Slack_1PV".into(),
+        sbase_mva: 100.0,
+        f_hz: 50.0,
+        buses: vec![
+            BusFileRecord {
+                id: 0,
+                vn_kv: 230.0,
+                in_service: true,
+                dynamic: false,
+                pin_va_rad: Some(0.0),
+                pin_vm_pu: Some(1.0),
+                q_min_pu: None,
+                q_max_pu: None,
+                enforce_q_limits: false,
+                v_init_vm_pu: 1.0,
+                v_init_va_rad: 0.0,
+                zone: None,
+                feeder_id: None,
+                x_geo: None,
+                y_geo: None,
+            },
+            BusFileRecord {
+                id: 1,
+                vn_kv: 230.0,
+                in_service: true,
+                dynamic: true,
+                pin_va_rad: None,
+                pin_vm_pu: Some(1.05),
+                q_min_pu: Some(-5.0),
+                q_max_pu: Some(5.0),
+                enforce_q_limits: true,
+                v_init_vm_pu: 1.05,
+                v_init_va_rad: 0.0,
+                zone: None,
+                feeder_id: None,
+                x_geo: None,
+                y_geo: None,
+            },
+        ],
+        pi_branches: vec![PiBranchFileRecord {
+            id: 10,
+            from_bus: 0,
+            to_bus: 1,
+            in_service: true,
+            branch: PiBranch::symmetric(0.0, 0.1, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0),
+        }],
+        injections: vec![InjectionFileRecord {
+            id: 20,
+            bus: 1,
+            in_service: true,
+            p_mw: 80.0,
+            q_mvar: 0.0,
+            kind: None,
+        }],
+        ..Default::default()
+    };
+    let mut w_pv = import_v2_case(&smib_pv).unwrap();
+    let mut h_pv =
+        KronHostBuilder::<DefaultSolver>::from_v2_case(&mut w_pv, SubstructurePolicy::DualKron)
+            .unwrap()
+            .build();
+    let (_, r_pv) = h_pv.step(&SimState::default(), &opts).unwrap();
+    assert!(r_pv.diagnostics.converged);
+    let v1_exact = Complex64::from_polar(1.05, (0.8 * 0.1 / (1.0 * 1.05_f64)).asin());
+    let err_pv = (r_pv.bus_voltage(1).unwrap() - v1_exact).norm();
+    assert!(err_pv < 1e-12, "SMIB 1-Slack+1-PV err = {err_pv:.3e}");
+
+    // 2. 0-DOF Slack Host (`n_host = 1, n_state = 0`) driving a condensed `GsuPlant` (both unsaturated & Q-limited!)
+    //    Verified against `SubstructurePolicy::FlattenAll` (`n_host = 2, n_state = 1`) to < 1e-12!
+    for &(q_max_pu, expect_saturated) in &[(5.0_f64, false), (0.20_f64, true)] {
+        let gsu = GsuPlant {
+            in_service: true,
+            branch: GsuBranch::from_series_pu(0.01, 0.10, 0.0, 1.0, 0.0, 200.0),
+            p_spec_pu: 0.80,
+            q_fixed_pu: 0.0,
+            v_set_pu: 1.05,
+            q_min_pu: -5.0,
+            q_max_pu,
+            enforce_limits: true,
+        };
+        let smib_gsu = V2CaseFile {
+            schema_version: 2,
+            name: "SMIB_ZeroDofSlack_GsuPlant".into(),
+            sbase_mva: 100.0,
+            f_hz: 50.0,
+            buses: vec![BusFileRecord {
+                id: 0,
+                vn_kv: 230.0,
+                in_service: true,
+                dynamic: false,
+                pin_va_rad: Some(0.0),
+                pin_vm_pu: Some(1.0),
+                q_min_pu: None,
+                q_max_pu: None,
+                enforce_q_limits: false,
+                v_init_vm_pu: 1.0,
+                v_init_va_rad: 0.0,
+                zone: None,
+                feeder_id: None,
+                x_geo: None,
+                y_geo: None,
+            }],
+            gsu_plants: vec![GsuPlantFileRecord {
+                id: 5001,
+                poi_bus: 0,
+                plant: gsu,
+            }],
+            ..Default::default()
+        };
+
+        let mut w_kron = import_v2_case(&smib_gsu).unwrap();
+        let mut h_kron = KronHostBuilder::<DefaultSolver>::from_v2_case(
+            &mut w_kron,
+            SubstructurePolicy::DualKron,
+        )
+        .unwrap()
+        .build();
+        let (_, r_kron) = h_kron.step(&SimState::default(), &opts).unwrap();
+        assert_eq!(h_kron.grid().n_host, 1);
+        assert_eq!(h_kron.grid().n_state(), 0);
+        assert!(r_kron.diagnostics.converged);
+        assert_eq!(r_kron.substructure_ports.len(), 1);
+        assert_eq!(
+            r_kron.substructure_summaries[0].saturated_units == 1,
+            expect_saturated
+        );
+
+        let mut w_flat = import_v2_case(&smib_gsu).unwrap();
+        let mut h_flat = KronHostBuilder::<DefaultSolver>::from_v2_case(
+            &mut w_flat,
+            SubstructurePolicy::FlattenAll,
+        )
+        .unwrap()
+        .build();
+        let (_, r_flat) = h_flat.step(&SimState::default(), &opts).unwrap();
+        assert_eq!(h_flat.grid().n_host, 2);
+        assert!(r_flat.diagnostics.converged);
+
+        // Compare internal generator voltage & POI power injection between 0-DOF DualKron and FlattenAll!
+        let v_g_kron = {
+            let mut q = h_kron.world_mut().query::<&TerminalUnitState>();
+            q.iter(h_kron.world()).next().unwrap().v_g
+        };
+        let perm_g_flat = h_flat.grid().orig_to_host_perm[1];
+        let v_g_flat = h_flat.state().v[perm_g_flat];
+        let dv_g = (v_g_kron - v_g_flat).norm();
+        assert!(
+            dv_g < 1e-11,
+            "0-DOF Slack + GsuPlant (q_max={q_max_pu}) DualKron vs FlattenAll err = {dv_g:.3e}"
+        );
+        let port = r_kron.substructure_ports[0];
+        let s_slack_flat = r_flat.buses[0].s_net_pu * 100.0;
+        assert!(
+            (port.p_mw + s_slack_flat.re).abs() < 1e-9,
+            "POI P mismatch: port={} vs -slack={}",
+            port.p_mw,
+            -s_slack_flat.re
+        );
+        assert!(
+            (port.q_mvar + s_slack_flat.im).abs() < 1e-9,
+            "POI Q mismatch: port={} vs -slack={}",
+            port.q_mvar,
+            -s_slack_flat.im
+        );
+    }
+
+    // 3. 0-DOF Slack Host (`n_host = 1, n_state = 0`) driving a 1-port VSC converter!
+    let smib_vsc = V2CaseFile {
+        schema_version: 2,
+        name: "SMIB_ZeroDofSlack_Vsc".into(),
+        sbase_mva: 100.0,
+        f_hz: 50.0,
+        buses: vec![BusFileRecord {
+            id: 0,
+            vn_kv: 230.0,
+            in_service: true,
+            dynamic: false,
+            pin_va_rad: Some(0.0),
+            pin_vm_pu: Some(1.0),
+            q_min_pu: None,
+            q_max_pu: None,
+            enforce_q_limits: false,
+            v_init_vm_pu: 1.0,
+            v_init_va_rad: 0.0,
+            zone: None,
+            feeder_id: None,
+            x_geo: None,
+            y_geo: None,
+        }],
+        vscs: vec![VscFileRecord {
+            id: 6001,
+            bus: 0,
+            converter: VscConverter::new(0.005, 0.08),
+            control: VscControl {
+                active: VscActiveControl::AcPower { p_inj_pu: 0.50 },
+                reactive: VscReactiveControl::ReactivePower { q_inj_pu: 0.15 },
+            },
+            valve_limits: None,
+            dc_envelope: None,
+        }],
+        ..Default::default()
+    };
+    let mut w_vsc = import_v2_case(&smib_vsc).unwrap();
+    let mut h_vsc =
+        KronHostBuilder::<DefaultSolver>::from_v2_case(&mut w_vsc, SubstructurePolicy::DualKron)
+            .unwrap()
+            .build();
+    let (_, r_vsc) = h_vsc.step(&SimState::default(), &opts).unwrap();
+    assert_eq!(h_vsc.grid().n_state(), 0);
+    assert!(r_vsc.diagnostics.converged);
+    assert_eq!(r_vsc.vscs.len(), 1);
+    assert!((r_vsc.vscs[0].p_ac_mw - 50.0).abs() < 1e-8);
+    assert!((r_vsc.vscs[0].q_ac_mvar - 15.0).abs() < 1e-8);
+}

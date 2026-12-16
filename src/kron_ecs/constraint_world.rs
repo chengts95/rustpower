@@ -1137,13 +1137,10 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
             .iter()
             .any(|&b| (b & DofOwnershipTable::ANGLE_REF) != 0)
     });
-    if !global_dynamic_mode
-        && ((n_active >= n_host && !any_gfm && !any_external_angle_ref) || (npv + 2 * npq) == 0)
-    {
-        world.resource_mut::<HostState>().last_error = Some(
-            "ConstraintCompileError: compiled matrix has empty active set or zero angle reference"
-                .into(),
-        );
+    let has_angle_ref = n_active < n_host || any_gfm || any_external_angle_ref;
+    if !global_dynamic_mode && !has_angle_ref {
+        world.resource_mut::<HostState>().last_error =
+            Some("ConstraintCompileError: compiled matrix has zero angle reference".into());
         return;
     }
 
