@@ -12,6 +12,7 @@
 pub mod constraint_world;
 pub mod contract;
 pub mod cpf_adapter;
+pub mod dc_init;
 pub mod extract;
 pub mod global;
 pub mod global_native;
@@ -35,6 +36,7 @@ mod tests;
 pub use constraint_world::*;
 pub use contract::*;
 pub use cpf_adapter::*;
+pub use dc_init::*;
 pub use extract::*;
 pub use global::*;
 pub use global_native::*;

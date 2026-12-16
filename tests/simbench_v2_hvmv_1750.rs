@@ -503,3 +503,133 @@ fn simbench_hvmv_1750_aurora_flat_vs_1hv15mv_composite_parity_and_timings() {
         "Tier 1 frozen accuracy too loose: {max_mv2_err:.3e}"
     );
 }
+
+#[test]
+fn simbench_hvmv_1750_pure_flat_zero_deg_dc_cold_start_and_zero_slack() {
+    use rustpower::prelude::ecs::elements::{TargetBus, VBusPu};
+
+    let dir = case_dir();
+    ensure_aurora_archives(&dir);
+    let pp_refs: HashMap<String, HashMap<String, PpBusRef>> =
+        load_v2_json(dir.join("pp_reference.json")).unwrap();
+
+    let opts_dc = HostSolveOptions {
+        tol: 1e-11,
+        max_iter: 40,
+        init_with_dc: true,
+        ..Default::default()
+    };
+
+    // Helper: wipe EVERY bus initial voltage in a Case World to pure flat `1.0∠0°` (destroying -150° hints!)
+    let wipe_to_flat_zero = |w: &mut bevy_ecs::world::World| {
+        let mut q = w.query::<(&mut VBusPu, Option<&PinVm>, Option<&PinVa>)>();
+        for (mut vpu, pvm, pva) in q.iter_mut(w) {
+            let vm = pvm.map_or(1.0, |v| v.target_vm_pu);
+            let va = pva.map_or(0.0, |v| v.target_va_rad);
+            vpu.0 = Complex64::from_polar(vm, va);
+        }
+    };
+
+    // 1. Flat 1,750-bus wiped to 1.0∠0° (Pandapower `init="flat"` DIVERGES here!)
+    let mut w_flat = load_v2_case_toml(dir.join("flat_1750.toml")).unwrap();
+    wipe_to_flat_zero(&mut w_flat);
+    let mut h_flat =
+        KronHostBuilder::<DefaultSolver>::from_v2_case(&mut w_flat, SubstructurePolicy::DualKron)
+            .unwrap()
+            .build();
+    let (_, r_flat) = h_flat.step(&SimState::default(), &opts_dc).unwrap();
+    assert!(r_flat.diagnostics.converged);
+    let err_flat = max_diff_against_pp(
+        &collect_recursive_voltages(&r_flat),
+        &pp_refs["base_static"],
+    );
+    println!(
+        "\n=== [v2 Pure-Matrix Recursive DCPF Cold-Start from 1.0∠0° on 1,750-Bus SimBench] ==="
+    );
+    println!(
+        "  [1] Flat 1,750 (wiped to 1.0∠0°, 30 x 150° Yd5): converged in {} iters | max|dV| vs pp.runpp = {err_flat:.3e}",
+        r_flat.diagnostics.iterations
+    );
+    assert!(err_flat < 1e-10, "Flat DC cold-start err = {err_flat:.3e}");
+
+    // 2. 1+15 Composite 1,750-bus wiped to 1.0∠0° across ALL 16 Worlds!
+    let (mut comp, _) =
+        load_v2_composite_aurora(dir.join("composite").join("hv_root.toml")).unwrap();
+    wipe_to_flat_zero(&mut comp.case_world);
+    for att in &mut comp.subgrids {
+        wipe_to_flat_zero(&mut att.subgrid.case_world);
+    }
+    let (b_comp, _) = KronHostBuilder::<DefaultSolver>::from_composite_case(
+        &mut comp,
+        SubstructurePolicy::DualKron,
+    )
+    .unwrap();
+    let mut h_comp = b_comp.build();
+    let (_, r_comp) = h_comp.step(&SimState::default(), &opts_dc).unwrap();
+    assert!(r_comp.diagnostics.converged);
+    assert_eq!(r_comp.diagnostics.k_max, 0);
+    let err_comp = max_diff_against_pp(
+        &collect_recursive_voltages(&r_comp),
+        &pp_refs["base_static"],
+    );
+    println!(
+        "  [2] 1+15 Composite (all 16 worlds wiped to 1.0∠0°): converged in {} iters | max|dV| vs pp.runpp = {err_comp:.3e} | HV k_max=0",
+        r_comp.diagnostics.iterations
+    );
+    assert!(
+        err_comp < 1e-10,
+        "Composite DC cold-start err = {err_comp:.3e}"
+    );
+
+    // 3. 0-Slack 3-Droop-Reference 1+15 Composite (ZERO rigid Slacks in all 1,750 buses!), wiped to 1.0∠0°!
+    let (mut comp_0s, _) =
+        load_v2_composite_aurora(dir.join("composite").join("hv_root.toml")).unwrap();
+    // Strip ALL 3 rigid Slacks on EHV buses (0, 2, 4) and replace with 3 physical GfmAngle droop VSCs!
+    let slack_specs: Vec<(bevy_ecs::entity::Entity, i64, f64, f64)> = {
+        let mut q = comp_0s
+            .case_world
+            .query::<(bevy_ecs::entity::Entity, &BusID, &PinVa, &PinVm)>();
+        q.iter(&comp_0s.case_world)
+            .map(|(e, bid, va, vm)| (e, bid.0, vm.target_vm_pu, va.target_va_rad))
+            .collect()
+    };
+    assert_eq!(slack_specs.len(), 3);
+    for (idx, (ent, bid, vm_set, va_ref)) in slack_specs.into_iter().enumerate() {
+        comp_0s
+            .case_world
+            .entity_mut(ent)
+            .remove::<(PinVa, LocalActiveSlack, PinVm, LocalReactiveCtrl)>();
+        comp_0s.case_world.spawn((
+            ElementId(9900 + idx as u64),
+            TargetBus(bid),
+            VscConverter::new(0.0005, 0.01),
+            VscControl {
+                active: VscActiveControl::GfmAngle {
+                    p_ref_pu: 0.0,
+                    k_droop_rad_per_pu: 0.005,
+                    delta_ref_rad: va_ref,
+                },
+                reactive: VscReactiveControl::PccVoltage { v_set_pu: vm_set },
+            },
+        ));
+    }
+    wipe_to_flat_zero(&mut comp_0s.case_world);
+    for att in &mut comp_0s.subgrids {
+        wipe_to_flat_zero(&mut att.subgrid.case_world);
+    }
+    let (b_0s, _) = KronHostBuilder::<DefaultSolver>::from_composite_case(
+        &mut comp_0s,
+        SubstructurePolicy::DualKron,
+    )
+    .unwrap();
+    let mut h_0s = b_0s.build();
+    let (_, r_0s) = h_0s.step(&SimState::default(), &opts_dc).unwrap();
+    assert!(r_0s.diagnostics.converged);
+    assert_eq!(h_0s.grid().n_static_slack, 0);
+    assert_eq!(r_0s.vscs.len(), 3);
+    let p_tot_mw: f64 = r_0s.vscs.iter().map(|v| v.p_ac_mw).sum();
+    println!(
+        "  [3] 0-Slack 3-Droop-Ref 1+15 Composite (wiped to 1.0∠0°): converged in {} iters | n_static_slack=0 | 3 EHV droop VSCs P_tot={p_tot_mw:+.2} MW",
+        r_0s.diagnostics.iterations
+    );
+}

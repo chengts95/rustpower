@@ -403,6 +403,11 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         if opts.reset_voltages_before_solve {
             self.world.run_schedule(SolverReset);
         }
+        if opts.init_with_dc
+            && let Err(err) = self.dc_initialize()
+        {
+            return self.build_early_error_report(started, err);
+        }
 
         let mut converged = false;
         let mut iterations = 0usize;

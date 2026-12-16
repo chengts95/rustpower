@@ -1696,6 +1696,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             // `SetBusInitVoltage` already populated `grid.v_init`, so reset_voltages_before_solve
             // copies the warm-start voltages directly into `HostState.v` cleanly!
             solve_opts.reset_voltages_before_solve = true;
+            solve_opts.init_with_dc = false;
         }
         let report = self.solve(&solve_opts);
         if !report.converged {

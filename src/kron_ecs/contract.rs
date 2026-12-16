@@ -890,6 +890,10 @@ pub struct HostSolveOptions {
     pub schur_damping: f64,
     pub strip_width_override: Option<usize>,
     pub reset_voltages_before_solve: bool,
+    /// When `true`, run pure-matrix recursive DC power-flow initialization (`KronHost::dc_initialize`)
+    /// after resetting voltages before Newton iterations (handles 150-deg Yd5 phase shifters and
+    /// 0-Slack droop references cleanly from a flat `1.0∠0°` cold start).
+    pub init_with_dc: bool,
 }
 
 impl Default for HostSolveOptions {
@@ -901,6 +905,7 @@ impl Default for HostSolveOptions {
             schur_damping: 1e-10,
             strip_width_override: None,
             reset_voltages_before_solve: true,
+            init_with_dc: false,
         }
     }
 }

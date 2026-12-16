@@ -401,6 +401,7 @@ impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
             schur_damping: options.schur_damping,
             strip_width_override: None,
             reset_voltages_before_solve: true,
+            init_with_dc: false,
         };
 
         let rep = host.solve(&solve_opts);
