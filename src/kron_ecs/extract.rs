@@ -423,6 +423,15 @@ impl ExtractedGridBundle {
         let npq = host_pq.len();
         let npv = host_pv.len();
         let n_host = npq + npv + host_slack.len();
+        if enable_plant_condensation && !host_slack.is_empty() && (npv + 2 * npq) == 0 {
+            // A valid source can have only PV leaves attached to its slack(s).
+            // Condensing every leaf then leaves no host Newton variables, but
+            // the terminal plants still have nontrivial P/Q/control equations.
+            // Keep the full augmented formulation rather than rejecting that
+            // source or accepting an empty host residual. Retrying without
+            // condensation terminates here once and preserves source validation.
+            return Self::from_world(world, remote_groups_override, v_init_override, false);
+        }
         if host_slack.is_empty() || (npv + 2 * npq) == 0 {
             return Err("invalid host bus partition (missing slack or empty active set)".into());
         }
