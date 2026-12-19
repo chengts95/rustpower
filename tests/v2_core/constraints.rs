@@ -1412,3 +1412,141 @@ fn subworld_disk_archive_roundtrip_manifest_msgpack_and_arrow() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn kron_pure_ecs_query_gatekeepers_halt_all_conflicts() {
+    let mut app = load_ieee39_app();
+    let opts = HostSolveOptions::default();
+
+    let build_pair =
+        |app: &mut bevy_app::App| -> (KronHost<DefaultSolver>, KronHost<DefaultSolver>) {
+            let (grid_s, cat_s) = HostGrid::from_world_unconstrained(app.world_mut()).unwrap();
+            let schur = KronHost::<DefaultSolver>::builder(grid_s, cat_s)
+                .add_plugin(SlackControlPlugin)
+                .build();
+            let (grid_g, cat_g) = HostGrid::from_world_unconstrained(app.world_mut()).unwrap();
+            let global = KronHost::<DefaultSolver>::builder(grid_g, cat_g)
+                .add_plugin(SlackControlPlugin)
+                .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+                .build();
+            (schur, global)
+        };
+
+    let assert_halted_with = |host: &mut KronHost<DefaultSolver>, expected_code: &str| {
+        let rep = host.solve(&opts);
+        assert!(
+            !rep.converged,
+            "expected halt with {expected_code}, but converged!"
+        );
+        assert_eq!(
+            rep.iterations, 0,
+            "validation gatekeeper must halt BEFORE iteration 0"
+        );
+        let msg = rep.error.expect("expected validation error message");
+        assert!(
+            msg.contains(expected_code),
+            "expected '{expected_code}' in '{msg}'"
+        );
+    };
+
+    // 1. PinVm / PinVa without actuator
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        let e5 = schur.bus_entity(5).unwrap();
+        schur
+            .world_mut()
+            .entity_mut(e5)
+            .insert(PinVm { target_vm_pu: 1.02 });
+        assert_halted_with(&mut schur, "UnactuatedPinVm");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        let e5 = schur.bus_entity(5).unwrap();
+        schur
+            .world_mut()
+            .entity_mut(e5)
+            .insert(PinVa { target_va_rad: 0.0 });
+        assert_halted_with(&mut schur, "UnactuatedPinVa");
+    }
+    // 2. Local actuator without Pin
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        let e5 = schur.bus_entity(5).unwrap();
+        schur
+            .world_mut()
+            .entity_mut(e5)
+            .insert(LocalActiveSlack::unlimited());
+        assert_halted_with(&mut schur, "UnpinnedLocalActuator");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        let e5 = schur.bus_entity(5).unwrap();
+        schur
+            .world_mut()
+            .entity_mut(e5)
+            .insert(LocalReactiveCtrl::unlimited());
+        assert_halted_with(&mut schur, "UnpinnedLocalActuator");
+    }
+    // 3. Ownership conflicts (active & reactive, including dual RVC on same target)
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        schur.pin_active_angle(15, 0.0);
+        schur.spawn_distributed_slack(30, &[(15, 0.5, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "ConflictingActiveOwnership");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        schur.pin_pq_voltage(14, 1.02);
+        schur.spawn_coordinated_rvc(15, 1.03, &[(14, 0.5, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "ConflictingReactiveOwnership");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        schur.spawn_coordinated_rvc(15, 1.03, &[(14, 1.0, 0.0, -5.0, 5.0)], false);
+        schur.spawn_coordinated_rvc(15, 1.04, &[(16, 1.0, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "ConflictingReactiveOwnership");
+    }
+    // 4. HardFixedP / HardFixedQ conflicts
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        schur.pin_active_angle(15, 0.0);
+        let e15 = schur.bus_entity(15).unwrap();
+        schur.world_mut().entity_mut(e15).insert(HardFixedP);
+        assert_halted_with(&mut schur, "HardFixedPConflict");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        let e31 = schur.bus_entity(31).unwrap();
+        schur.world_mut().entity_mut(e31).insert(HardFixedP);
+        schur.spawn_distributed_slack(30, &[(31, 1.0, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "HardFixedPConflict");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        schur.pin_pq_voltage(5, 1.02);
+        let e5 = schur.bus_entity(5).unwrap();
+        schur.world_mut().entity_mut(e5).insert(HardFixedQ);
+        assert_halted_with(&mut schur, "HardFixedQConflict");
+    }
+    {
+        let (mut schur, _) = build_pair(&mut app);
+        let e14 = schur.bus_entity(14).unwrap();
+        schur.world_mut().entity_mut(e14).insert(HardFixedQ);
+        schur.spawn_coordinated_rvc(15, 1.03, &[(14, 1.0, 0.0, -5.0, 5.0)], false);
+        assert_halted_with(&mut schur, "HardFixedQConflict");
+    }
+    // 5. Runtime ActivePowerExhausted across both Schur & Global
+    {
+        let (mut schur, mut global) = build_pair(&mut app);
+        for host in [&mut schur, &mut global] {
+            host.spawn_distributed_slack(30, &[(30, 1.0, 0.0, -0.1, 0.1)], true);
+            let rep = host.solve(&opts);
+            assert!(!rep.converged);
+            let msg = rep.error.expect("expected ActivePowerExhausted error");
+            assert!(
+                msg.contains("ActivePowerExhausted"),
+                "expected ActivePowerExhausted, got '{msg}'"
+            );
+        }
+    }
+}

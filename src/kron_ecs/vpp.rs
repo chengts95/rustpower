@@ -406,12 +406,6 @@ impl VppActiveInterchange {
         };
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn mode(&self) -> RemoteMode {
-        self.mode
-    }
-
     /// True when the interchange controller is actively regulating the interface/line limit.
     #[inline]
     pub fn is_regulating(&self) -> bool {
