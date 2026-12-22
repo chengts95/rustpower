@@ -73,8 +73,10 @@ pub fn solve_direction(m: &Mat<f64>, d: &VecD<f64>, tol: f64) -> Result<Directio
         .filter_map(|mut a| {
             a /= a.dot(d);
             let ma = m - d * (a.transpose() * &b);
-            let sv = ma.clone().svd(false, false).singular_values;
-            let rcond = sv.min() / sv.max();
+            // Exact 1-norm condition number of this tiny chart (order <= 8).
+            let inv = ma.clone().full_piv_lu().try_inverse()?;
+            let norm = |a: &Mat<f64>| a.abs().row_sum().max();
+            let rcond = (norm(&ma) * norm(&inv)).recip();
             let margin = (&ma + ma.transpose()).symmetric_eigen().eigenvalues.min();
             (rcond > tol && (a.dot(d) - 1.).abs() <= tol).then_some((a, ma, margin > tol, rcond))
         })
@@ -89,12 +91,17 @@ pub fn solve_direction(m: &Mat<f64>, d: &VecD<f64>, tol: f64) -> Result<Directio
         let rhs = VecD::from_iterator(active.len(), active.iter().map(|&i| d[i]));
         let Some(z) = aa.clone().lu().solve(&rhs) else {
             // A singular consistent support cannot certify an isolated direction.
-            if aa
-                .clone()
-                .svd(true, true)
-                .solve(&rhs, tol)
-                .is_ok_and(|x| (&aa * x - &rhs).amax() <= tol)
-            {
+            // Project onto the orthogonal complement of the column space.
+            let qr = aa.col_piv_qr();
+            let rank = qr
+                .r()
+                .diagonal()
+                .iter()
+                .take_while(|x| x.abs() > tol)
+                .count();
+            let mut y = rhs;
+            qr.q_tr_mul(&mut y);
+            if y.iter().skip(rank).all(|x| x.abs() <= tol) {
                 degenerate = true
             }
             continue;

@@ -47,12 +47,18 @@ impl ConstraintEvent {
 #[derive(Resource, Default, Clone)]
 pub struct EventTable {
     pub(crate) active: bool,
+    /// Keep the physical KKT reduction and recursive arc, omit event derivatives.
+    pub(crate) scalar_only: bool,
+    index: std::collections::HashMap<EventId, usize>,
     // Last free operating voltage. Frozen evaluations extend exactly its
     // affine droop segment, even across multiple breakpoints.
     pub(crate) anchors: std::collections::HashMap<Entity, f64>,
     pub(crate) local_ports: Vec<LocalPort>,
     pub events: Vec<ConstraintEvent>,
     pub kkt: f64,
+    /// One byte per physical projection, to distinguish a change of face
+    /// from a smooth sign reversal without forming any event ports.
+    pub(crate) faces: Vec<u8>,
     pub(crate) locate: Option<EventId>,
     pub(crate) tree: super::recursive::Tree,
     pub(crate) selected: Vec<(EventId, Option<usize>)>,
@@ -61,12 +67,14 @@ pub struct EventTable {
 }
 impl EventTable {
     pub fn get(&self, id: &EventId) -> Option<&ConstraintEvent> {
-        self.events.iter().find(|e| &e.id == id)
+        self.events.get(*self.index.get(id)?)
     }
     pub fn register(&mut self, mut event: ConstraintEvent) {
         if event.id.path == self.tree.path {
             event.bus += self.tree.offset;
         }
+        debug_assert!(!self.scalar_only);
+        self.index.insert(event.id.clone(), self.events.len());
         self.events.push(event)
     }
 }
@@ -217,13 +225,16 @@ pub(crate) fn publish_local(
                 other.coupling.push((e.id.clone(), -hp * dp - hq * dq));
             }
         }
+        t.index.insert(e.id.clone(), t.events.len());
         t.events.push(e);
     }
 }
 fn reset(mut t: ResMut<EventTable>) {
+    t.index.clear();
     t.events.clear();
     t.local_ports.clear();
     t.kkt = 0.;
+    t.faces.clear();
     t.eta.clear();
     t.tree.reset();
     t.recovery.clear()
@@ -254,13 +265,25 @@ pub(crate) fn install(app: &mut App) {
     app.add_systems(
         SolverSaveCheckpoint,
         |t: Res<EventTable>, mut ck: ResMut<EventCheckpoint>| {
-            ck.0.clone_from(&t);
+            if !t.scalar_only {
+                ck.0.clone_from(&t);
+            } else if !ck.0.scalar_only {
+                ck.0 = EventTable {
+                    scalar_only: true,
+                    ..Default::default()
+                };
+            }
         },
     );
     app.add_systems(
         SolverRollback,
         |mut t: ResMut<EventTable>, ck: Res<EventCheckpoint>| {
-            t.clone_from(&ck.0);
+            if ck.0.scalar_only {
+                // The next pre pass rebuilds the arc and scalar audit.
+                t.anchors.clear();
+            } else {
+                t.clone_from(&ck.0);
+            }
         },
     );
     app.add_systems(
@@ -340,6 +363,18 @@ struct BoxPort {
     hi: f64,
 }
 impl BoxPort {
+    fn audit(&self, t: &mut EventTable) {
+        let Self {
+            x, m, set, hi, lo, ..
+        } = *self;
+        // Independent gamma=1 median on the original actuator and sensor.
+        t.audit(if [x, m, set].iter().all(|v| v.is_finite()) {
+            (x - set).max(m - hi).min(m - lo)
+        } else {
+            f64::INFINITY
+        });
+        t.faces.push(self.branch as u8);
+    }
     fn emit(&self, t: &mut EventTable, mut stamp: impl FnMut(&mut ConstraintEvent, f64)) {
         let Self {
             entity,
@@ -352,14 +387,8 @@ impl BoxPort {
             lo,
             hi,
         } = *self;
-        // Independent gamma=1 median evaluated on original actuator and sensor.
-        let err = (x - set).max(m - hi).min(m - lo).abs();
-        t.kkt = if [x, m, set, err].iter().all(|v| v.is_finite()) {
-            t.kkt.max(err)
-        } else {
-            f64::INFINITY
-        };
-        if lo >= hi {
+        self.audit(t);
+        if t.scalar_only || lo >= hi {
             return;
         }
         let ev = evaluate_box_mcp(m, x, set, lo, hi, 1.);
@@ -438,7 +467,7 @@ impl BoxPort {
         j: usize,
         sensor: Option<usize>,
         gamma: f64,
-        u: &Sparse,
+        u: &[(usize, f64)],
     ) {
         self.emit(t, |e, s| {
             if e.release {
@@ -544,11 +573,7 @@ fn pv(
         let i = a.perm_bus;
         let m = z.s_calc_total[i].im - z.loading_alpha * a.q_fixed_pu;
         let reg = st.mode == LocalPvMode::Pv;
-        if reg {
-            embed(&g, &mut b, &p, &z, i, 0.)
-        }
-        let (r, dl, df) = power(&g, &b, &p, &z, i, true);
-        BoxPort {
+        let port = BoxPort {
             entity,
             bus: a.orig_bus,
             channel: "PV",
@@ -558,8 +583,16 @@ fn pv(
             set: a.v_set_pu,
             lo: a.q_min_pu,
             hi: a.q_max_pu,
+        };
+        if t.scalar_only {
+            port.audit(&mut t);
+            continue;
         }
-        .emit(&mut t, |e, s| {
+        if reg {
+            embed(&g, &mut b, &p, &z, i, 0.)
+        }
+        let (r, dl, df) = power(&g, &b, &p, &z, i, true);
+        port.emit(&mut t, |e, s| {
             if let Some(j) = vm(&g, &b, i) {
                 e.column.push((j, s));
                 if e.release {
@@ -589,6 +622,21 @@ fn terminal(
     }
     for (entity, a, st) in &q {
         let i = a.host_perm_s;
+        let port = BoxPort {
+            entity,
+            bus: a.orig_g,
+            channel: "Terminal",
+            branch: local(st.mode),
+            m: st.q_gen_pu,
+            x: st.v_m,
+            set: a.v_set_pu,
+            lo: a.q_min_pu,
+            hi: a.q_max_pu,
+        };
+        if t.scalar_only {
+            port.audit(&mut t);
+            continue;
+        }
         let l =
             a.admittance()
                 .linearize(st.v_g, st.v_m, st.inv_vm, z.v[i], z.v_m[i], z.inv_vmag[i]);
@@ -602,18 +650,7 @@ fn terminal(
         let v = if reg { l.j_gg[1] } else { [0., 1.] };
         let dot = |x: [f64; 2]| x[0] * v[0] + x[1] * v[1];
         let u = math::mat2_vec(l.j_sg, inv);
-        BoxPort {
-            entity,
-            bus: a.orig_g,
-            channel: "Terminal",
-            branch: local(st.mode),
-            m: l.s_g.im - z.loading_alpha * a.q_fixed_pu,
-            x: st.v_m,
-            set: a.v_set_pu,
-            lo: a.q_min_pu,
-            hi: a.q_max_pu,
-        }
-        .emit(&mut t, |e, s| {
+        port.emit(&mut t, |e, s| {
             for (k, col) in [va(&g, i), vm(&g, &b, i)].into_iter().enumerate() {
                 if let Some(j) = col {
                     let direct = if reg { l.j_gs[1][k] } else { 0. };
@@ -703,7 +740,11 @@ fn remote(
             lo: r.lambda_min,
             hi: r.lambda_max,
         };
-        let u = r
+        if t.scalar_only {
+            a.audit(&mut t);
+            continue;
+        }
+        let u: Sparse = r
             .members
             .iter()
             .zip(remote_slopes(r, st.lambda))
@@ -771,6 +812,10 @@ fn slack(
             lo: s.min_pu,
             hi: s.max_pu,
         };
+        if t.scalar_only {
+            a.audit(&mut t);
+            continue;
+        }
         if let Some(h) = v.border_handle {
             a.explicit(&mut t, n + h.0, Some(i), 1., &vec![(i, -1.)])
         } else if db.is_some_and(|db| !db.sole_va_on_island) {
@@ -797,7 +842,7 @@ fn slack(
             continue;
         }
         if g.is_dynamic_bus(i.0) && cfg.enable_local_qlim && cfg.qlim_active {
-            BoxPort {
+            let a = BoxPort {
                 entity,
                 channel: "PV",
                 bus: g.perm_to_orig[i.0],
@@ -807,8 +852,12 @@ fn slack(
                 set: pin.target_vm_pu,
                 lo: s.min_pu,
                 hi: s.max_pu,
+            };
+            if t.scalar_only {
+                a.audit(&mut t);
+                continue;
             }
-            .reaction(
+            a.reaction(
                 &mut t,
                 g.global_vm_idx(i.0),
                 i.0,
@@ -828,7 +877,7 @@ fn slack(
                 lo: s.min_pu,
                 hi: s.max_pu,
             }
-            .explicit(&mut t, n + h.0, Some(j), 1., &vec![(j, -1.)]);
+            .explicit(&mut t, n + h.0, Some(j), 1., &[(j, -1.)]);
         }
     }
     for (entity, s, v, perm) in &ds {
@@ -850,6 +899,10 @@ fn slack(
             lo,
             hi,
         };
+        if t.scalar_only {
+            a.audit(&mut t);
+            continue;
+        }
         a.emit(&mut t, |e, s| {
             e.exhausted = true;
             e.row.push((j, s))
@@ -892,6 +945,10 @@ fn slack(
             lo,
             hi,
         };
+        if t.scalar_only {
+            a.audit(&mut t);
+            continue;
+        }
         let mut u = vec![];
         for (k, m) in s.members.iter().enumerate() {
             let l = (m.min_pu - m.base_pu) / m.weight;
@@ -959,6 +1016,9 @@ fn star(
             let h = (unit.q_max_pu - unit.q0_pu) / unit.alpha;
             lo = lo.min(l);
             hi = hi.max(h);
+            if t.scalar_only {
+                continue;
+            }
             let mut entries = vec![];
             let vg = v.v_g;
             let lin = unit.branch.to_two_port_admittance().linearize(
@@ -1037,10 +1097,6 @@ fn poi(
     for (entity, a, st) in &q {
         let i = a.host_perm_s;
         let reg = st.rvc_mode == RemoteMode::Regulating;
-        if reg {
-            embed(&g, &mut b, &p, &z, i, st.kappa)
-        }
-        let (r, dl, _) = power(&g, &b, &p, &z, i, true);
         let port = BoxPort {
             entity,
             bus: a.orig_s,
@@ -1052,6 +1108,14 @@ fn poi(
             lo: a.lambda_min,
             hi: a.lambda_max,
         };
+        if t.scalar_only {
+            port.audit(&mut t);
+            continue;
+        }
+        if reg {
+            embed(&g, &mut b, &p, &z, i, st.kappa)
+        }
+        let (r, dl, _) = power(&g, &b, &p, &z, i, true);
         if reg {
             let begin = t.events.len();
             for (k, (u, v)) in a.units.iter().zip(&st.units).enumerate() {
@@ -1153,17 +1217,21 @@ fn interchange(
             }
         };
         let (x, set) = if let Some(f) = flat {
-            for &(i, d) in &f.gradient {
-                add(i, d.map(|v| v / ic.gamma))
+            if !t.scalar_only {
+                for &(i, d) in &f.gradient {
+                    add(i, d.map(|v| v / ic.gamma))
+                }
             }
             f.measurement
         } else {
             let Some(s) = sens.as_ref() else { continue };
-            for (r, line) in s.tie_lin.iter().enumerate() {
-                if ic.includes_tie(r, st.active_tie) {
-                    add(s.tie_perm[r], line.j_sg[0].map(|v| -v));
-                    for k in 0..2 {
-                        external.push((1 + 2 * r + k, -line.j_ss_dir[0][k]))
+            if !t.scalar_only {
+                for (r, line) in s.tie_lin.iter().enumerate() {
+                    if ic.includes_tie(r, st.active_tie) {
+                        add(s.tie_perm[r], line.j_sg[0].map(|v| -v));
+                        for k in 0..2 {
+                            external.push((1 + 2 * r + k, -line.j_ss_dir[0][k]))
+                        }
                     }
                 }
             }
@@ -1181,6 +1249,10 @@ fn interchange(
             lo: ic.lambda_min,
             hi: ic.lambda_max,
         };
+        if t.scalar_only {
+            port.audit(&mut t);
+            continue;
+        }
         let from = t.events.len();
         port.emit(&mut t, |e, s| {
             if e.release {
@@ -1271,6 +1343,9 @@ fn external(
     mut t: ResMut<EventTable>,
     q: Query<(Entity, &ExternalScalarActuator)>,
 ) {
+    if t.scalar_only {
+        return;
+    }
     for (entity, act) in &q {
         let j = act.slot;
         // Interior breakpoints remain valid guards when the parent command

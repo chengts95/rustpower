@@ -27,19 +27,23 @@ pub(super) fn build(b: KronHostBuilder<DefaultSolver>, native: bool) -> KronHost
 fn trace(host: KronHost<DefaultSolver>, base: f64, points: usize) -> (CpfStudyReport, EventReport) {
     let mut k = KronCpfKernel::new(host, 0, HostSolveOptions::default());
     let (r, l) = k
-        .run_nonsmooth(&CpfRunOptions {
-            base_lambda: base,
-            cpf: CpfOptions {
-                step0: 0.08,
-                step_max: 0.16,
-                step_min: 1e-6,
-                max_points: points,
-                tol: 1e-11,
+        .run_nonsmooth_with_mode(
+            &CpfRunOptions {
+                track_spectral: true,
+                base_lambda: base,
+                cpf: CpfOptions {
+                    step0: 0.08,
+                    step_max: 0.16,
+                    step_min: 1e-6,
+                    max_points: points,
+                    tol: 1e-11,
+                    ..Default::default()
+                },
+                trace_lower_branch_points: 2,
                 ..Default::default()
             },
-            trace_lower_branch_points: 2,
-            ..Default::default()
-        })
+            EventMode::ExactEvents,
+        )
         .unwrap();
     println!(
         "last={} failure={:?} boundary={:?} {:?}",
@@ -114,7 +118,8 @@ fn native_flattened() {
 #[test]
 fn native_exhaustion() {
     for native in [false, true] {
-        let (_, l) = super::tests::triangle_backend(true, 1.2, 0.145, native);
+        let (_, l) =
+            super::tests::triangle_backend(true, 1.2, 0.145, native, EventMode::ExactEvents);
         assert_eq!(l.symbolic_builds, 1);
         assert_eq!(l.boundary, Some(EventKind::ActivePowerExhausted));
         let e = l.events.last().unwrap();
@@ -137,18 +142,7 @@ fn native_ieee118() {
         .unwrap(),
     ));
     app.update();
-    let w = app.world_mut();
-    lift_v1_world_to_v2_case(
-        w,
-        V1ToV2LiftOptions {
-            lift_degree1_gsu_plants: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let b =
-        KronHostBuilder::<DefaultSolver>::from_v2_case(w, SubstructurePolicy::FlattenAll).unwrap();
-    let (_, l) = trace(build(b, true), 1., 500);
+    let (_, l) = trace(native_host(app.world_mut()), 1., 500);
     let f = l
         .events
         .iter()
@@ -197,18 +191,22 @@ fn device(w: &mut World, native: bool, mode: VscCondenseMode) -> EventReport {
         .insert_resource(mode);
     let mut k = KronCpfKernel::new(build(b, native), 0, HostSolveOptions::default());
     let (r, l) = k
-        .run_nonsmooth(&CpfRunOptions {
-            base_lambda: 0.05,
-            cpf: CpfOptions {
-                step0: 0.06,
-                step_max: 0.08,
-                step_min: 1e-7,
-                max_points: 17,
-                tol: 1e-12,
+        .run_nonsmooth_with_mode(
+            &CpfRunOptions {
+                track_spectral: true,
+                base_lambda: 0.05,
+                cpf: CpfOptions {
+                    step0: 0.06,
+                    step_max: 0.08,
+                    step_min: 1e-7,
+                    max_points: 17,
+                    tol: 1e-12,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            EventMode::ExactEvents,
+        )
         .unwrap();
     println!(
         "{mode:?} ng={native} points={} last={} failure={:?} boundary={:?} kkt={:e} events={:?}",
@@ -489,14 +487,98 @@ fn storage_singular_pole() {
                 .unwrap();
         let mut k = KronCpfKernel::new(build(b, native), 0, HostSolveOptions::default());
         let (_, log) = k
-            .run_nonsmooth(&CpfRunOptions {
-                base_lambda: 0.05,
-                ..Default::default()
-            })
+            .run_nonsmooth_with_mode(
+                &CpfRunOptions {
+                    track_spectral: true,
+                    base_lambda: 0.05,
+                    ..Default::default()
+                },
+                EventMode::ExactEvents,
+            )
             .unwrap();
         assert_eq!(log.boundary, Some(EventKind::DegenerateEvent));
         let e = log.events.last().unwrap();
         assert!(e.constraints[0].singular && e.constraints[0].value.abs() < 1e-10);
         assert!(e.direction.is_none() && e.accepted_index.is_none());
+    }
+}
+
+pub(super) fn native_host(w: &mut World) -> KronHost<DefaultSolver> {
+    lift_v1_world_to_v2_case(
+        w,
+        V1ToV2LiftOptions {
+            lift_degree1_gsu_plants: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let b =
+        KronHostBuilder::<DefaultSolver>::from_v2_case(w, SubstructurePolicy::FlattenAll).unwrap();
+    build(b, true)
+}
+
+#[test]
+fn fast_circles() {
+    for native in [false, true] {
+        for storage in [false, true] {
+            let mut w = feeder();
+            let imax = 0.26 / 0.94;
+            if storage {
+                let mut s = Storage::from_physical(100., 27., 200., 0.25);
+                s.init_soc = 0.64;
+                s.p_set_pu = 0.25;
+                s.volt_var = Some(PiecewiseDroop::ieee1547_volt_var(
+                    0.8, 0.98, 1.06, 1.2, 0.27, 0.1,
+                ));
+                w.spawn((TargetBus(1), ElementId(80), s));
+            } else {
+                w.spawn((
+                    TargetBus(1),
+                    ElementId(50),
+                    VscConverter::new(0.01, 0.12),
+                    VscControl {
+                        active: VscActiveControl::AcPower { p_inj_pu: 0.24 },
+                        reactive: VscReactiveControl::ReactivePower { q_inj_pu: 0.1 },
+                    },
+                    VscValveLimits::new(imax, f64::INFINITY, VscPriority::AnglePreserving),
+                ));
+            }
+            let b = KronHostBuilder::<DefaultSolver>::from_v2_case(
+                &mut w,
+                SubstructurePolicy::FlattenAll,
+            )
+            .unwrap();
+            let mut k = KronCpfKernel::new(build(b, native), 0, HostSolveOptions::default());
+            let (r, l) = k
+                .run_nonsmooth(&CpfRunOptions {
+                    base_lambda: 0.05,
+                    cpf: CpfOptions {
+                        step0: 0.06,
+                        step_max: 0.08,
+                        max_points: 17,
+                        tol: 1e-10,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .unwrap();
+            super::tests::assert_no_spectra(&r, &l);
+            assert_eq!(r.points.len(), 17);
+            assert!(l.failure.is_none() && l.events.is_empty());
+            assert!(l.audits.iter().all(|a| a.kkt < 1e-10));
+            assert!(
+                r.points[0].voltage[1].norm() > 0.98
+                    && r.points.last().unwrap().voltage[1].norm() < 0.94
+            );
+            let w = k.host_mut().world_mut();
+            if storage {
+                let z = w.query::<&StorageState>().single(w).unwrap();
+                assert!((z.p_abs_pu.hypot(z.q_abs_pu) - 0.27).abs() < 1e-10);
+                assert_eq!(z.soc, 0.64);
+            } else {
+                let z = w.query::<&VscState>().single(w).unwrap();
+                assert!(z.limits.current_circle && (z.i_mag_pu - imax).abs() < 1e-10);
+            }
+        }
     }
 }

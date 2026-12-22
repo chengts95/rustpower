@@ -70,10 +70,17 @@ fn inverse_sigma<S: Solve + Default>(a: &CscMatrix<f64>, solver: &mut S) -> Opti
     sigma
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static DENSE_SVDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn dense_sigma(a: DMatrix<f64>) -> Option<f64> {
     if a.nrows() == 0 || !a.iter().all(|x| x.is_finite()) {
         return None;
     }
+    #[cfg(test)]
+    DENSE_SVDS.set(DENSE_SVDS.get() + 1);
     Some(a.svd(false, false).singular_values.min())
 }
 

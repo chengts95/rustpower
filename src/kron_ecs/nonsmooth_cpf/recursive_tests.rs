@@ -182,6 +182,14 @@ pub(super) fn network(d: u64, depth: u64, case: Case) -> CompositeCase {
     }
 }
 fn run(depth: u64, case: Case, policy: SubstructurePolicy) -> (CpfStudyReport, EventReport) {
+    run_mode(depth, case, policy, EventMode::ExactEvents)
+}
+fn run_mode(
+    depth: u64,
+    case: Case,
+    policy: SubstructurePolicy,
+    mode: EventMode,
+) -> (CpfStudyReport, EventReport) {
     let (b, _) =
         KronHostBuilder::<DefaultSolver>::from_composite_case(&mut network(0, depth, case), policy)
             .unwrap();
@@ -191,18 +199,22 @@ fn run(depth: u64, case: Case, policy: SubstructurePolicy) -> (CpfStudyReport, E
         HostSolveOptions::default(),
     );
     let (r, l) = k
-        .run_nonsmooth(&CpfRunOptions {
-            base_lambda: 0.25,
-            cpf: CpfOptions {
-                step0: 0.08,
-                step_max: 0.08,
-                max_points: if case == Case::Fold { 60 } else { 16 },
-                tol: 1e-12,
-                step_min: 1e-6,
+        .run_nonsmooth_with_mode(
+            &CpfRunOptions {
+                track_spectral: mode == EventMode::ExactEvents,
+                base_lambda: 0.25,
+                cpf: CpfOptions {
+                    step0: 0.08,
+                    step_max: 0.08,
+                    max_points: if case == Case::Fold { 60 } else { 16 },
+                    tol: 1e-12,
+                    step_min: 1e-6,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            mode,
+        )
         .unwrap();
     fn builds(h: &KronHost<DefaultSolver>, out: &mut Vec<usize>) {
         out.push(
@@ -430,14 +442,18 @@ fn frozen_and_rollback() {
     recursive::end(k.host_mut());
     k.host_mut().freeze_subdomain_schur(1).unwrap();
     let (r, l) = k
-        .run_nonsmooth(&CpfRunOptions {
-            base_lambda: 0.25,
-            cpf: CpfOptions {
-                max_points: 8,
+        .run_nonsmooth_with_mode(
+            &CpfRunOptions {
+                track_spectral: true,
+                base_lambda: 0.25,
+                cpf: CpfOptions {
+                    max_points: 8,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            EventMode::ExactEvents,
+        )
         .unwrap();
     assert_eq!(r.points.len(), 8);
     assert_eq!(r.points[0].voltage.len(), 2);
@@ -468,10 +484,14 @@ fn deep_slack_exhaustion() {
             HostSolveOptions::default(),
         );
         let (_, l) = k
-            .run_nonsmooth(&CpfRunOptions {
-                base_lambda: 0.25,
-                ..Default::default()
-            })
+            .run_nonsmooth_with_mode(
+                &CpfRunOptions {
+                    track_spectral: true,
+                    base_lambda: 0.25,
+                    ..Default::default()
+                },
+                EventMode::ExactEvents,
+            )
             .unwrap();
         assert_eq!(l.boundary, Some(EventKind::ActivePowerExhausted), "{l:?}");
         let e = l.events.last().unwrap();
@@ -500,16 +520,20 @@ fn sibling_paths() {
         HostSolveOptions::default(),
     );
     let (_, l) = k
-        .run_nonsmooth(&CpfRunOptions {
-            base_lambda: 0.25,
-            cpf: CpfOptions {
-                max_points: 8,
-                step0: 0.1,
-                step_max: 0.1,
+        .run_nonsmooth_with_mode(
+            &CpfRunOptions {
+                track_spectral: true,
+                base_lambda: 0.25,
+                cpf: CpfOptions {
+                    max_points: 8,
+                    step0: 0.1,
+                    step_max: 0.1,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            EventMode::ExactEvents,
+        )
         .unwrap();
     let e = &l.events[0];
     assert_eq!(e.constraints.len(), 2);
@@ -519,4 +543,23 @@ fn sibling_paths() {
     assert_eq!(b.path, vec![3, 2]);
     assert_ne!(a, b);
     assert!(e.accepted_index.is_some() && e.direction.as_ref().unwrap().eta.min() > 0.);
+}
+
+#[test]
+fn fast_deep_lib() {
+    for depth in [2, 3] {
+        for policy in [SubstructurePolicy::DualKron, SubstructurePolicy::FlattenAll] {
+            let (r, l) = run_mode(depth, Case::Fold, policy, EventMode::FastBounce);
+            super::tests::assert_no_spectra(&r, &l);
+            let e = &l.events[0];
+            assert_eq!(e.kind, EventKind::LimitInducedFold);
+            assert!((e.direction.as_ref().unwrap().ratio + 0.625).abs() < 1e-9);
+            let i = e.accepted_index.unwrap();
+            assert!(
+                r.points[i].lambda < e.lambda
+                    && r.points[i].t_lambda < 0.
+                    && l.audits[i].kkt < 1e-12
+            );
+        }
+    }
 }

@@ -11,6 +11,28 @@ fn trace(
     qlim: bool,
     rvc: bool,
 ) -> (CpfStudyReport, EventReport) {
+    trace_mode(
+        case,
+        base,
+        lower,
+        qlim,
+        rvc,
+        false,
+        EventMode::ExactEvents,
+        true,
+    )
+}
+
+fn trace_mode(
+    case: &str,
+    base: f64,
+    lower: usize,
+    qlim: bool,
+    rvc: bool,
+    native: bool,
+    mode: EventMode,
+    track_spectral: bool,
+) -> (CpfStudyReport, EventReport) {
     let net = load_csv_zip(&format!("{}/{}", env!("CARGO_MANIFEST_DIR"), case)).unwrap();
     let mut app = default_app();
     app.world_mut().insert_resource(PPNetwork(net));
@@ -40,30 +62,51 @@ fn trace(
     } else {
         vec![]
     };
-    let bundle =
-        ExtractedGridBundle::from_world(app.world_mut(), Some(&groups), None, true).unwrap();
-    let host = bundle
-        .into_builder::<DefaultSolver>(QlimControlConfig {
-            enable_local_qlim: qlim,
-            ..Default::default()
-        })
-        .add_plugin(CpfBorderPlugin)
-        .build();
-    let mut k = KronCpfKernel::new(host, groups.len(), HostSolveOptions::default());
-    let (rep, log) = k
-        .run_nonsmooth(&CpfRunOptions {
-            cpf: CpfOptions {
-                step0: 0.15,
-                step_max: 0.4,
-                step_min: 1e-6,
-                max_points: 500,
+    let host = if native {
+        super::backend_and_devices_tests::native_host(app.world_mut())
+    } else {
+        let bundle =
+            ExtractedGridBundle::from_world(app.world_mut(), Some(&groups), None, true).unwrap();
+        bundle
+            .into_builder::<DefaultSolver>(QlimControlConfig {
+                enable_local_qlim: qlim,
                 ..Default::default()
-            },
-            base_lambda: base,
-            trace_lower_branch_points: lower,
-            track_spectral: false,
-        })
-        .unwrap();
+            })
+            .add_plugin(CpfBorderPlugin)
+            .build()
+    };
+    let mut k = KronCpfKernel::new(host, groups.len(), HostSolveOptions::default());
+    // Batch switching covers more arc per sample. Keep 40 lower samples
+    // in the positive-loading region for both modes in the comparison.
+    let opts = CpfRunOptions {
+        track_spectral,
+        cpf: CpfOptions {
+            step0: 0.15,
+            step_max: if lower >= 30 { 0.15 } else { 0.4 },
+            step_min: 1e-6,
+            max_points: 500,
+            ..Default::default()
+        },
+        base_lambda: base,
+        trace_lower_branch_points: lower,
+    };
+    let before = spectral::DENSE_SVDS.get();
+    let (rep, log) = match mode {
+        EventMode::FastBounce => k.run_nonsmooth(&opts),
+        EventMode::ExactEvents => k.run_nonsmooth_with_mode(&opts, mode),
+    }
+    .unwrap();
+    if !track_spectral {
+        assert_no_spectra(&rep, &log);
+        assert_eq!(spectral::DENSE_SVDS.get(), before);
+    } else {
+        assert!(spectral::DENSE_SVDS.get() > before);
+    }
+    let tol = if mode == EventMode::ExactEvents {
+        1e-8
+    } else {
+        opts.cpf.tol
+    };
     for r in &log.events {
         if r.kind == EventKind::RegularSwitch
             && !r.constraints.iter().any(|e| e.id.channel.contains("Rvc"))
@@ -100,7 +143,7 @@ fn trace(
     assert!(
         log.audits
             .iter()
-            .all(|a| a.kkt < 1e-8 && a.residual < 1e-8 && a.arc < 1e-8)
+            .all(|a| a.kkt < tol && a.residual < tol && a.arc < tol)
     );
     assert!(log.audits[1..].iter().all(|a| a.free));
     (rep, log)
@@ -114,6 +157,7 @@ fn ieee118() {
         .iter()
         .find(|e| e.kind == EventKind::LimitInducedFold)
         .unwrap();
+    assert!(f.spectral.sigma_min_augmented.is_some());
     assert!((f.lambda - 2.07814).abs() < 1e-5);
     assert_eq!(f.constraints.len(), 1);
     assert_eq!(f.constraints[0].bus, 9);
@@ -140,6 +184,11 @@ fn ieee118() {
 #[test]
 fn ieee118_unbounded() {
     let (r, l) = trace(IEEE118, 1., 2, false, false);
+    assert!(
+        (1..=6).contains(&l.snb_iterations),
+        "iterations {:?}",
+        l.snb_iterations
+    );
     assert_eq!(r.bifurcation, BifurcationType::SaddleNode);
     assert!((l.events[0].lambda - 3.18756).abs() < 1e-4);
 }
@@ -173,6 +222,11 @@ fn ieee300() {
         true,
         false,
     );
+    assert!(
+        (1..=6).contains(&l.snb_iterations),
+        "iterations {:?}",
+        l.snb_iterations
+    );
     assert_eq!(r.bifurcation, BifurcationType::SaddleNode);
     let snb = l
         .events
@@ -189,13 +243,14 @@ use bevy_ecs::prelude::*;
 use std::marker::PhantomData;
 
 fn triangle(distributed: bool, limit: f64, qmax: f64) -> (CpfStudyReport, EventReport) {
-    triangle_backend(distributed, limit, qmax, false)
+    triangle_backend(distributed, limit, qmax, false, EventMode::ExactEvents)
 }
 pub(super) fn triangle_backend(
     distributed: bool,
     limit: f64,
     qmax: f64,
     native: bool,
+    mode: EventMode,
 ) -> (CpfStudyReport, EventReport) {
     let mut w = World::new();
     w.insert_resource(PFCommonData {
@@ -262,16 +317,20 @@ pub(super) fn triangle_backend(
     let host = super::backend_and_devices_tests::build(host, native);
     let mut k = KronCpfKernel::new(host, 0, HostSolveOptions::default());
     let (r, l) = k
-        .run_nonsmooth(&CpfRunOptions {
-            base_lambda: 0.4,
-            cpf: CpfOptions {
-                max_points: 12,
-                step0: 0.2,
-                step_max: 0.25,
+        .run_nonsmooth_with_mode(
+            &CpfRunOptions {
+                track_spectral: mode == EventMode::ExactEvents,
+                base_lambda: 0.4,
+                cpf: CpfOptions {
+                    max_points: 12,
+                    step0: 0.2,
+                    step_max: 0.25,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
-            ..Default::default()
-        })
+            mode,
+        )
         .unwrap();
     println!(
         "triangle distributed={distributed} last={} events={:?} failure={:?}",
@@ -384,5 +443,141 @@ fn exceptional_directions() {
         let a = DMatrix::from_diagonal(&DVector::from_fn(n, |i, _| 1. + i as f64 / n as f64));
         let d = DVector::from_fn(n, |i, _| (i + 1) as f64);
         verify_supports(&solve_direction(&a, &d, 1e-10).unwrap());
+    }
+}
+
+pub(super) fn assert_no_spectra(r: &CpfStudyReport, l: &EventReport) {
+    assert_eq!(l.symbolic_builds, 1);
+    assert!(
+        r.points
+            .iter()
+            .all(|p| p.sigma_min_j0.is_none() && p.sigma_min_s.is_none())
+    );
+    for e in &l.events {
+        let s = e.spectral;
+        assert!(
+            s.sigma_min_j0.is_none() && s.sigma_min_s.is_none() && s.sigma_min_augmented.is_none()
+        );
+    }
+    assert_eq!(r.points.len(), l.audits.len());
+    assert!(
+        l.audits[1..]
+            .iter()
+            .all(|a| a.free && a.kkt < 1e-6 && a.arc < 1e-6)
+    );
+}
+
+#[test]
+fn fast_exhaustion() {
+    for native in [false, true] {
+        let (r, l) = triangle_backend(true, 1.2, 0.145, native, EventMode::FastBounce);
+        assert_no_spectra(&r, &l);
+        assert_eq!(l.boundary, Some(EventKind::ActivePowerExhausted));
+        assert_eq!(l.failure, Some(CorrectorFailure::ActivePowerExhausted));
+        assert!(
+            !l.events
+                .iter()
+                .any(|e| e.kind == EventKind::LimitInducedFold)
+        );
+        let e = l.events.last().unwrap();
+        assert!(
+            (e.lambda - 1.2).abs() < 1e-10
+                && e.constraints[0].exhausted
+                && e.constraints[0].value.abs() < 1e-10
+        );
+    }
+}
+
+const IEEE300: &str = "src/kron_ecs/nonsmooth_cpf/case300.zip";
+#[test]
+fn fast_ieee() {
+    for (case, qlim, rvc, native, lower) in [
+        (IEEE118, false, false, false, 2),
+        (IEEE118, true, false, false, 40),
+        (IEEE118, true, true, false, 30),
+        (IEEE118, true, false, true, 2),
+        (IEEE300, true, false, false, 10),
+    ] {
+        let (r, l) = trace_mode(
+            case,
+            if case == IEEE300 { 0.7 } else { 1. },
+            lower,
+            qlim,
+            rvc,
+            native,
+            EventMode::FastBounce,
+            false,
+        );
+        assert_eq!(l.snb_iterations, 0);
+        let i = r.points.iter().position(|p| p.t_lambda < 0.).unwrap();
+        assert_eq!(r.points.len() - i, lower + 1);
+        let nose = r.nose.as_ref().unwrap();
+        assert!(nose.voltage.iter().all(|v| v.norm().is_finite()));
+        if case == IEEE118 && qlim {
+            let e = l
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::LimitInducedFold)
+                .unwrap();
+            assert_eq!(e.accepted_index, Some(i));
+            assert!(
+                e.direction.as_ref().unwrap().ratio < 0. && e.constraints[0].value.abs() < 1e-9
+            );
+            assert!(r.points[i].lambda < e.lambda && l.audits[i].kkt < 1e-10);
+            if !rvc {
+                assert_eq!(e.constraints[0].bus, 9);
+                assert!((e.lambda - 2.078143166).abs() < 1e-8);
+            } else {
+                assert!(r.points[..i].iter().any(|p| p.rvc_status_code[0] == 2));
+                assert!(r.points[i..].iter().any(|p| p.rvc_status_code[0] == 0));
+            }
+        } else {
+            assert_eq!(r.bifurcation, BifurcationType::SaddleNode);
+            assert!((nose.lambda - if qlim { 0.98139 } else { 3.18756 }).abs() < 1e-4);
+            assert!(
+                l.events
+                    .iter()
+                    .any(|e| e.kind == EventKind::SaddleNode && e.lambda == nose.lambda)
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "release timing, run single-threaded"]
+fn benchmark_modes() {
+    for (name, case, qlim, native, lower) in [
+        ("118", IEEE118, false, false, 2),
+        ("118Q", IEEE118, true, false, 40),
+        ("118NG", IEEE118, true, true, 2),
+        ("300Q", IEEE300, true, false, 10),
+    ] {
+        for mode in [EventMode::FastBounce, EventMode::ExactEvents] {
+            let run = || {
+                trace_mode(
+                    case,
+                    if case == IEEE300 { 0.7 } else { 1. },
+                    lower,
+                    qlim,
+                    false,
+                    native,
+                    mode,
+                    false,
+                )
+            };
+            run();
+            let mut runs: Vec<_> = (0..5).map(|_| run()).collect();
+            runs.sort_by_key(|(r, _)| r.stats.elapsed);
+            let (r, l) = &runs[2];
+            let ms = r.stats.elapsed.as_secs_f64() * 1000.;
+            let steps = r.points.len() - 1;
+            println!(
+                "M5 {name} {mode:?} {ms:.3} ms {steps} steps {:.4} ms/step {} factors {} SNB iters lambda {:.10}",
+                ms / steps as f64,
+                r.stats.factorizations,
+                l.snb_iterations,
+                r.nose.as_ref().unwrap().lambda
+            );
+        }
     }
 }

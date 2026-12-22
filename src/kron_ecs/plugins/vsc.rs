@@ -1015,6 +1015,12 @@ fn publish_kkt(
     let pcc = matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. });
     // Re-evaluate stationarity with the physical droop, independently
     // of the frozen extension. Projection residuals below use gamma=1.
+    t.faces.push(
+        u8::from(st.limits.current_circle)
+            | (u8::from(st.limits.modulation_ceiling) << 1)
+            | (u8::from(st.limits.dc_power_max) << 2)
+            | (u8::from(st.limits.dc_power_min) << 3),
+    );
     t.audit(asm.f[0]);
     let mut fq = asm.f[1];
     if let VscReactiveControl::VoltVar { droop, .. } = ctrl.reactive {
@@ -1034,12 +1040,17 @@ fn publish_kkt(
     for k in 1..layout.dim {
         basis[k][k - 1] = 1.;
     }
-    solve_stack_multi_rhs(layout.dim, asm.a, &mut basis);
+    if !t.scalar_only {
+        solve_stack_multi_rhs(layout.dim, asm.a, &mut basis);
+    }
     let response = |k: usize, scale: f64| basis.map(|row| scale * row[k - 1]).to_vec();
     let mut rows: Vec<(LocalPort, [f64; MAX_LOC_DIM])> = Vec::new();
     let mut face =
         |name, k: usize, upper: bool, active: bool, g: f64, grad: [f64; 3], scale: f64| {
             let sign = if upper { 1. } else { -1. };
+            if t.scalar_only {
+                return;
+            }
             let value = if active { -sign * z[k] } else { sign * g };
             let mut p = t.local_port(entity, bus, name, 0, upper, active, value, scale);
             let mut normal = [0.; MAX_LOC_DIM];
@@ -1054,10 +1065,10 @@ fn publish_kkt(
             p.event.direct = 0.;
             rows.push((p, normal));
         };
-    let mut errors = Vec::new();
+    let mut errors = [0.; 3];
     if let (Some(k), Some(a)) = (layout.idx_i, valve) {
         let g = 0.5 * (i2 - a.i_max_pu.powi(2));
-        errors.push(z[k] - (z[k] + g).max(0.));
+        errors[0] = z[k] - (z[k] + g).max(0.);
         face(
             "VscI",
             k,
@@ -1073,7 +1084,7 @@ fn publish_kkt(
         let zz = r * r + x * x;
         let ed = v + r * ip + x * iq;
         let g = 0.5 * (ed * ed + (x * ip - r * iq).powi(2) - a.e_max_pu.powi(2));
-        errors.push(z[k] - (z[k] + g).max(0.));
+        errors[1] = z[k] - (z[k] + g).max(0.);
         face(
             "VscE",
             k,
@@ -1088,7 +1099,7 @@ fn publish_kkt(
         let (lo, hi) = (a.p_dc_min_pu, a.p_dc_max_pu);
         let d = 2. * c.r_total_loss();
         let power = st.p_dc_in_pu;
-        errors.push(power - (power + z[k]).clamp(lo, hi));
+        errors[2] = power - (power + z[k]).clamp(lo, hi);
         for (upper, bound, active, opposite) in [
             (true, hi, st.limits.dc_power_max, st.limits.dc_power_min),
             (false, lo, st.limits.dc_power_min, st.limits.dc_power_max),
@@ -1108,6 +1119,9 @@ fn publish_kkt(
     }
     for error in errors {
         t.audit(error);
+    }
+    if t.scalar_only {
+        return;
     }
     if let VscReactiveControl::VoltVar { droop, .. } = ctrl.reactive {
         for (k, voltage, jump) in droop.hinges() {

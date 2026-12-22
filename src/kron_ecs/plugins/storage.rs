@@ -555,7 +555,9 @@ fn storage_branch(
         let (y, d) = droop.map_or((0., 0.), |d| d.eval(at));
         let raw = set + y;
         let mut cmd = Jet::new(raw + d * (vm - at), d);
-        if let Some(curve) = droop {
+        if !t.scalar_only
+            && let Some(curve) = droop
+        {
             for (k, v, jump) in curve.hinges() {
                 let above = at > v;
                 let sign = if above { -1. } else { 1. };
@@ -580,7 +582,12 @@ fn storage_branch(
             cmd
         };
         for (upper, bound, sign) in [(true, u, 1.), (false, l, -1.)] {
-            if l == u || !bound.is_finite() || droop.is_none() || (raw == bound && d == 0.) {
+            if t.scalar_only
+                || l == u
+                || !bound.is_finite()
+                || droop.is_none()
+                || (raw == bound && d == 0.)
+            {
                 continue;
             }
             let active = sign * (raw - bound) >= 0.;
@@ -610,13 +617,13 @@ fn storage_branch(
     let active = anchor[primary].hypot(anchor[second]) > rating;
     // The primary is fixed first. On entry the secondary changes by
     // -sign(y)*eta, hence dg/deta = -|y|. No square-root derivative.
-    if !active {
+    if !active && !t.scalar_only {
         let h = x.combine(x.value, y, y.value, g);
         let mut p = t.local_port(entity, bus, "StorageS", 0, true, false, g, rating * rating);
         p.event.direct = y.value.abs();
         let k = guard(&mut ports, p, h, 1.);
         output[second].de[k] = -y.value.signum();
-    } else {
+    } else if active {
         // Solve x dx + y dy = 0 on the incident circle. A constant pole
         // has no secondary freedom. A moving pole has no regular chart.
         // A change in the primary clamp at the pole has no finite
@@ -632,10 +639,12 @@ fn storage_branch(
             cap.dv = -(x.value * x.dv) / cap.value;
             cap.de = x.de.map(|dx| -(x.value * dx) / cap.value);
         }
-        let gap = sgn * (cap.value - y.value);
-        let p = t.local_port(entity, bus, "StorageS", 0, true, true, gap, rating);
-        let k = guard(&mut ports, p, cap.combine(sgn, y, -sgn, gap), 1.);
-        cap.de[k] = -sgn;
+        if !t.scalar_only {
+            let gap = sgn * (cap.value - y.value);
+            let p = t.local_port(entity, bus, "StorageS", 0, true, true, gap, rating);
+            let k = guard(&mut ports, p, cap.combine(sgn, y, -sgn, gap), 1.);
+            cap.de[k] = -sgn;
+        }
         output[second] = cap;
     }
     for (k, mut p) in ports.into_iter().enumerate() {
@@ -645,6 +654,7 @@ fn storage_branch(
     let [p, q] = output;
     // Independent physical projection using actual commands, SOC and priority.
     let check = evaluate_storage_point(s, soc, vm);
+    t.faces.push(check.limit_status as u8);
     t.audit(p.value - check.p_abs_pu);
     t.audit(q.value - check.q_abs_pu);
     t.audit((p.value.hypot(q.value) - rating).max(0.));

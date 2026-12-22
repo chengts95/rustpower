@@ -845,6 +845,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             };
             let trial = self.advance(
                 &start,
+                false,
                 pred,
                 tangent,
                 self.predicted_step,

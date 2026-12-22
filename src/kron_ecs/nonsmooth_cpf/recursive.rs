@@ -106,6 +106,7 @@ pub(crate) fn end<S: Solve + Default + Send + Sync + 'static>(h: &mut KronHost<S
 
 pub(crate) fn sync(parent: &EventTable, plane: Option<Arc<CpfPortMode>>, child: &mut EventTable) {
     child.active = true;
+    child.scalar_only = parent.scalar_only;
     child.selected.clear();
     child.selected.extend(
         parent
@@ -266,6 +267,7 @@ fn publish<S: Solve + Default + Send + Sync + 'static>(
         }
         let t = w.resource::<EventTable>();
         parent.kkt = parent.kkt.max(t.kkt);
+        parent.faces.extend_from_slice(&t.faces);
         let s = w.resource::<Scratch>();
         let cb = w.resource::<BorderTable>();
         let mut inputs = Vec::new();
@@ -297,6 +299,9 @@ fn publish<S: Solve + Default + Send + Sync + 'static>(
         a.correction += arc.correction;
         a.loading += arc.loading;
         proj.row(&arc.row, &mut a.row, &mut a.loading, &mut a.correction);
+        if parent.scalar_only {
+            continue;
+        }
         let first = s.sol_x.n_cols() - t.selected.len();
         let sens = w.resource::<SubdomainSensitivityTable>();
         // Local power sensors already include the diagonal port stamp. Add

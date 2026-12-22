@@ -12,6 +12,16 @@ pub use events::*;
 use nalgebra::{DMatrix, DVector};
 use std::time::Instant;
 
+/// Select how much event information to collect while tracing a curve.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventMode {
+    /// Accept free switches in batches and locate only obstructing constraints.
+    #[default]
+    FastBounce,
+    /// Screen every step and certify individual switches and smooth folds.
+    ExactEvents,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventKind {
     RegularSwitch,
@@ -58,6 +68,8 @@ pub struct EventReport {
     pub audits: Vec<Audit>,
     pub failure: Option<CorrectorFailure>,
     pub symbolic_builds: usize,
+    /// Number of interior corrected points used to locate smooth folds.
+    pub snb_iterations: usize,
 }
 
 fn failure(error: Option<String>) -> CorrectorFailure {
@@ -128,6 +140,10 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         stats.resolves += r.resolves;
         self.port(CpfPortMode::FixedLoading);
         self.table_mut().locate = None;
+        debug_assert!(
+            !self.table().scalar_only
+                || (self.table().events.is_empty() && self.table().local_ports.is_empty())
+        );
         if self.host().state().f0.iter().any(|v| !v.is_finite())
             || self
                 .host()
@@ -365,6 +381,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         sign: f64,
         tol: f64,
         root: Incident,
+        track_spectral: bool,
     ) -> Result<Plane, EventKind> {
         let sol = root.solutions;
         let es = &record.constraints;
@@ -483,7 +500,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         };
         record.direction = Some(dir);
         record.outgoing = Some(t.clone());
-        if record.kind == EventKind::LimitInducedFold {
+        if track_spectral && record.kind == EventKind::LimitInducedFold {
             let w = self.host().world();
             record.spectral = spectral::diagnostics_with_s(
                 w.resource::<MatrixWorkspace<S>>(),
@@ -499,6 +516,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
     pub(super) fn advance(
         &mut self,
         start: &EventTable,
+        track_spectral: bool,
         pred: &Plane,
         t: &Plane,
         step: f64,
@@ -607,7 +625,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
             let sign = t.lambda.signum();
             let out = self
                 .linearize_root(&mut record, sign, stats)
-                .and_then(|sol| self.outgoing(&mut record, sign, tol, sol));
+                .and_then(|sol| self.outgoing(&mut record, sign, tol, sol, track_spectral));
             self.table_mut().selected.clear();
             let out = match out {
                 Ok(x) => x,
@@ -702,6 +720,14 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         &mut self,
         opts: &CpfRunOptions,
     ) -> Result<(CpfStudyReport, EventReport), String> {
+        self.run_nonsmooth_with_mode(opts, EventMode::default())
+    }
+
+    pub fn run_nonsmooth_with_mode(
+        &mut self,
+        opts: &CpfRunOptions,
+        mode: EventMode,
+    ) -> Result<(CpfStudyReport, EventReport), String> {
         opts.validate()?;
         if is_world_native_global(self.host().world()) {
             let w = self.host_mut().world_mut();
@@ -720,19 +746,86 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         {
             cfg.allow_pv_release = true;
         }
-        let result = self.trace(opts);
+        self.table_mut().scalar_only = mode == EventMode::FastBounce;
+        let result = self.trace(opts, mode);
         recursive::end(self.host_mut());
         self.set_purpose(EvaluationPurpose::BaseSolve);
         self.port(CpfPortMode::FixedLoading);
         result
     }
-    fn trace(&mut self, opts: &CpfRunOptions) -> Result<(CpfStudyReport, EventReport), String> {
+    fn free_trial(
+        &mut self,
+        t: &Plane,
+        step: f64,
+        opts: &CpfRunOptions,
+        faces: &mut Vec<u8>,
+        stats: &mut CpfStats,
+    ) -> Option<(TangentOutput, usize, Audit)> {
+        std::mem::swap(faces, &mut self.table_mut().faces);
+        self.set_purpose(EvaluationPurpose::FreeCorrector);
+        let pred = self.apply_prediction(t, step);
+        let (iters, audit) = self
+            .correct(&pred, t, EvaluationPurpose::FreeCorrector, &opts.cpf, stats)
+            .ok()?;
+        let next = self
+            .compute_tangent(
+                Some(t),
+                opts.track_spectral,
+                &mut stats.factorizations,
+                &mut stats.resolves,
+            )
+            .ok()?;
+        // A reversal across different faces cannot certify a smooth bracket.
+        // Locate the first intersection and certify its outgoing direction.
+        let corner = t.lambda > 0. && next.tangent.lambda <= 0. && self.table().faces != *faces;
+        (next.tangent.dot(t) > 0. && !corner).then_some((next, iters, audit))
+    }
+
+    fn screened_trial(
+        &mut self,
+        t: &Plane,
+        step: f64,
+        o: &CpfOptions,
+        track: bool,
+        stats: &mut CpfStats,
+    ) -> Result<Trial, CorrectorFailure> {
+        if self.table().scalar_only {
+            // Restore the incident branch, including child recovery vectors.
+            // Rebuild its guards once, before any frozen extrapolation.
+            self.rollback_checkpoint();
+            self.table_mut().scalar_only = false;
+            self.compute_tangent(
+                Some(t),
+                false,
+                &mut stats.factorizations,
+                &mut stats.resolves,
+            )
+            .map_err(CorrectorFailure::LinearSolveFailed)?;
+            self.save_checkpoint();
+        }
+        let start = self.table().clone();
+        self.set_purpose(EvaluationPurpose::EventScreen);
+        let pred = self.apply_prediction(t, step);
+        let strict = CpfOptions {
+            tol: o.tol.min(CERTIFICATION_TOL),
+            ..*o
+        };
+        self.advance(&start, track, &pred, t, step, &strict, stats)
+    }
+
+    fn trace(
+        &mut self,
+        opts: &CpfRunOptions,
+        mode: EventMode,
+    ) -> Result<(CpfStudyReport, EventReport), String> {
         let started = Instant::now();
         let mut report = CpfStudyReport::default();
         let mut log = EventReport::default();
         let mut o = opts.cpf;
-        // Tighten loose PF tolerances for event roots and the independent audit.
-        o.tol = o.tol.min(CERTIFICATION_TOL);
+        let fast = mode == EventMode::FastBounce;
+        if !fast {
+            o.tol = o.tol.min(CERTIFICATION_TOL);
+        }
         let stats = &mut report.stats;
         let it = self.solve_base_point(
             opts.base_lambda,
@@ -760,43 +853,55 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         report.points.push(point(self, it, &tangent));
         let mut step = o.step0;
         let mut lower = opts.trace_lower_branch_points;
+        let mut faces = Vec::new();
         while report.points.len() < o.max_points {
-            let start = self.table().clone();
-            self.save_checkpoint();
             let t = &tangent.tangent;
-            self.set_purpose(EvaluationPurpose::EventScreen);
-            let pred = self.apply_prediction(t, step);
-            let trial = self.advance(&start, &pred, t, step, &o, stats);
-            let attempt = match trial {
-                Ok(Trial::Boundary(r)) => {
-                    log.boundary = Some(r.kind);
-                    if r.kind == EventKind::ActivePowerExhausted {
-                        log.failure = Some(CorrectorFailure::ActivePowerExhausted)
+            self.save_checkpoint();
+            let attempt = if fast
+                && let Some((next, iters, audit)) =
+                    self.free_trial(t, step, opts, &mut faces, stats)
+            {
+                Ok((next, iters, audit, None))
+            } else {
+                let trial = self.screened_trial(t, step, &o, opts.track_spectral, stats);
+                self.table_mut().scalar_only = fast;
+                match trial {
+                    Ok(Trial::Boundary(r)) => {
+                        log.boundary = Some(r.kind);
+                        if r.kind == EventKind::ActivePowerExhausted {
+                            log.failure = Some(CorrectorFailure::ActivePowerExhausted)
+                        }
+                        log.events.push(r);
+                        break;
                     }
-                    log.events.push(r);
-                    break;
+                    Ok(Trial::Accepted {
+                        iters,
+                        audit,
+                        orient,
+                        event,
+                    }) => self
+                        .compute_tangent(
+                            Some(&orient),
+                            opts.track_spectral,
+                            &mut stats.factorizations,
+                            &mut stats.resolves,
+                        )
+                        .map_err(CorrectorFailure::LinearSolveFailed)
+                        .and_then(|next| {
+                            if next.tangent.dot(&orient) > 0. {
+                                Ok((next, iters, audit, event))
+                            } else {
+                                Err(CorrectorFailure::MaxIterations)
+                            }
+                        }),
+                    Err(e) => Err(e),
                 }
-                Ok(Trial::Accepted {
-                    iters,
-                    audit,
-                    orient,
-                    event,
-                }) => self
-                    .compute_tangent(
-                        Some(&orient),
-                        opts.track_spectral,
-                        &mut stats.factorizations,
-                        &mut stats.resolves,
-                    )
-                    .map(|next| (next, iters, audit, event))
-                    .map_err(CorrectorFailure::LinearSolveFailed),
-                Err(e) => Err(e),
             };
-            let (next, iters, audit, event) = match attempt {
+            let (mut next, mut iters, mut audit, event) = match attempt {
                 Ok(v) => v,
                 Err(e) => {
                     self.rollback_checkpoint();
-                    *self.table_mut() = start;
+                    self.table_mut().scalar_only = fast;
                     step *= o.step_shrink;
                     if step < o.step_min {
                         log.failure = Some(e);
@@ -809,6 +914,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                 }
             };
             let was_lower = report.nose.is_some();
+            let mut sample = None;
             if let Some((mut r, nose)) = event {
                 r.accepted_index = Some(report.points.len());
                 if !was_lower && r.kind == EventKind::LimitInducedFold {
@@ -818,40 +924,61 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                             .constraints
                             .iter()
                             .zip(&r.direction.as_ref().unwrap().eta)
-                            .filter_map(|(c, &eta)| (eta > o.tol).then_some(c.bus))
+                            .filter_map(|(c, &eta)| {
+                                (eta > o.tol.min(CERTIFICATION_TOL)).then_some(c.bus)
+                            })
                             .collect(),
                     };
                 }
                 log.events.push(r)
             } else if !was_lower && t.lambda > 0. && next.tangent.lambda <= 0. {
-                let (critical, record) = self.refine_snb(t, step, &o, stats)?;
                 report.bifurcation = BifurcationType::SaddleNode;
-                report.nose = Some(critical);
-                log.events.push(record);
-                self.rollback_checkpoint();
-                *self.table_mut() = start;
-                self.set_purpose(EvaluationPurpose::EventScreen);
-                let pred = self.apply_prediction(t, step);
-                let (iters, audit) = self
-                    .correct(&pred, t, EvaluationPurpose::FreeCorrector, &o, stats)
-                    .map_err(|e| format!("{e:?}"))?;
-                tangent = self.compute_tangent(
-                    Some(t),
-                    opts.track_spectral,
-                    &mut stats.factorizations,
-                    &mut stats.resolves,
-                )?;
-                self.commit_accepted_point();
-                report.points.push(point(self, iters, &tangent));
-                log.audits.push(audit);
-                report.termination = CpfTermination::NosePassed;
-                if lower == 0 {
-                    break;
+                if fast {
+                    let right = point(self, iters, &next);
+                    let nose = hermite_nose(
+                        report.points.last().unwrap(),
+                        t,
+                        &right,
+                        &next.tangent,
+                        step,
+                    );
+                    log.events.push(saddle_record(
+                        nose.lambda,
+                        audit.residual,
+                        self.spectral_diagnostics(),
+                    ));
+                    report.nose = Some(nose);
+                    sample = Some(right);
+                } else {
+                    let (critical, record) = self.refine_snb(
+                        t,
+                        next.tangent.lambda,
+                        step,
+                        &o,
+                        opts.track_spectral,
+                        stats,
+                        &mut log.snb_iterations,
+                    )?;
+                    report.nose = Some(critical);
+                    log.events.push(record);
+                    self.rollback_checkpoint();
+                    self.set_purpose(EvaluationPurpose::FreeCorrector);
+                    let pred = self.apply_prediction(t, step);
+                    (iters, audit) = self
+                        .correct(&pred, t, EvaluationPurpose::FreeCorrector, &o, stats)
+                        .map_err(|e| format!("{e:?}"))?;
+                    next = self.compute_tangent(
+                        Some(t),
+                        opts.track_spectral,
+                        &mut stats.factorizations,
+                        &mut stats.resolves,
+                    )?;
                 }
-                continue;
             }
             self.commit_accepted_point();
-            report.points.push(point(self, iters, &next));
+            report
+                .points
+                .push(sample.unwrap_or_else(|| point(self, iters, &next)));
             log.audits.push(audit);
             tangent = next;
             if report.nose.is_some() {
@@ -863,7 +990,12 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                     break;
                 }
             }
-            step = (step * o.step_grow).min(o.step_max);
+            if was_lower
+                || report.nose.is_none()
+                || report.bifurcation != BifurcationType::SaddleNode
+            {
+                step = (step * o.step_grow).min(o.step_max);
+            }
         }
         log.symbolic_builds = self
             .host()
@@ -876,13 +1008,34 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
     fn refine_snb(
         &mut self,
         t: &Plane,
+        right: f64,
         step: f64,
         o: &CpfOptions,
+        track: bool,
         stats: &mut CpfStats,
+        iterations: &mut usize,
     ) -> Result<(CpfNose, EventRecord), String> {
         let (mut lo, mut hi) = (0., step);
+        let (mut a, mut b) = (t.lambda, right);
+        let mut discarded: Option<(f64, f64)> = None;
         loop {
-            let mid = (lo + hi) / 2.;
+            // Invert t_lambda(s) at zero. Start with the bracket secant,
+            // then use the discarded endpoint for a second divided difference.
+            // Repeated ordinates or extrapolation fall back to the secant.
+            let slope = (hi - lo) / (b - a);
+            let secant = lo - a * slope;
+            let interior = |x: &f64| *x > lo && *x < hi;
+            let mid = if b == 0. {
+                hi
+            } else {
+                discarded
+                    .filter(|&(_, c)| c != a && c != b)
+                    .map(|(s, c)| secant + a * b * ((s - hi) / (c - b) - slope) / (c - a))
+                    .filter(interior)
+                    .or_else(|| interior(&secant).then_some(secant))
+                    .unwrap_or((lo + hi) / 2.)
+            };
+            *iterations += 1;
             self.rollback_checkpoint();
             let pred = self.apply_prediction(t, mid);
             let (iters, audit) = self
@@ -894,38 +1047,84 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                 &mut stats.factorizations,
                 &mut stats.resolves,
             )?;
-            if out.tangent.lambda.abs() <= o.tol || hi - lo <= o.tol {
-                let out = self.compute_tangent(
-                    Some(t),
-                    true,
-                    &mut stats.factorizations,
-                    &mut stats.resolves,
-                )?;
+            let f = out.tangent.lambda;
+            if f.abs() <= o.tol || hi - lo <= o.tol || mid == lo || mid == hi {
+                if track {
+                    self.compute_tangent(
+                        Some(t),
+                        true,
+                        &mut stats.factorizations,
+                        &mut stats.resolves,
+                    )?;
+                }
                 let pt = point(self, iters, &out);
                 return Ok((
                     CpfNose {
                         lambda: pt.lambda,
                         voltage: pt.voltage,
                     },
-                    EventRecord {
-                        kind: EventKind::SaddleNode,
-                        inactive_margin: None,
-                        lambda: pt.lambda,
-                        constraints: vec![],
-                        direction: None,
-                        residual: audit.residual,
-                        spectral: self.spectral_diagnostics(),
-                        outgoing: None,
-                        accepted_index: None,
-                    },
+                    saddle_record(pt.lambda, audit.residual, self.spectral_diagnostics()),
                 ));
             }
-            if out.tangent.lambda > 0. {
-                lo = mid
+            if f > 0. {
+                discarded = Some((lo, a));
+                (lo, a) = (mid, f);
             } else {
-                hi = mid
+                discarded = Some((hi, b));
+                (hi, b) = (mid, f);
             }
         }
+    }
+}
+
+fn saddle_record(lambda: f64, residual: f64, spectral: SpectralDiagnostics) -> EventRecord {
+    EventRecord {
+        kind: EventKind::SaddleNode,
+        inactive_margin: None,
+        lambda,
+        constraints: vec![],
+        direction: None,
+        residual,
+        spectral,
+        outgoing: None,
+        accepted_index: None,
+    }
+}
+
+fn hermite_nose(
+    left: &CpfPointRecord,
+    t: &Plane,
+    right: &CpfPointRecord,
+    u: &Plane,
+    step: f64,
+) -> CpfNose {
+    // Parameterize by the incident hyperplane distance. The derivative of
+    // the cubic in Bernstein form is [a,b,c]. Solve for x/(1-x) without
+    // cancellation, using opposite signs at the two ends.
+    use num_complex::Complex64;
+    let end = step / t.dot(u);
+    let a = step * t.lambda;
+    let c = end * u.lambda;
+    let b = 3. * (right.lambda - left.lambda) - a - c;
+    let root = (b * b - a * c).sqrt();
+    let x = if b <= 0. {
+        a / (a + root - b)
+    } else {
+        (root + b) / (root + b - c)
+    };
+    let y = 1. - x;
+    let h = x * x * (3. - 2. * x);
+    let dh0 = x * y * y;
+    let dh1 = -x * x * y;
+    let dv = |v: Complex64, t: &Plane, i: usize| {
+        Complex64::from_polar(t.vm[i], v.arg()) + v * Complex64::new(0., t.va[i])
+    };
+    CpfNose {
+        lambda: left.lambda + h * (right.lambda - left.lambda) + dh0 * a + dh1 * c,
+        voltage: DVector::from_fn(left.voltage.len(), |i, _| {
+            let (v, w) = (left.voltage[i], right.voltage[i]);
+            v + (w - v) * h + dv(v, t, i) * (dh0 * step) + dv(w, u, i) * (dh1 * end)
+        }),
     }
 }
 pub(super) enum Trial {

@@ -7,21 +7,50 @@
 | NativeGlobal | Fixed CSC layout on a v2 host, including `FlattenAll`. No border or custom slots. Live subdomains require Schur or flattening |
 | Local devices | VSC current, modulation, DC and Volt-VAR limits, PCC voltage control, storage droop, P/Q windows and the priority capability circle |
 
-Use `KronCpfKernel::run_nonsmooth` to obtain a curve and its `EventReport`.
-`AugmentedStudy::run_cpf` returns the existing QLim report and retains the
-certificates in `last_cpf_events()`. Read the precise loading from
-`nose.lambda` or `EventRecord::lambda`. The legacy `lambda_max()` takes a
-maximum over accepted samples, which can fall short of the root.
+## Choosing a continuation mode
+
+`KronCpfKernel::run_nonsmooth(&opts)` and `AugmentedStudy::run_cpf` use
+`EventMode::FastBounce` by default. The study keeps the certificates in
+`last_cpf_events()`. To resolve individual crossings, call
+`kernel.run_nonsmooth_with_mode(&opts, EventMode::ExactEvents)`.
+
+* **FastBounce** applies one free Box-MCP corrector at the requested tolerance
+  per ordinary trial. A scalar KKT reduction and compact face codes remain
+  active across live worlds. Regular switches can occur in batches without
+  individual event records. A failed trial or a loading reversal with a
+  changed face requires a frozen screen from the incident checkpoint. The
+  event ports are disabled again before computing the outgoing sample's tangent.
+* **ExactEvents** screens every step. Event certification uses the smaller
+  of the requested tolerance and $10^{-10}$. This tolerance also applies to
+  ordinary steps in this mode.
+
+For a smooth reversal, FastBounce maximizes the cubic Hermite interpolant
+in the incoming hyperplane coordinate. The interpolated voltage and loading
+are estimates. The event residual and optional spectra describe the corrected
+lower endpoint. ExactEvents locates the zero of the loading tangent with a
+bracketed secant iteration with inverse quadratic interpolation. `EventReport::snb_iterations` counts
+the interior correctors. In either mode read `nose.lambda` for the reported
+nose. The legacy `lambda_max()` takes a maximum over accepted samples.
+
+Spectral diagnostics require `opts.track_spectral = true` in either mode.
+Leaving it off omits all three singular values, including at a LIB or SNB.
+The directional solver uses small pivoted LU and QR systems for chart
+conditioning and support consistency, independently of spectral tracking.
 
 Each audit corresponds to one accepted sample. The base uses fixed loading.
 All subsequent samples require a free Box-MCP solve, a small hyperplane
 residual, and the unit-gain median evaluated on the physical quantities.
-The run uses the stricter of the requested tolerance and $10^{-10}$ and
-enables release for its duration. The event record's `accepted_index`
+Release is enabled for the run. A located switch's `accepted_index`
 identifies the first certified outgoing sample. An active-power endpoint
 has no outgoing sample. Use `EventReport::boundary` to distinguish it from
 an ambiguous or degenerate direction. The legacy termination enum has no
 variant for these boundaries.
+
+Run `cargo test --release --lib benchmark_modes -- --ignored --nocapture --test-threads=1`
+with or without `--features klu` before the test filter. Each row reports
+the median of five timed traces after one warm-up. Timing starts with
+the base solve, includes retries and event localization, and excludes
+case loading and host construction. Steps exclude the base sample.
 
 ## Event ports
 
