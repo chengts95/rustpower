@@ -38,6 +38,59 @@ pub struct PermIdx(pub usize);
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SolverReset;
 
+/// Schedule Phase (checkpoint save): plugins snapshot their own runtime state into plugin-local
+/// resources without coupling `KronHost` or outer drivers (CPF, N-1, QSTS) to concrete plugin types.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverSaveCheckpoint;
+
+/// Schedule Phase (checkpoint rollback): plugins restore their own runtime state from the last
+/// [`SolverSaveCheckpoint`].
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverRollback;
+
+/// Schedule Phase (loading propagation): propagates `HostState::loading_alpha` into any nested
+/// subdomain plugins without coupling `KronHost` or outer drivers to subdomain types.
+#[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SolverSyncLoading;
+
+/// Generic per-component checkpoint buffer installed by each plugin for its own runtime state.
+#[derive(Resource)]
+pub struct ComponentCheckpoint<T: Component + Clone>(pub Vec<(Entity, T)>);
+
+pub fn save_component_checkpoint_system<T: Component + Clone>(
+    q: Query<(Entity, &T)>,
+    mut ckpt: ResMut<ComponentCheckpoint<T>>,
+) {
+    ckpt.0.clear();
+    ckpt.0.extend(q.iter().map(|(e, c)| (e, c.clone())));
+}
+
+pub fn rollback_component_checkpoint_system<
+    T: Component<Mutability = bevy_ecs::component::Mutable> + Clone,
+>(
+    ckpt: Res<ComponentCheckpoint<T>>,
+    mut q: Query<&mut T>,
+) {
+    for &(ent, ref saved) in &ckpt.0 {
+        if let Ok(mut dst) = q.get_mut(ent) {
+            *dst = saved.clone();
+        }
+    }
+}
+
+/// Register a plugin-owned state component `T` into [`SolverSaveCheckpoint`] and [`SolverRollback`].
+pub fn register_checkpoint_component<
+    T: Component<Mutability = bevy_ecs::component::Mutable> + Clone,
+>(
+    app: &mut bevy_app::App,
+) {
+    if !app.world().contains_resource::<ComponentCheckpoint<T>>() {
+        app.insert_resource(ComponentCheckpoint::<T>(Vec::new()));
+        app.add_systems(SolverSaveCheckpoint, save_component_checkpoint_system::<T>);
+        app.add_systems(SolverRollback, rollback_component_checkpoint_system::<T>);
+    }
+}
+
 /// Schedule Phase 0b (pre-solve validation): pure ECS `Query` conflict & DOF gatekeepers
 /// halt execution before the Newton loop starts by writing `HostState.last_error`.
 #[derive(ScheduleLabel, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -389,6 +442,11 @@ impl HostState {
     }
 
     #[inline(always)]
+    pub fn is_step_apply_mode(&self) -> bool {
+        matches!(self.mode, SolveMode::Newton | SolveMode::Tangent) && self.last_error.is_none()
+    }
+
+    #[inline(always)]
     pub fn set_bus_polar(&mut self, i: usize, vm: f64, va: f64) {
         self.v_m[i] = vm;
         self.v_a[i] = va;
@@ -606,6 +664,12 @@ pub struct BorderPort {
     pub b_u: f64,
     /// If this port controls `|V_g|` of a host PV/Slack bus `g_perm`, records `Some(g_perm)`.
     pub host_pv_bus: Option<usize>,
+    /// Physical active-power balance retained as a border row.
+    pub active_balance: Option<usize>,
+    /// Incident voltage pin lifted for an event, not a Q-balance row.
+    pub voltage_pin: bool,
+    /// External control column driving (subdomain, scalar slot).
+    pub scalar_link: Option<(u64, usize)>,
     /// Optional reservation slot ID for generic modular border plugins (legacy Global path).
     pub custom_slot: Option<usize>,
 }
@@ -821,6 +885,9 @@ impl BorderTable {
         port.phi = 0.0;
         port.b_u = 0.0;
         port.host_pv_bus = host_pv_bus;
+        port.active_balance = None;
+        port.voltage_pin = false;
+        port.scalar_link = None;
         port.custom_slot = None;
         if let Some(g) = host_pv_bus {
             self.perm_to_vm_border[g] = idx;

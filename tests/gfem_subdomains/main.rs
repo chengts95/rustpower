@@ -4,6 +4,7 @@
 //! - `slackless_droop`: 0-Slack physical droop reference degeneration, pull-out collapse & sharing.
 //! - `localized_tiers`: Tier 0 Dirichlet vs Tier 1 `FrozenExternalEquivalent` vs Tier 2 exact.
 
+mod cpf_v2;
 mod localized_tiers;
 mod slackless_droop;
 mod tearing_n1;

@@ -23,7 +23,14 @@ use crate::{
 };
 
 use super::{
-    constraint_world::*, contract::*, kernel::*, plugins::slack_constraints::*, plugins::*,
+    constraint_world::*,
+    contract::*,
+    cpf_adapter::{CpfBorderState, CpfPortMode, eval_hyperplane_residual, host_bus_dalpha_pq},
+    flat_interchange::FlatControl,
+    kernel::*,
+    plugins::slack_constraints::*,
+    plugins::*,
+    subdomain::TieActiveInterchangeState,
     v2_model::*,
 };
 
@@ -55,6 +62,7 @@ struct DynEdgePos {
 struct AuxStencil {
     diag_pos: usize,
     sensor_pos: usize,
+    pcc_angle_pos: usize,
     member_start: usize,
     member_end: usize,
     vsc_p_pos: usize,
@@ -69,10 +77,19 @@ pub fn is_native_global(
     topo.is_some() && native.is_some()
 }
 
+/// Read-only world check identifying the Native 5-Segment Global CSC path.
+#[inline]
+pub fn is_world_native_global(world: &World) -> bool {
+    world.contains_resource::<ConstraintTopology>()
+        && world.contains_resource::<NativeGlobalWorkspace>()
+}
+
 /// Pure flat-array CSC direct-fill workspace for the Native 5-Segment Global solver.
 #[derive(Resource, Default)]
 pub struct NativeGlobalWorkspace {
     compiled_generation: u64,
+    compiled_has_cpf: bool,
+    pub(crate) last_d_alpha: f64,
     dyn_stencils: Vec<DynBusStencil>,
     dyn_edges: Vec<DynEdgePos>,
     aux_stencils: Vec<AuxStencil>,
@@ -90,6 +107,7 @@ pub struct NativeGlobalWorkspace {
     aux_rhs: Vec<f64>,
     aux_member_weight: Vec<f64>,
     aux_vsc_u: Vec<[f64; 2]>,
+    aux_pcc_row: Vec<[f64; 3]>,
     rhs: Vec<f64>,
 }
 
@@ -128,6 +146,8 @@ impl NativeGlobalWorkspace {
         self.aux_rhs.fill(0.0);
         self.aux_member_weight.fill(0.0);
         self.aux_vsc_u.fill([0.0; 2]);
+        self.aux_pcc_row.resize(n_aux, [0., 1., 0.]);
+        self.aux_pcc_row.fill([0., 1., 0.]);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -135,10 +155,12 @@ impl NativeGlobalWorkspace {
         &mut self,
         compile_gen: u64,
         grid: &HostGrid,
+        q_flat: &Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
         q_ds: &Query<(&PermIdx, &DistributedSlack)>,
         q_rvc: &Query<(&PermIdx, &CoordinatedRvc)>,
         q_vsc: &Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
         q_star: &Query<(&PermIdx, &PowerPort, &StarPlant)>,
+        has_cpf: bool,
         ws: &mut MatrixWorkspace<S>,
     ) {
         let n0 = grid.n_state();
@@ -148,14 +170,15 @@ impl NativeGlobalWorkspace {
         let n_dyn = grid.n_dyn;
         let n_aux = grid.n_aux;
         let n_mat = grid.global_mat_dim();
+        let total_dim = n_mat + usize::from(has_cpf);
 
         let cp = grid.y_host.col_offsets();
         let ri = grid.y_host.row_indices();
 
         // 1. Collect CSC row lists for every column:
         //    - cols `0..n0`: only tail rows `>= n0` (prefix `0..n0` comes verbatim from `grid.j_pat`)
-        //    - cols `n0..n_mat`: full row lists
-        let mut extra_rows: Vec<Vec<usize>> = vec![Vec::new(); n_mat];
+        //    - cols `n0..total_dim`: full row lists
+        let mut extra_rows: Vec<Vec<usize>> = vec![Vec::new(); total_dim];
 
         for d in 0..n_dyn {
             let g = n_static + d;
@@ -211,6 +234,25 @@ impl NativeGlobalWorkspace {
             })
             .collect();
 
+        for (perm, flat, _) in q_flat {
+            let a = perm.0 - grid.n_host;
+            let aux = grid.global_aux_idx(perm.0);
+            for i in flat.endpoints() {
+                let p = grid.orig_to_host_perm[i];
+                for col in [grid.global_va_idx(p), grid.global_vm_idx(p)] {
+                    if col != usize::MAX {
+                        extra_rows[col].push(aux);
+                    }
+                }
+            }
+            for &i in &flat.members {
+                let r = grid.global_va_idx(grid.orig_to_host_perm[i]);
+                aux_raw[a].member_rows.push(r);
+                if r != usize::MAX {
+                    extra_rows[aux].push(r);
+                }
+            }
+        }
         for (perm, ds) in q_ds {
             if !grid.is_aux_perm(perm.0) {
                 continue;
@@ -261,6 +303,9 @@ impl NativeGlobalWorkspace {
             let bus = port.bus;
             let sensor_col = grid.global_vm_idx(bus);
             let p_row = grid.global_va_idx(bus);
+            if p_row != usize::MAX {
+                extra_rows[p_row].push(aux_col);
+            }
             let q_row = grid.global_vm_idx(bus);
             aux_raw[a].sensor_col = sensor_col;
             aux_raw[a].vsc_p_row = p_row;
@@ -302,12 +347,20 @@ impl NativeGlobalWorkspace {
             let aux_col = n0 + 2 * n_dyn + a;
             extra_rows[aux_col].push(aux_col);
         }
+        if has_cpf {
+            let cpf_idx = n_mat;
+            for col in 0..n_mat {
+                extra_rows[col].push(cpf_idx);
+                extra_rows[cpf_idx].push(col);
+            }
+            extra_rows[cpf_idx].push(cpf_idx);
+        }
 
         // 2. Build CSC `col_ptrs` and `row_indices` in one linear pass (preserving exact `j_pat` prefix).
         let base_nnz = grid.j_pat.j_row_indices.len();
         let extra_est: usize = extra_rows.iter().map(Vec::len).sum();
         ws.col_ptrs.clear();
-        ws.col_ptrs.reserve(n_mat + 1);
+        ws.col_ptrs.reserve(total_dim + 1);
         ws.row_indices.clear();
         ws.row_indices.reserve(base_nnz + extra_est);
         self.all_tail_positions.clear();
@@ -337,6 +390,13 @@ impl NativeGlobalWorkspace {
                 self.all_tail_positions.push(pos);
             }
             ws.col_ptrs.push(ws.row_indices.len());
+        }
+        if has_cpf {
+            let cpf_idx = n_mat;
+            for col in 0..=cpf_idx {
+                debug_assert_eq!(ws.row_indices[ws.col_ptrs[col + 1] - 1], cpf_idx);
+            }
+            debug_assert_eq!(ws.col_ptrs[cpf_idx + 1] - ws.col_ptrs[cpf_idx], cpf_idx + 1);
         }
 
         // 3. Precompute direct `usize` CSC value offsets ONCE (zero lookup during Newton!).
@@ -451,7 +511,16 @@ impl NativeGlobalWorkspace {
             } else {
                 usize::MAX
             };
+            let pcc_angle_pos = if raw.vsc_p_row != usize::MAX
+                && raw.sensor_col != usize::MAX
+                && extra_rows[raw.vsc_p_row].binary_search(&aux_col).is_ok()
+            {
+                find_csc_pos(&ws.col_ptrs, &ws.row_indices, aux_col, raw.vsc_p_row)
+            } else {
+                usize::MAX
+            };
             self.aux_stencils.push(AuxStencil {
+                pcc_angle_pos,
                 diag_pos,
                 sensor_pos,
                 member_start,
@@ -463,12 +532,13 @@ impl NativeGlobalWorkspace {
         self.aux_member_weight
             .resize(self.aux_member_pos.len(), 0.0);
 
-        self.rhs.resize(n_mat, 0.0);
+        self.rhs.resize(total_dim, 0.0);
         ws.j_values.clear();
         ws.j_values.resize(ws.row_indices.len(), 0.0);
         ws.solver.reset();
         ws.symbolic_ready = false;
         self.compiled_generation = compile_gen;
+        self.compiled_has_cpf = has_cpf;
     }
 }
 
@@ -480,6 +550,8 @@ pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
     topo: Res<ConstraintTopology>,
     grid: Res<HostGrid>,
     state: Res<HostState>,
+    cpf: Option<Res<CpfBorderState>>,
+    q_flat: Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
     q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
@@ -491,8 +563,19 @@ pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
         return;
     }
     let compile_gen = topo.compile_generation();
-    if native.compiled_generation != compile_gen {
-        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &q_star, &mut ws);
+    let has_cpf = cpf.is_some();
+    if native.compiled_generation != compile_gen || native.compiled_has_cpf != has_cpf {
+        native.rebuild(
+            compile_gen,
+            &grid,
+            &q_flat,
+            &q_ds,
+            &q_rvc,
+            &q_vsc,
+            &q_star,
+            has_cpf,
+            &mut ws,
+        );
     }
 }
 
@@ -506,38 +589,39 @@ pub fn native_global_reset_system(mut q: Query<&mut DynamicAugmentedBus>) {
 /// `PreSet::Condense1Port` (Native Global only): inject active/reactive power from external
 /// `DistributedSlack` / `CoordinatedRvc` onto any `StaticNode` PQ/PV member buses BEFORE
 /// `ActivateQlim` refreshes `s_calc_total`.
+#[allow(clippy::too_many_arguments)]
 pub fn native_global_static_injections_system(
     topo: Option<Res<ConstraintTopology>>,
     native: Option<Res<NativeGlobalWorkspace>>,
+    cpf: Option<Res<CpfBorderState>>,
     grid: Res<HostGrid>,
+    cfg: Res<QlimControlConfig>,
     state: Res<HostState>,
     mut ports: ResMut<PortStampTable>,
-    q_ds: Query<(&PermIdx, &DistributedSlack)>,
-    q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
+    q_ds: Query<(&PermIdx, &DistributedSlack, &CoordValue)>,
+    q_rvc: Query<(&PermIdx, &CoordinatedRvc, &CoordValue)>,
 ) {
     if topo.is_none() || native.is_none() || state.last_error.is_some() {
         return;
     }
     let n_active = grid.n_active();
     let npq = grid.npq;
-    let iter = state.iter;
+    let cpf_active = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, CpfPortMode::FixedLoading));
+    let active_pass = state.iter >= 1 || cfg.purpose.is_frozen_branch() || cpf_active;
 
-    for (perm, ds) in &q_ds {
+    for (perm, ds, cv) in &q_ds {
         if !grid.is_aux_perm(perm.0) {
             continue;
         }
         let rho = state.z[perm.0 - grid.n_host];
-        let enforce = ds.enforce_limits && iter >= 1;
+        let enforce = ds.enforce_limits && active_pass;
         for m in &ds.members {
             if m.perm >= n_active {
                 continue;
             }
-            let raw = m.base_pu + m.weight * rho;
-            let p_inj = if enforce {
-                raw.clamp(m.min_pu, m.max_pu)
-            } else {
-                raw
-            };
+            let (p_inj, _) = cv.member(m, rho, enforce, cfg.purpose.is_frozen_branch());
             ports.accumulate(PortStampEntry {
                 host_perm_s: m.perm,
                 s_port: Complex64::new(-p_inj, 0.0),
@@ -546,22 +630,17 @@ pub fn native_global_static_injections_system(
         }
     }
 
-    for (perm, rvc) in &q_rvc {
+    for (perm, rvc, cv) in &q_rvc {
         if !grid.is_aux_perm(perm.0) {
             continue;
         }
         let rho_q = state.z[perm.0 - grid.n_host];
-        let enforce = rvc.enforce_limits && iter >= 1;
+        let enforce = rvc.enforce_limits && active_pass;
         for m in &rvc.members {
             if m.perm >= npq {
                 continue;
             }
-            let raw = m.base_pu + m.weight * rho_q;
-            let q_inj = if enforce {
-                raw.clamp(m.min_pu, m.max_pu)
-            } else {
-                raw
-            };
+            let (q_inj, _) = cv.member(m, rho_q, enforce, cfg.purpose.is_frozen_branch());
             ports.accumulate(PortStampEntry {
                 host_perm_s: m.perm,
                 s_port: Complex64::new(0.0, -q_inj),
@@ -578,6 +657,7 @@ pub fn native_global_static_injections_system(
 pub fn native_global_eval_system(
     topo: Option<Res<ConstraintTopology>>,
     native: Option<ResMut<NativeGlobalWorkspace>>,
+    cpf: Option<Res<CpfBorderState>>,
     grid: Res<HostGrid>,
     cfg: Res<QlimControlConfig>,
     ports: Res<PortStampTable>,
@@ -617,6 +697,10 @@ pub fn native_global_eval_system(
     let n_dyn = grid.n_dyn;
     let n_aux = grid.n_aux;
     let iter = state.iter;
+    let cpf_active = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, CpfPortMode::FixedLoading));
+    let active_pass = iter >= 1 || cfg.purpose.is_frozen_branch() || cpf_active;
     let alpha_load = state.loading_alpha;
 
     native.ensure_iter_buffers(n_dyn, n_aux);
@@ -629,26 +713,20 @@ pub fn native_global_eval_system(
         }
         let a = perm.0 - grid.n_host;
         let r = ds.sensor_perm;
-        if ds.enforce_limits && iter == 0 {
+        if ds.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = ds.enforce_limits && iter >= 1;
+        let enforce = ds.enforce_limits && active_pass;
         let rho = state.z[a];
         cv.value = rho;
+        if cfg.purpose.allows_reclassify() {
+            cv.branch_rho = enforce.then_some(rho);
+        }
 
         let mut any_unsat = false;
         let m_base = native.aux_stencils[a].member_start;
         for (m_idx, m) in ds.members.iter().enumerate() {
-            let raw = m.base_pu + m.weight * rho;
-            let (p_val, clamped) = if !enforce {
-                (raw, false)
-            } else if raw > m.max_pu {
-                (m.max_pu, true)
-            } else if raw < m.min_pu {
-                (m.min_pu, true)
-            } else {
-                (raw, false)
-            };
+            let (p_val, clamped) = cv.member(m, rho, enforce, cfg.purpose.is_frozen_branch());
             if grid.is_dynamic_bus(m.perm) {
                 native.dyn_p_extra[m.perm - n_static] += p_val;
             }
@@ -677,12 +755,15 @@ pub fn native_global_eval_system(
         }
         let a = perm.0 - grid.n_host;
         let t = rvc.sensor_perm;
-        if rvc.enforce_limits && iter == 0 {
+        if rvc.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = rvc.enforce_limits && iter >= 1;
+        let enforce = rvc.enforce_limits && active_pass;
         let rho_q = state.z[a];
         cv.value = rho_q;
+        if cfg.purpose.allows_reclassify() {
+            cv.branch_rho = enforce.then_some(rho_q);
+        }
 
         let mut m_min = f64::INFINITY;
         let mut m_max = f64::NEG_INFINITY;
@@ -690,14 +771,14 @@ pub fn native_global_eval_system(
         for m in &rvc.members {
             m_min = m_min.min((m.min_pu - m.base_pu) / m.weight);
             m_max = m_max.max((m.max_pu - m.base_pu) / m.weight);
-            let raw = m.base_pu + m.weight * rho_q;
-            let clamped = enforce && (raw > m.max_pu || raw < m.min_pu);
+            let (_, clamped) = cv.member(m, rho_q, enforce, cfg.purpose.is_frozen_branch());
             if !clamped {
                 any_unsat = true;
             }
         }
-        let gamma = (cfg.gamma_scale * diag_abs_b(&grid, t)).max(1.0);
-        let (regulating, m_lim) = eval_box_mcp_stateless(
+        let gamma = cfg.gamma(diag_abs_b(&grid, t));
+        let (regulating, m_lim) = cfg.select_box(
+            &mut cv.branch,
             rho_q,
             state.v_m[t],
             rvc.target_vm_pu,
@@ -706,20 +787,11 @@ pub fn native_global_eval_system(
             gamma,
             enforce,
         );
-        let active = regulating && any_unsat;
+        let active = regulating && (any_unsat || cfg.purpose.is_frozen_branch());
 
         let m_base = native.aux_stencils[a].member_start;
         for (m_idx, m) in rvc.members.iter().enumerate() {
-            let raw = m.base_pu + m.weight * rho_q;
-            let (q_val, clamped) = if !enforce {
-                (raw, false)
-            } else if raw > m.max_pu {
-                (m.max_pu, true)
-            } else if raw < m.min_pu {
-                (m.min_pu, true)
-            } else {
-                (raw, false)
-            };
+            let (q_val, clamped) = cv.member(m, rho_q, enforce, cfg.purpose.is_frozen_branch());
             if grid.is_dynamic_bus(m.perm) {
                 native.dyn_q_extra[m.perm - n_static] += q_val;
             }
@@ -739,16 +811,17 @@ pub fn native_global_eval_system(
     }
 
     // 3. Evaluate External Aux: VSC PccVoltage
-    for (perm, port, conv, ctrl, st) in &q_vsc {
+    for (perm, _port, conv, ctrl, st) in &q_vsc {
         if !conv.in_service || !grid.is_aux_perm(perm.0) {
             continue;
         }
-        let VscReactiveControl::PccVoltage { v_set_pu } = ctrl.reactive else {
+        let VscReactiveControl::PccVoltage { .. } = ctrl.reactive else {
             continue;
         };
         let a = perm.0 - grid.n_host;
         if st.pcc_mode == RemoteMode::Regulating {
-            let phi = state.v_m[port.bus] - v_set_pu;
+            let phi = st.pcc_phi;
+            native.aux_pcc_row[a] = st.pcc_row;
             native.aux_active[a] = true;
             native.aux_vsc_u[a] = st.u_lambda_port;
             native.aux_rhs[a] = -phi;
@@ -780,7 +853,7 @@ pub fn native_global_eval_system(
     }
 
     // 4. Evaluate all DynamicNode buses (`perm ∈ n_static_buses .. n_host`)
-    for (perm, mut db, pin_va, act_p, react_p, pin_vm, act_q, react_q) in &mut q_dyn {
+    for (perm, mut db, pin_va, act_p, mut react_p, pin_vm, act_q, mut react_q) in &mut q_dyn {
         let g = perm.0;
         if !grid.is_dynamic_bus(g) {
             continue;
@@ -797,16 +870,20 @@ pub fn native_global_eval_system(
         let mut emit_phys_p = true;
         let mut p_spec_extra = native.dyn_p_extra[d];
         if let (Some(pin), Some(act)) = (pin_va, act_p) {
-            if let Some(mut rp) = react_p {
+            let mut branch = react_p.as_ref().map(|r| r.branch).unwrap_or_default();
+            if let Some(ref mut rp) = react_p {
                 rp.value = p_gen - act.base_pu;
                 rp.border_handle = None;
             }
-            if act.enforce_limits && iter == 0 {
+            if act.enforce_limits && !active_pass {
                 state.force_continue = true;
             }
-            let enforce_p = act.enforce_limits && iter >= 1;
+            let enforce_p = act.enforce_limits && active_pass;
             if db.sole_va_on_island {
-                if act.enforce_limits && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7) {
+                if cfg.purpose.allows_reclassify()
+                    && act.enforce_limits
+                    && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7)
+                {
                     if iter >= 2 {
                         state.last_error = Some(format!(
                             "ActivePowerExhausted: sole bounded Slack on island {} exceeded P_lim ({p_gen:.4} not in [{:.4}, {:.4}])",
@@ -821,8 +898,9 @@ pub fn native_global_eval_system(
                 native.dyn_va_rhs[d] = -phi;
                 extra = extra.max(phi.abs());
             } else {
-                let gamma = (cfg.gamma_scale * diag_abs_b(&grid, g)).max(1.0);
-                let (reg_p, p_lim) = eval_box_mcp_stateless(
+                let gamma = cfg.gamma(diag_abs_b(&grid, g));
+                let (reg_p, p_lim) = cfg.select_box(
+                    &mut branch,
                     p_gen,
                     state.v_a[g],
                     pin.target_va_rad,
@@ -831,6 +909,9 @@ pub fn native_global_eval_system(
                     gamma,
                     enforce_p,
                 );
+                if let Some(mut rp) = react_p {
+                    rp.branch = branch;
+                }
                 if reg_p {
                     emit_phys_p = false;
                     let phi = state.v_a[g] - pin.target_va_rad;
@@ -854,7 +935,7 @@ pub fn native_global_eval_system(
         let mut emit_phys_q = true;
         let mut q_spec_extra = native.dyn_q_extra[d];
         if let (Some(pin), Some(act)) = (pin_vm, act_q) {
-            if let Some(mut rq) = react_q {
+            if let Some(ref mut rq) = react_q {
                 rq.value = q_gen - act.base_pu;
                 rq.border_handle = None;
             }
@@ -862,31 +943,35 @@ pub fn native_global_eval_system(
             if act.enforce_limits && cfg.enable_local_qlim && !cfg.qlim_active {
                 state.force_continue = true;
             }
-            let gamma = (cfg.gamma_scale * diag_abs_b(&grid, g)).max(1.0);
-            let (reg_q, q_lim) = eval_box_mcp_stateless(
+            use crate::qlim::kernels::BoxBranch;
+            let mut branch = match db.q_mode.unwrap_or(LocalPvMode::Pv) {
+                LocalPvMode::Pv => BoxBranch::Interior,
+                LocalPvMode::QMin => BoxBranch::Lower,
+                LocalPvMode::QMax => BoxBranch::Upper,
+            };
+            let (reg_q, q_lim) = cfg.select_box(
+                &mut branch,
                 q_gen,
                 vmg,
                 pin.target_vm_pu,
                 act.min_pu,
                 act.max_pu,
-                gamma,
+                cfg.gamma(diag_abs_b(&grid, g)),
                 enforce_q,
             );
+            if cfg.purpose.allows_reclassify() {
+                if let Some(rq) = react_q {
+                    rq.into_inner().branch = branch;
+                }
+                db.q_mode = Some(branch.local(LocalPvMode::Pv, true));
+            }
             if reg_q {
                 emit_phys_q = false;
-                db.q_mode = Some(LocalPvMode::Pv);
                 let phi = vmg - pin.target_vm_pu;
                 native.dyn_vm_rhs[d] = -phi;
                 extra = extra.max(phi.abs());
             } else {
                 q_spec_extra = q_lim;
-                db.q_mode = Some(
-                    if (q_lim - act.max_pu).abs() <= (q_lim - act.min_pu).abs() {
-                        LocalPvMode::QMax
-                    } else {
-                        LocalPvMode::QMin
-                    },
-                );
             }
         } else {
             db.q_mode = None;
@@ -926,31 +1011,83 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     topo: Res<ConstraintTopology>,
     grid: Res<HostGrid>,
     ports: Res<PortStampTable>,
+    border: Res<BorderTable>,
+    remote_q: Query<(&RemoteRvcSpec, &RemoteRvcState)>,
+    q_flat: Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
     q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
+    cpf: Option<Res<CpfBorderState>>,
     mut state: ResMut<HostState>,
     mut ws: ResMut<MatrixWorkspace<S>>,
     mut native: ResMut<NativeGlobalWorkspace>,
+    events: Option<Res<super::EventTable>>,
 ) {
-    state.last_error = None;
+    if state.last_error.is_some() {
+        return;
+    }
     state.schur_fallback_used = false;
+    if !border.is_empty() {
+        state.last_error = Some(
+            "GlobalAugmentedMatrixPlugin (NativeGlobal) does not support multi-bus SubdomainHost Schur borders; use HostMatrixPlugin or SubstructurePolicy::FlattenAll".into(),
+        );
+        return;
+    }
 
     let t_asm = Instant::now();
     let compile_gen = topo.compile_generation();
-    if native.compiled_generation != compile_gen {
-        native.rebuild(compile_gen, &grid, &q_ds, &q_rvc, &q_vsc, &q_star, &mut ws);
+    let has_cpf = cpf.is_some();
+    if native.compiled_generation != compile_gen || native.compiled_has_cpf != has_cpf {
+        native.rebuild(
+            compile_gen,
+            &grid,
+            &q_flat,
+            &q_ds,
+            &q_rvc,
+            &q_vsc,
+            &q_star,
+            has_cpf,
+            &mut ws,
+        );
     }
 
     let n0 = grid.n_state();
+    let npq = grid.npq;
+    let n_active = grid.n_active();
+    let n_static = grid.n_static_buses();
     let n_dyn = grid.n_dyn;
     let n_aux = grid.n_aux;
     let n_mat = grid.global_mat_dim();
+    let total_dim = n_mat + usize::from(has_cpf);
+
+    let cpf_active = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, CpfPortMode::FixedLoading));
+    let is_cpf_tangent = cpf
+        .as_ref()
+        .is_some_and(|c| matches!(c.mode, CpfPortMode::Tangent { .. }));
+    for (perm, flat, st) in &q_flat {
+        let a = perm.0 - grid.n_host;
+        native.aux_active[a] = st.is_regulating();
+        native.aux_rhs[a] = -flat.phi;
+        let start = native.aux_stencils[a].member_start;
+        native.aux_member_weight[start..start + flat.weights.len()].copy_from_slice(&flat.weights);
+    }
+    if is_cpf_tangent {
+        state.f0.fill(0.0);
+        native.dyn_va_rhs.fill(0.0);
+        native.dyn_vm_rhs.fill(0.0);
+        native.aux_rhs.fill(0.0);
+    }
+    let mut cpf_rhs = 0.0_f64;
 
     {
         let MatrixWorkspace {
-            col_ptrs, j_values, ..
+            col_ptrs,
+            row_indices,
+            j_values,
+            ..
         } = ws.as_mut();
 
         // 1. Clear all non-J0 CSC entries in one contiguous pass.
@@ -969,14 +1106,17 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
         }
 
         // 3. Direct-fill dynamic buses `0..n_dyn` (zero binary search, zero BorderPort!).
-        //    Any pinned variable with zero RHS (`!emit && |rhs| <= 1e-14`) has exact zero step
+        //    Any pinned variable with zero RHS (`!emit && rhs == 0`) has exact zero step
         //    `dx == 0`, so we leave its column entries at their default `0.0` (isolated `1.0` diag).
-        let n_static = grid.n_static_buses();
         let y = grid.y_host.values();
-        let is_va_active =
-            |d_idx: usize| native.dyn_emit_phys_p[d_idx] || native.dyn_va_rhs[d_idx].abs() > 1e-14;
-        let is_vm_active =
-            |d_idx: usize| native.dyn_emit_phys_q[d_idx] || native.dyn_vm_rhs[d_idx].abs() > 1e-14;
+        // Incident E columns can move a pinned voltage even with zero Newton RHS.
+        let incident = events.as_ref().is_some_and(|t| !t.selected.is_empty());
+        let is_va_active = |d_idx: usize| {
+            incident || native.dyn_emit_phys_p[d_idx] || native.dyn_va_rhs[d_idx] != 0.
+        };
+        let is_vm_active = |d_idx: usize| {
+            incident || native.dyn_emit_phys_q[d_idx] || native.dyn_vm_rhs[d_idx] != 0.
+        };
 
         for d in 0..n_dyn {
             let st = native.dyn_stencils[d];
@@ -1090,7 +1230,11 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
             let st = native.aux_stencils[a];
             if native.aux_active[a] {
                 if st.sensor_pos != usize::MAX {
-                    j_values[st.sensor_pos] = 1.0;
+                    j_values[st.sensor_pos] = native.aux_pcc_row[a][1];
+                }
+                j_values[st.diag_pos] = native.aux_pcc_row[a][2];
+                if st.pcc_angle_pos != usize::MAX {
+                    j_values[st.pcc_angle_pos] = native.aux_pcc_row[a][0];
                 }
                 for k in st.member_start..st.member_end {
                     let pos = native.aux_member_pos[k];
@@ -1108,9 +1252,104 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
                 j_values[st.diag_pos] = 1.0;
             }
         }
+
+        for (perm, flat, st) in &q_flat {
+            if !st.is_regulating() {
+                continue;
+            }
+            let aux = grid.global_aux_idx(perm.0);
+            for &(p, [da, dv]) in &flat.gradient {
+                for (c, x) in [(grid.global_va_idx(p), da), (grid.global_vm_idx(p), dv)] {
+                    if c != usize::MAX {
+                        j_values[find_csc_pos(col_ptrs, row_indices, aux, c)] += x;
+                    }
+                }
+            }
+        }
+
+        // 4b. Direct-fill O(1) CPF continuation column & hyperplane row (`cpf_idx = n_mat`).
+        if let Some(ref cpf_state) = cpf {
+            let cpf_idx = n_mat;
+            let cpf_col_base = col_ptrs[cpf_idx];
+            let mut fill_cpf_dalpha_and_plane =
+                |plane_tangent: Option<&crate::cpf::ContinuationCoords>| {
+                    for i in 0..n_active {
+                        let (dp, dq) = host_bus_dalpha_pq(&grid, &ports, i, true);
+                        j_values[cpf_col_base + i] = dp;
+                        if i < npq {
+                            j_values[cpf_col_base + n_active + i] = dq;
+                        }
+                    }
+                    for d in 0..n_dyn {
+                        let g = n_static + d;
+                        let (dp, dq) = host_bus_dalpha_pq(&grid, &ports, g, false);
+                        if native.dyn_emit_phys_p[d] {
+                            j_values[cpf_col_base + n0 + 2 * d] = dp;
+                        }
+                        if native.dyn_emit_phys_q[d] {
+                            j_values[cpf_col_base + n0 + 2 * d + 1] = dq;
+                        }
+                    }
+                    if let Some(pt) = plane_tangent {
+                        for i in 0..n_active {
+                            let orig = grid.perm_to_orig[i];
+                            if orig < pt.va.len() {
+                                j_values[col_ptrs[i + 1] - 1] = pt.va[orig];
+                            }
+                            if i < npq && orig < pt.vm.len() {
+                                j_values[col_ptrs[n_active + i + 1] - 1] = pt.vm[orig];
+                            }
+                        }
+                        for d in 0..n_dyn {
+                            let orig = grid.perm_to_orig[n_static + d];
+                            let col = n0 + 2 * d;
+                            if orig < pt.va.len() {
+                                j_values[col_ptrs[col + 1] - 1] = pt.va[orig];
+                            }
+                            if orig < pt.vm.len() {
+                                j_values[col_ptrs[col + 2] - 1] = pt.vm[orig];
+                            }
+                        }
+                        j_values[cpf_col_base + cpf_idx] = pt.lambda;
+                    } else {
+                        j_values[cpf_col_base + cpf_idx] = 1.0;
+                    }
+                };
+
+            match &cpf_state.mode {
+                CpfPortMode::FixedLoading => {
+                    j_values[cpf_col_base + cpf_idx] = 1.0;
+                    cpf_rhs = 0.0;
+                }
+                CpfPortMode::Tangent { prev_tangent } => {
+                    fill_cpf_dalpha_and_plane(prev_tangent.as_ref());
+                    cpf_rhs = 1.0;
+                }
+                CpfPortMode::Corrector { pred, tangent } => {
+                    if let Some(t) = events.as_deref()
+                        && let Some(id) = &t.locate
+                    {
+                        let Some(e) = t.get(id) else {
+                            state.last_error = Some("Native CPF event port disappeared".into());
+                            return;
+                        };
+                        fill_cpf_dalpha_and_plane(None);
+                        for &(j, h) in &e.row {
+                            j_values[col_ptrs[j + 1] - 1] += h;
+                        }
+                        j_values[cpf_col_base + cpf_idx] = e.h_lambda;
+                        cpf_rhs = -(e.value + e.correction);
+                    } else {
+                        fill_cpf_dalpha_and_plane(Some(tangent));
+                        cpf_rhs =
+                            -eval_hyperplane_residual(&grid, &state, &remote_q, pred, tangent);
+                    }
+                }
+            }
+        }
     }
 
-    // 5. Fill RHS `[ -f0 | dyn_va_rhs, dyn_vm_rhs | aux_rhs ]`.
+    // 5. Fill RHS `[ -f0 | dyn_va_rhs, dyn_vm_rhs | aux_rhs | (optional) cpf_rhs ]`.
     for r in 0..n0 {
         native.rhs[r] = -state.f0[r];
     }
@@ -1121,8 +1360,11 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     for a in 0..n_aux {
         native.rhs[n0 + 2 * n_dyn + a] = native.aux_rhs[a];
     }
+    if has_cpf {
+        native.rhs[n_mat] = cpf_rhs;
+    }
 
-    ws.k_max = ws.k_max.max(2 * n_dyn + n_aux);
+    ws.k_max = ws.k_max.max(2 * n_dyn + n_aux + usize::from(cpf_active));
     ws.timings.assemble += t_asm.elapsed();
 
     // 6. Factor & solve single sparse augmented system.
@@ -1134,7 +1376,7 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
         j_values,
         ..
     } = ws.as_mut();
-    let solve_result = solver.solve(col_ptrs, row_indices, j_values, &mut native.rhs, n_mat);
+    let solve_result = solver.solve(col_ptrs, row_indices, j_values, &mut native.rhs, total_dim);
     ws.timings.factor += t_factor.elapsed();
     if let Err(err) = solve_result {
         state.last_error = Some(format!("native global matrix solve failed: {err}"));
@@ -1155,5 +1397,6 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
         .copy_from_slice(&native.rhs[n0..n0 + 2 * n_dyn]);
     state.dz.resize(n_aux, 0.0);
     state.dz.copy_from_slice(&native.rhs[n0 + 2 * n_dyn..n_mat]);
+    native.last_d_alpha = if has_cpf { native.rhs[n_mat] } else { 0.0 };
     state.du.clear();
 }

@@ -8,19 +8,16 @@ use bevy_ecs::prelude::*;
 use num_complex::Complex64;
 
 use crate::qlim::{
-    kernels::{RemoteMode, fill_remote_u_col_sparse},
+    kernels::{RemoteMode, fill_remote_u_col_sparse, remote_slopes},
     model::PreparedRemoteGroup,
 };
 
 use super::{
-    super::{
-        contract::{
-            BorderHandle, BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable,
-            PostSet, PreSet, SolveMode, SolverPost, SolverPre, SolverReset,
-        },
-        math::classify_scalar_rvc,
+    super::contract::{
+        BorderHandle, BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable, PostSet,
+        PreSet, SolverPost, SolverPre, SolverReset, register_checkpoint_component,
     },
-    ConstraintSchedulePlugin, QlimControlConfig,
+    ConstraintSchedulePlugin, EvaluationPurpose, QlimControlConfig,
 };
 
 /// Explicit deterministic commands for dynamic remote control (zero `Changed<T>`).
@@ -50,6 +47,7 @@ pub struct RemoteRvcState {
     pub v_set_pu: f64,
     pub lambda: f64,
     pub(crate) mode: RemoteMode,
+    pub(crate) branch_lambda: f64,
     pub conflicting: bool,
     pub border_handle: Option<BorderHandle>,
 }
@@ -61,6 +59,7 @@ impl RemoteRvcState {
             v_set_pu: spec.group.v_set_pu,
             lambda: 0.0_f64.clamp(spec.group.lambda_min, spec.group.lambda_max),
             mode: RemoteMode::Regulating,
+            branch_lambda: 0.0_f64.clamp(spec.group.lambda_min, spec.group.lambda_max),
             conflicting: false,
             border_handle: None,
         }
@@ -110,17 +109,32 @@ fn remote_rvc_flush_commands_system(
 }
 
 fn remote_rvc_pre_inject_system(
+    cfg: Res<QlimControlConfig>,
     mut ports: ResMut<PortStampTable>,
-    q: Query<(&RemoteRvcSpec, &RemoteRvcState)>,
+    mut q: Query<(&RemoteRvcSpec, &mut RemoteRvcState)>,
 ) {
-    for (spec, st) in &q {
+    for (spec, mut st) in &mut q {
         if !st.enabled {
             continue;
         }
-        for m in &spec.group.members {
+        if cfg.purpose.allows_reclassify() {
+            st.branch_lambda = st.lambda;
+        }
+        let at = st.branch_lambda;
+        for (m, slope) in spec
+            .group
+            .members
+            .iter()
+            .zip(remote_slopes(&spec.group, at))
+        {
+            let dq = if st.mode == RemoteMode::Regulating {
+                slope * (st.lambda - at)
+            } else {
+                0.
+            };
             ports.accumulate(PortStampEntry {
                 host_perm_s: m.perm_bus,
-                s_port: Complex64::new(0.0, -m.q_at(st.lambda)),
+                s_port: Complex64::new(0.0, -(m.q_at(at) + dq)),
                 ..Default::default()
             });
         }
@@ -146,7 +160,7 @@ fn remote_rvc_emit_border_system(
         let target_perm = spec.group.target_perm_bus;
         let v_t = state.v_m[target_perm];
         let gamma = cfg.gamma_scale * spec.group.b_scale;
-        let (mode, res) = classify_scalar_rvc(
+        let (mode, res) = cfg.remote(
             st.lambda,
             v_t,
             st.v_set_pu,
@@ -154,7 +168,6 @@ fn remote_rvc_emit_border_system(
             spec.group.lambda_max,
             gamma,
             st.mode,
-            true,
         );
         st.mode = mode;
 
@@ -171,7 +184,13 @@ fn remote_rvc_emit_border_system(
         port.u_col.clear();
         port.w_row.clear();
         port.c_row.clear();
-        fill_remote_u_col_sparse(&spec.group, mode, st.lambda, n_active, &mut port.u_col);
+        fill_remote_u_col_sparse(
+            &spec.group,
+            mode,
+            st.branch_lambda,
+            n_active,
+            &mut port.u_col,
+        );
         match mode {
             RemoteMode::Regulating => {
                 if target_perm < npq {
@@ -188,10 +207,11 @@ fn remote_rvc_emit_border_system(
 }
 
 fn remote_rvc_post_system(
+    cfg: Res<QlimControlConfig>,
     state: Res<HostState>,
     mut q: Query<(&RemoteRvcSpec, &mut RemoteRvcState)>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
     let damp = state.damping;
@@ -201,6 +221,15 @@ fn remote_rvc_post_system(
         };
         if state.schur_fallback_used && st.mode == RemoteMode::Regulating {
             st.conflicting = true;
+        }
+        if matches!(
+            cfg.purpose,
+            EvaluationPurpose::EventScreen
+                | EvaluationPurpose::LocateEvent
+                | EvaluationPurpose::Directional
+        ) {
+            st.lambda += damp * state.du[handle.0];
+            continue;
         }
         st.lambda = (st.lambda + damp * state.du[handle.0])
             .clamp(spec.group.lambda_min, spec.group.lambda_max);
@@ -218,9 +247,11 @@ pub struct RemoteRvcPlugin;
 
 impl Plugin for RemoteRvcPlugin {
     fn build(&self, app: &mut App) {
+        crate::kron_ecs::nonsmooth_cpf::events::remote_events(app);
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
+        register_checkpoint_component::<RemoteRvcState>(app);
         if !app.world().contains_resource::<RemoteRvcCommandPipe>() {
             app.insert_resource(RemoteRvcCommandPipe::default());
         }

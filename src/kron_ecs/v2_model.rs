@@ -656,6 +656,7 @@ pub struct StarPlantPlugin;
 
 impl Plugin for StarPlantPlugin {
     fn build(&self, app: &mut App) {
+        crate::kron_ecs::nonsmooth_cpf::events::star_events(app);
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
@@ -664,6 +665,7 @@ impl Plugin for StarPlantPlugin {
             claim_star_plant_dofs_system.in_set(ValidateSet::ClaimDofs),
         );
         app.add_systems(SolverReset, star_plant_reset_system);
+        register_checkpoint_component::<StarPlantState>(app);
         app.add_systems(
             SolverCompile,
             reserve_star_plant_borders_system
@@ -681,9 +683,7 @@ impl Plugin for StarPlantPlugin {
         );
         app.add_systems(
             SolverPost,
-            star_plant_post_update_system
-                .in_set(PostSet::ApplyUpdates)
-                .run_if(not(is_native_global)),
+            star_plant_post_update_system.in_set(PostSet::ApplyUpdates),
         );
     }
 }
@@ -760,7 +760,8 @@ fn reserve_star_plant_borders_system(
 }
 
 /// Solve one 2x2 internal GSU unit `(P_g(v_g, v_s) = p_spec, Q_g(v_g, v_s) = q_spec)` via exact
-/// local Newton iterations, returning `(v_g, s_s_port, dj_port_2x2, u_lambda_2)`.
+/// local Newton iterations, returning `(v_g, s_s_port, dj_port_2x2, u_lambda_2, db_alpha_2)`.
+#[allow(clippy::too_many_arguments)]
 fn solve_star_unit_local(
     adm: TwoPortAdmittance,
     v_s: Complex64,
@@ -768,19 +769,25 @@ fn solve_star_unit_local(
     inv_vs: f64,
     p_spec: f64,
     q_spec: f64,
+    p_dir_base: f64,
+    q_dir_base: f64,
     alpha_eff: f64,
     v_g_guess: Complex64,
-) -> (Complex64, Complex64, [[f64; 2]; 2], [f64; 2]) {
+) -> Result<(Complex64, Complex64, [[f64; 2]; 2], [f64; 2], [f64; 2]), String> {
     let mut v_a = v_g_guess.arg();
     let mut v_m = v_g_guess.norm().max(0.2);
     let mut v_g = Complex64::from_polar(v_m, v_a);
 
-    for _ in 0..12 {
+    for _ in 0..16 {
         let lin = adm.linearize(v_g, v_m, 1.0 / v_m, v_s, vm_s, inv_vs);
         let fp = lin.s_g.re - p_spec;
         let fq = lin.s_g.im - q_spec;
         if fp.abs().max(fq.abs()) < 1e-13 {
             break;
+        }
+        let det = lin.j_gg[0][0] * lin.j_gg[1][1] - lin.j_gg[0][1] * lin.j_gg[1][0];
+        if !det.is_finite() || det.abs() <= MIN_PIVOT {
+            return Err("StarPlant unit local GSU Jacobian became singular (local fold)".into());
         }
         let inv_jgg = invert_2x2(lin.j_gg);
         let dx = mat2_vec(inv_jgg, [fp, fq]);
@@ -790,10 +797,20 @@ fn solve_star_unit_local(
         }
         v_a -= damp * dx[0];
         v_m -= damp * dx[1];
+        if !v_a.is_finite() || !v_m.is_finite() {
+            return Err("StarPlant unit local GSU state became non-finite".into());
+        }
         v_g = Complex64::from_polar(v_m, v_a);
     }
 
     let lin = adm.linearize(v_g, v_m, 1.0 / v_m, v_s, vm_s, inv_vs);
+    let final_res = (lin.s_g.re - p_spec).abs().max((lin.s_g.im - q_spec).abs());
+    let det = lin.j_gg[0][0] * lin.j_gg[1][1] - lin.j_gg[0][1] * lin.j_gg[1][0];
+    if !final_res.is_finite() || final_res > 1e-6 || !det.is_finite() || det.abs() <= MIN_PIVOT {
+        return Err(format!(
+            "StarPlant unit local GSU solve did not converge (res={final_res:.3e})"
+        ));
+    }
     let inv_jgg = invert_2x2(lin.j_gg);
     let l_gs = mat2_mul(inv_jgg, lin.j_gs);
     let corr = mat2_mul(lin.j_sg, l_gs);
@@ -813,12 +830,21 @@ fn solve_star_unit_local(
     } else {
         [0.0, 0.0]
     };
-    (v_g, lin.s_s, dj, u_lam)
+    let db = if p_dir_base != 0.0 || q_dir_base != 0.0 {
+        let dv_dalpha = mat2_vec(inv_jgg, [p_dir_base, q_dir_base]);
+        mat2_vec(lin.j_sg, dv_dalpha)
+    } else {
+        [0.0, 0.0]
+    };
+    Ok((v_g, lin.s_s, dj, u_lam, db))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn star_plant_eval_system(
     grid: Res<HostGrid>,
     cfg: Res<QlimControlConfig>,
+    cpf: Option<Res<super::cpf_adapter::CpfBorderState>>,
+    inbound: Option<Res<super::subdomain::SubdomainInboundFrame>>,
     native: Option<Res<NativeGlobalWorkspace>>,
     mut state: ResMut<HostState>,
     mut q: Query<(
@@ -829,8 +855,16 @@ fn star_plant_eval_system(
         &mut PortStamp,
     )>,
 ) {
+    if state.last_error.is_some() {
+        return;
+    }
     let is_native = native.is_some();
     let iter = state.iter;
+    let cpf_active = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, super::cpf_adapter::CpfPortMode::FixedLoading))
+        || inbound.as_ref().is_some_and(|ib| ib.track_dalpha);
+    let active_pass = iter >= 1 || cfg.purpose.is_frozen_branch() || cpf_active;
     let alpha_load = state.loading_alpha;
 
     for (perm, port, plant, mut st, mut stamp) in &mut q {
@@ -846,10 +880,10 @@ fn star_plant_eval_system(
         {
             st.lambda = state.z[p.0 - grid.n_host];
         }
-        if plant.enforce_limits && iter == 0 {
+        if plant.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = plant.enforce_limits && iter >= 1;
+        let enforce = plant.enforce_limits && active_pass;
 
         let mut lam_min = f64::INFINITY;
         let mut lam_max = f64::NEG_INFINITY;
@@ -866,26 +900,38 @@ fn star_plant_eval_system(
                 any_unsat = true;
             }
         }
-        let gamma = (cfg.gamma_scale * diag_abs_b(&grid, s)).max(1.0);
-        let (regulating, lam_lim) = eval_box_mcp_stateless(
+        use crate::qlim::kernels::BoxBranch;
+        let mut branch = match st.mode {
+            RemoteMode::Regulating => BoxBranch::Interior,
+            RemoteMode::AtMin => BoxBranch::Lower,
+            RemoteMode::AtMax => BoxBranch::Upper,
+        };
+        let (regulating, lam_lim) = cfg.select_box(
+            &mut branch,
             st.lambda,
             state.v_m[s],
             plant.v_set_pu,
             lam_min,
             lam_max,
-            gamma,
+            cfg.gamma(diag_abs_b(&grid, s)),
             enforce,
         );
-        let active = regulating && any_unsat;
-        if active {
-            st.mode = RemoteMode::Regulating;
-        } else {
-            st.lambda = lam_lim;
-            st.mode = if (lam_lim - lam_max).abs() <= (lam_lim - lam_min).abs() {
-                RemoteMode::AtMax
-            } else {
-                RemoteMode::AtMin
+        let active = regulating && (any_unsat || cfg.purpose.is_frozen_branch());
+        if cfg.purpose.allows_reclassify() {
+            st.mode = match branch {
+                BoxBranch::Interior if active => RemoteMode::Regulating,
+                BoxBranch::Lower => RemoteMode::AtMin,
+                _ => RemoteMode::AtMax,
             };
+            if !active && lam_lim.is_finite() {
+                st.lambda = lam_lim;
+                if is_native
+                    && let Some(p) = perm
+                    && grid.is_aux_perm(p.0)
+                {
+                    state.z[p.0 - grid.n_host] = lam_lim;
+                }
+            }
         }
 
         let v_s = state.v[s];
@@ -894,26 +940,45 @@ fn star_plant_eval_system(
         let mut s_tot = Complex64::new(0.0, 0.0);
         let mut dj_tot = [[0.0; 2]; 2];
         let mut u_tot = [0.0; 2];
+        let mut db_tot = [0.0; 2];
         if st.units.len() != plant.units.len() {
             st.units = StarPlantState::from_plant(plant).units;
         }
         for (idx, u) in plant.units.iter().enumerate() {
-            let (q_gen, sat_strict) = u.q_at_lambda(st.lambda, enforce);
+            let (q_gen, sat_strict) = if cfg.purpose.is_frozen_branch() {
+                let prev = st.units[idx];
+                if prev.saturated {
+                    (prev.q_gen_pu, true)
+                } else {
+                    (u.q0_pu + u.alpha * st.lambda, false)
+                }
+            } else {
+                u.q_at_lambda(st.lambda, enforce)
+            };
             let raw_q = u.q0_pu + u.alpha * st.lambda;
             let at_bound = enforce
                 && ((u.q_max_pu.is_finite() && raw_q >= u.q_max_pu - 1e-11)
                     || (u.q_min_pu.is_finite() && raw_q <= u.q_min_pu + 1e-11));
             let alpha_eff = if active && !sat_strict { u.alpha } else { 0.0 };
-            let (v_g, s_s, dj, u_lam) = solve_star_unit_local(
+            let (v_g, s_s, dj, u_lam, db) = match solve_star_unit_local(
                 u.branch.to_two_port_admittance(),
                 v_s,
                 vm_s,
                 inv_vs,
                 alpha_load * u.p_spec_pu,
                 alpha_load * u.q_fixed_pu + q_gen,
+                u.p_spec_pu,
+                u.q_fixed_pu,
                 alpha_eff,
                 st.units[idx].v_g,
-            );
+            ) {
+                Ok(res) => res,
+                Err(err) => {
+                    *stamp = PortStamp::ZERO;
+                    state.last_error = Some(err);
+                    return;
+                }
+            };
             st.units[idx].v_g = v_g;
             st.units[idx].q_gen_pu = q_gen;
             st.units[idx].saturated = sat_strict || (!active && at_bound);
@@ -924,10 +989,13 @@ fn star_plant_eval_system(
             dj_tot[1][1] += dj[1][1];
             u_tot[0] += u_lam[0];
             u_tot[1] += u_lam[1];
+            db_tot[0] += db[0];
+            db_tot[1] += db[1];
         }
         stamp.s_port = s_tot;
         stamp.dj = dj_tot;
         stamp.df = [0.0, 0.0];
+        stamp.db = db_tot;
         st.u_lambda_port = u_tot;
     }
 }
@@ -970,14 +1038,30 @@ fn star_plant_emit_border_system(
     state.extra_mismatch = state.extra_mismatch.max(extra);
 }
 
-fn star_plant_post_update_system(state: Res<HostState>, mut q: Query<&mut StarPlantState>) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+fn star_plant_post_update_system(
+    events: Option<Res<super::EventTable>>,
+    grid: Res<HostGrid>,
+    state: Res<HostState>,
+    mut q: Query<(Entity, Option<&PermIdx>, &mut StarPlantState)>,
+) {
+    if !state.is_step_apply_mode() {
         return;
     }
     let damp = state.damping;
-    for mut st in &mut q {
+    for (entity, perm_idx, mut st) in &mut q {
+        if let Some((_, step)) = events
+            .as_ref()
+            .and_then(|t| t.recovery.iter().find(|(id, _)| id.entity == entity))
+        {
+            st.lambda += damp * step[0];
+        }
         if let Some(h) = st.border_handle {
             st.lambda += damp * state.du[h.0];
+        } else if let Some(p) = perm_idx
+            && grid.is_aux_perm(p.0)
+            && state.dz.len() == grid.n_aux
+        {
+            st.lambda += damp * state.dz[p.0 - grid.n_host];
         }
     }
 }
@@ -1674,7 +1758,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
         if has_storage {
             builder = builder.add_plugin(StoragePlugin);
         }
-        Ok(builder)
+        super::flat_interchange::install(case_world, builder)
     }
 }
 

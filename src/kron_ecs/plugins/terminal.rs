@@ -13,7 +13,7 @@ use super::{
     super::{
         contract::{
             BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable, PostSet, PreSet,
-            SolveMode, SolverPost, SolverPre, SolverReset,
+            SolveMode, SolverPost, SolverPre, SolverReset, register_checkpoint_component,
         },
         math::{
             MIN_PIVOT, TwoPortAdmittance, classify_local_box_mcp, invert_2x2, mat2_mul, mat2_vec,
@@ -240,7 +240,7 @@ fn terminal_pre_system(
     mut state: ResMut<HostState>,
     mut q: Query<(&TerminalUnitSpec, &mut TerminalUnitState)>,
 ) {
-    let classify_now = cfg.enable_local_qlim && cfg.qlim_active && !cfg.freeze_active_set;
+    let classify_now = cfg.enable_local_qlim && cfg.qlim_active && cfg.purpose.allows_reclassify();
     let alpha = state.loading_alpha;
     let mut extra = 0.0_f64;
     for (spec, mut st) in &mut q {
@@ -254,7 +254,7 @@ fn terminal_pre_system(
             alpha,
             classify_now,
             classify_now,
-            cfg.allow_pv_release,
+            cfg.allows_release(),
             cfg.gamma_scale,
         );
         ports.accumulate(entry);
@@ -263,39 +263,91 @@ fn terminal_pre_system(
     state.extra_mismatch = state.extra_mismatch.max(extra);
 }
 
+/// Local voltage guards before a live subtree accepts the global damping.
+pub(crate) fn tighten_local_damping(
+    world: &mut World,
+    grid: &HostGrid,
+    border: &BorderTable,
+    dx: &[f64],
+    du: &[f64],
+    dl: f64,
+    mut damp: f64,
+) -> f64 {
+    for (spec, st) in world
+        .query::<(&TerminalUnitSpec, &TerminalUnitState)>()
+        .iter(world)
+    {
+        let i = spec.host_perm_s;
+        let da = if i < grid.n_active() { dx[i] } else { 0. };
+        let dv = if i < grid.npq {
+            dx[grid.n_active() + i]
+        } else {
+            border.vm_border_of(i).map_or(0., |j| du[j])
+        };
+        let step = -(st.inv_fg[1] + st.l_gs[1][0] * da + st.l_gs[1][1] * dv) + st.inv_da[1] * dl;
+        damp = tighten_vm_damping(damp, st.v_m, step, 0.1, None);
+    }
+    damp
+}
+
 fn terminal_damping_system(
     grid: Res<HostGrid>,
     border: Res<BorderTable>,
     mut state: ResMut<HostState>,
     mut q: Query<(&TerminalUnitSpec, &mut TerminalUnitState)>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
+    let is_tangent = state.mode == SolveMode::Tangent;
     let d_alpha = state.d_alpha;
     let mut damp = state.damping;
     for (spec, mut st) in &mut q {
         let (dva_s, dvm_s) = host_bus_increment(&grid, &border, &state, spec.host_perm_s);
-        let dva_g = -(st.inv_fg[0] + st.l_gs[0][0] * dva_s + st.l_gs[0][1] * dvm_s)
-            + st.inv_da[0] * d_alpha;
-        let dvm_g = -(st.inv_fg[1] + st.l_gs[1][0] * dva_s + st.l_gs[1][1] * dvm_s)
-            + st.inv_da[1] * d_alpha;
+        let fg = if is_tangent { [0.0, 0.0] } else { st.inv_fg };
+        let dva_g =
+            -(fg[0] + st.l_gs[0][0] * dva_s + st.l_gs[0][1] * dvm_s) + st.inv_da[0] * d_alpha;
+        let dvm_g =
+            -(fg[1] + st.l_gs[1][0] * dva_s + st.l_gs[1][1] * dvm_s) + st.inv_da[1] * d_alpha;
         st.cached_dva = dva_g;
         st.cached_dvm = dvm_g;
-        damp = tighten_vm_damping(damp, st.v_m, dvm_g, 0.1, None);
+        if !is_tangent {
+            damp = tighten_vm_damping(damp, st.v_m, dvm_g, 0.1, None);
+        }
     }
-    state.damping = damp;
+    if !is_tangent {
+        state.damping = damp;
+    }
 }
 
-fn terminal_post_system(state: Res<HostState>, mut q: Query<&mut TerminalUnitState>) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+fn terminal_post_system(
+    events: Option<Res<crate::kron_ecs::EventTable>>,
+    state: Res<HostState>,
+    mut q: Query<(Entity, &TerminalUnitSpec, &mut TerminalUnitState)>,
+) {
+    if !state.is_step_apply_mode() {
         return;
     }
+    let is_tangent = state.mode == SolveMode::Tangent;
     let damp = state.damping;
-    for mut st in &mut q {
+    for (entity, spec, mut st) in &mut q {
         let dva = damp * st.cached_dva;
         let dvm = damp * st.cached_dvm;
         st.apply_step(dva, dvm);
+        if is_tangent
+            && let Some((_, dv)) = events
+                .as_ref()
+                .and_then(|t| t.recovery.iter().find(|(id, _)| id.entity == entity))
+        {
+            st.apply_step(damp * dv[0], damp * dv[1]);
+        } else if is_tangent {
+            let vm = if st.mode == crate::qlim::kernels::LocalPvMode::Pv {
+                spec.v_set_pu
+            } else {
+                st.v_m.max(0.15)
+            };
+            st.snap_vm(vm);
+        }
     }
 }
 
@@ -305,9 +357,11 @@ pub struct TerminalPlantPlugin;
 
 impl Plugin for TerminalPlantPlugin {
     fn build(&self, app: &mut App) {
+        crate::kron_ecs::nonsmooth_cpf::events::terminal_events(app);
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
+        register_checkpoint_component::<TerminalUnitState>(app);
         app.add_systems(SolverReset, terminal_reset_system);
         app.add_systems(SolverPre, terminal_pre_system.in_set(PreSet::Condense1Port));
         app.add_systems(

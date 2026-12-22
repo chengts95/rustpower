@@ -23,7 +23,7 @@ use crate::{
         },
         solver::{DefaultSolver, Solve},
     },
-    cpf::{CpfRunOptions, run_continuation_driver},
+    cpf::CpfRunOptions,
     qlim::{
         CpfQlimOptions, CpfQlimPoint, CpfQlimReport, QlimOptions, QlimReport, QlimTimings,
         RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageMember,
@@ -194,6 +194,7 @@ impl PreparedAugmented {
             host: Some(builder.build()),
             total_rvc: self.bundle.total_rvc_groups,
             last_report: None,
+            last_events: None,
         }
     }
 }
@@ -328,6 +329,7 @@ pub struct AugmentedStudy<S: Solve + Default + Send + Sync + 'static = DefaultSo
     host: Option<KronHost<S>>,
     total_rvc: usize,
     last_report: Option<QlimReport>,
+    last_events: Option<super::EventReport>,
 }
 
 impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
@@ -337,6 +339,10 @@ impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
 
     pub fn backend(&self) -> AugmentedBackend {
         self.backend
+    }
+
+    pub fn last_cpf_events(&self) -> Option<&super::EventReport> {
+        self.last_events.as_ref()
     }
 
     pub fn last_report(&self) -> Option<&QlimReport> {
@@ -391,7 +397,7 @@ impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
             enable_local_qlim: options.enable_local_qlim,
             allow_pv_release: options.allow_pv_release,
             qlim_active: false,
-            freeze_active_set: false,
+            purpose: super::plugins::EvaluationPurpose::BaseSolve,
         };
 
         let solve_opts = HostSolveOptions {
@@ -453,7 +459,7 @@ impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
             enable_local_qlim: options.enable_local_qlim,
             allow_pv_release: options.allow_pv_release,
             qlim_active: false,
-            freeze_active_set: false,
+            purpose: super::plugins::EvaluationPurpose::BaseSolve,
         };
 
         let solve_opts = HostSolveOptions {
@@ -470,10 +476,12 @@ impl<S: Solve + Default + Send + Sync + 'static> AugmentedStudy<S> {
         };
 
         let mut kernel = KronCpfKernel::new(host, self.total_rvc, solve_opts);
-        let res = run_continuation_driver(&mut kernel, &run_opts);
+        self.last_events = None;
+        let res = kernel.run_nonsmooth(&run_opts);
         self.host = Some(kernel.into_host());
 
-        let report = res.map_err(AugmentedStudyError::Execution)?;
+        let (report, events) = res.map_err(AugmentedStudyError::Execution)?;
+        self.last_events = Some(events);
         let points = report
             .points
             .into_iter()

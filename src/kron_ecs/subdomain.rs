@@ -38,6 +38,7 @@ use super::{
     host::*,
     kernel::*,
     math::*,
+    nonsmooth_cpf::{EventTable, recursive},
     plugins::*,
     v2_model::*,
     vpp::{VppInterchangeKind, VppInterchangeTarget},
@@ -98,9 +99,13 @@ pub struct SubdomainInboundFrame {
     pub parent_inv_vm: Vec<f64>,
     pub tie_in_service: Vec<bool>,
     pub scalar_lambda: Vec<f64>,
+    pub scalar_branch_lambda: Vec<f64>,
     pub scalar_enabled: Vec<bool>,
     pub scalar_regulating: Vec<bool>,
+    pub scalar_inward: Vec<bool>,
     pub gamma_scale: f64,
+    pub loading_alpha: f64,
+    pub track_dalpha: bool,
 }
 
 /// Pure numeric sensitivity table populated by child-side plugins during Child's `SolverPre`.
@@ -108,6 +113,7 @@ pub struct SubdomainInboundFrame {
 #[derive(Resource, Clone, Debug, Default)]
 pub struct SubdomainSensitivityTable {
     pub tie_lin: Vec<TwoPortLinearization>,
+    pub tie_perm: Vec<usize>,
     /// `(tie_slot, dof_0_or_1, child_border_row, d_phi_d_x_parent)`
     pub tie_border_sens: Vec<(usize, usize, usize, f64)>,
     /// `(scalar_slot, child_perm_bus, d_p_inj_d_lambda, d_q_inj_d_lambda)`
@@ -135,6 +141,8 @@ pub struct SubdomainCondensedFrame {
     pub dj_ties: Vec<[[f64; 2]; 2]>,
     /// Projected external scalar sensitivity `[u_P, u_Q]` at tie `r` for scalar `j` (`r * n_scalars + j`).
     pub u_scalar: Vec<[f64; 2]>,
+    /// Projected loading-factor sensitivity `[db_P, db_Q]` at tie `r` (`0..n_ties`) for CPF / tangent mode.
+    pub db_parent: Vec<[f64; 2]>,
     /// Exact receiving-end complex power delivered from Child into Parent on each tie (`-s_s`).
     pub tie_export_pu: Vec<Complex64>,
     pub child_mismatch: f64,
@@ -146,23 +154,74 @@ pub struct SubdomainCondensedFrame {
 pub struct SubdomainRecoveryFrame {
     pub dv_parent: Vec<[f64; 2]>,
     pub d_scalar: Vec<f64>,
+    pub d_alpha: f64,
 }
 
 /// Internal zero-allocation multi-RHS scratch owned by Child.
 #[derive(Resource, Default)]
-struct SubdomainCondenseScratch {
-    n_ties: usize,
-    n_scalars: usize,
-    sol_x: DenseCols,
-    sol_u: DenseCols,
-    recovered_dx: Vec<f64>,
-    recovered_du: Vec<f64>,
+pub(super) struct SubdomainCondenseScratch {
+    pub(super) n_ties: usize,
+    pub(super) n_scalars: usize,
+    pub(super) has_dalpha: bool,
+    pub(super) alpha_col: usize,
+    pub(super) sol_x: DenseCols,
+    pub(super) sol_u: DenseCols,
+    pub(super) recovered_dx: Vec<f64>,
+    pub(super) recovered_du: Vec<f64>,
 }
 
-/// Marker resource active while `apply_subdomain_recovery` runs Child's `SolverPost`, preventing
-/// `ComputeDamping` from overwriting the unified global damping scalar.
+#[derive(Resource, Clone, Default)]
+struct SubdomainChildScratchCheckpoint {
+    status: SubdomainStatus,
+    n_ties: usize,
+    n_scalars: usize,
+    has_dalpha: bool,
+    alpha_col: usize,
+    sol_x: DenseCols,
+    sol_u: DenseCols,
+}
+
+fn save_subdomain_child_scratch_system(
+    cf: Res<SubdomainCondensedFrame>,
+    sc: Res<SubdomainCondenseScratch>,
+    mut ck: ResMut<SubdomainChildScratchCheckpoint>,
+) {
+    ck.status = cf.status;
+    ck.n_ties = sc.n_ties;
+    ck.n_scalars = sc.n_scalars;
+    ck.has_dalpha = sc.has_dalpha;
+    ck.alpha_col = sc.alpha_col;
+    ck.sol_x = sc.sol_x.clone();
+    ck.sol_u = sc.sol_u.clone();
+}
+
+fn rollback_subdomain_child_scratch_system(
+    ck: Res<SubdomainChildScratchCheckpoint>,
+    mut cf: ResMut<SubdomainCondensedFrame>,
+    mut sc: ResMut<SubdomainCondenseScratch>,
+) {
+    cf.status = ck.status;
+    sc.n_ties = ck.n_ties;
+    sc.n_scalars = ck.n_scalars;
+    sc.has_dalpha = ck.has_dalpha;
+    sc.alpha_col = ck.alpha_col;
+    sc.sol_x = ck.sol_x.clone();
+    sc.sol_u = ck.sol_u.clone();
+}
+
+/// Marker resource active while `apply_subdomain_recovery` runs Child's `SolverPost`, pinning
+/// Child's `HostState.damping` to the unified global tree-minimum damping scalar `Some(d)`.
 #[derive(Resource, Default, Clone, Copy)]
-struct SubdomainApplyGuard(bool);
+struct SubdomainApplyGuard(Option<f64>);
+
+fn enforce_guarded_subdomain_damping_system(
+    guard: Res<SubdomainApplyGuard>,
+    mut state: ResMut<HostState>,
+) {
+    if let Some(d) = guard.0 {
+        state.damping = d;
+    }
+}
 
 // ============================================================================
 // 2. Layer 0 — Physical Multi-Port Electrical Subdomain Components & Plugins
@@ -234,12 +293,17 @@ impl Plugin for TieBoundaryPlugin {
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
+        super::nonsmooth_cpf::install(app);
         app.init_resource::<SubdomainInboundFrame>()
             .init_resource::<SubdomainSensitivityTable>()
             .init_resource::<SubdomainCondensedFrame>()
             .init_resource::<SubdomainRecoveryFrame>()
             .init_resource::<SubdomainCondenseScratch>()
+            .init_resource::<SubdomainChildScratchCheckpoint>()
             .init_resource::<SubdomainApplyGuard>();
+
+        app.add_systems(SolverSaveCheckpoint, save_subdomain_child_scratch_system);
+        app.add_systems(SolverRollback, rollback_subdomain_child_scratch_system);
 
         app.add_systems(
             SolverValidate,
@@ -252,6 +316,12 @@ impl Plugin for TieBoundaryPlugin {
         app.add_systems(
             SolverPre,
             eval_tie_boundary_ports_system.in_set(PreSet::EvalDevices),
+        );
+        app.add_systems(
+            SolverPost,
+            enforce_guarded_subdomain_damping_system
+                .after(PostSet::ComputeDamping)
+                .before(PostSet::ApplyUpdates),
         );
     }
 }
@@ -295,6 +365,7 @@ fn eval_tie_boundary_ports_system(
 ) {
     let n_ties = inbound.parent_v.len();
     sens.clear(n_ties);
+    sens.tie_perm.resize(n_ties, 0);
     for port in &q {
         if port.slot >= n_ties || port.child_perm >= state.v.len() {
             continue;
@@ -316,6 +387,7 @@ fn eval_tie_boundary_ports_system(
             inbound.parent_vm[port.slot],
             inbound.parent_inv_vm[port.slot],
         );
+        sens.tie_perm[port.slot] = port.child_perm;
         sens.tie_lin[port.slot] = lin;
         ports.accumulate(PortStampEntry {
             host_perm_s: c,
@@ -412,7 +484,11 @@ impl TieActiveInterchange {
         }
     }
 
-    fn evaluate_measurement(&self, tie_lin: &[TwoPortLinearization]) -> (f64, f64, usize) {
+    pub(super) fn evaluate_measurement(
+        &self,
+        tie_lin: &[TwoPortLinearization],
+        fixed: Option<usize>,
+    ) -> (f64, f64, usize) {
         match &self.target {
             VppInterchangeTarget::TotalInterface { p_limit_pu } => {
                 let p_tot: f64 = tie_lin.iter().map(|l| -l.s_s.re).sum();
@@ -429,6 +505,9 @@ impl TieActiveInterchange {
                         best_r = r;
                     }
                 }
+                if let Some(r) = fixed {
+                    best_r = r;
+                }
                 let p_r = -tie_lin[best_r].s_s.re;
                 let lim_r = p_max_pu.get(best_r).copied().unwrap_or(f64::INFINITY);
                 (p_r, lim_r, best_r)
@@ -437,7 +516,7 @@ impl TieActiveInterchange {
     }
 
     #[inline]
-    fn includes_tie(&self, r: usize, active_tie: usize) -> bool {
+    pub(super) fn includes_tie(&self, r: usize, active_tie: usize) -> bool {
         match &self.target {
             VppInterchangeTarget::TotalInterface { .. } => true,
             VppInterchangeTarget::PerLineMax { .. } => r == active_tie,
@@ -448,6 +527,7 @@ impl TieActiveInterchange {
 /// Mutable runtime state of a [`TieActiveInterchange`] entity.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct TieActiveInterchangeState {
+    pub(crate) branch_lambda: f64,
     pub lambda: f64,
     pub(crate) mode: RemoteMode,
     pub active_tie: usize,
@@ -471,6 +551,7 @@ impl TieActiveInterchangeState {
             }
         };
         Self {
+            branch_lambda: lambda,
             lambda,
             mode,
             active_tie: 0,
@@ -503,12 +584,14 @@ pub struct TieInterchangePlugin;
 
 impl Plugin for TieInterchangePlugin {
     fn build(&self, app: &mut App) {
+        super::nonsmooth_cpf::events::tie_events(app);
         app.init_resource::<TieInterchangeCommandPipe>();
         app.add_systems(SolverReset, reset_tie_interchange_system);
         app.add_systems(
             SolverCompile,
             sync_tie_interchange_perm_system.in_set(CompileSet::ReserveBorders),
         );
+        register_checkpoint_component::<TieActiveInterchangeState>(app);
         app.add_systems(
             SolverPre,
             (
@@ -576,6 +659,7 @@ fn flush_tie_interchange_commands_system(
 
 fn eval_tie_interchange_system(
     inbound: Res<SubdomainInboundFrame>,
+    cfg: Res<QlimControlConfig>,
     sens: Res<SubdomainSensitivityTable>,
     mut ports: ResMut<PortStampTable>,
     mut state: ResMut<HostState>,
@@ -590,10 +674,13 @@ fn eval_tie_interchange_system(
         if !ic.enabled {
             continue;
         }
-        let (p_meas, p_set, r_star) = ic.evaluate_measurement(&sens.tie_lin);
+        let (p_meas, p_set, r_star) = ic.evaluate_measurement(
+            &sens.tie_lin,
+            cfg.purpose.is_frozen_branch().then_some(st.active_tie),
+        );
         let prev_mode = st.mode;
         let prev_tie = st.active_tie;
-        let (mode, _) = classify_scalar_rvc(
+        let (mode, _) = cfg.remote(
             st.lambda,
             p_meas,
             p_set,
@@ -601,17 +688,26 @@ fn eval_tie_interchange_system(
             ic.lambda_max,
             ic.gamma,
             st.mode,
-            true,
         );
         st.mode = mode;
-        st.active_tie = r_star;
-        if mode != prev_mode || r_star != prev_tie {
+        if cfg.purpose.allows_reclassify() {
+            st.active_tie = r_star;
+            st.branch_lambda = st.lambda;
+        }
+        if mode != prev_mode || st.active_tie != prev_tie {
             state.force_continue = true;
         }
+        let at = st.branch_lambda;
+        let inward = !ic.members.iter().any(|m| m.is_unsaturated(at, 0.));
         for m in &ic.members {
+            let dp = if st.is_regulating() && (inward || m.is_unsaturated(at, 0.)) {
+                m.alpha * (st.lambda - at)
+            } else {
+                0.
+            };
             ports.accumulate(PortStampEntry {
                 host_perm_s: m.child_perm,
-                s_port: Complex64::new(-m.dp_at(st.lambda), 0.0),
+                s_port: Complex64::new(-(m.dp_at(at) + dp), 0.0),
                 ..Default::default()
             });
         }
@@ -620,26 +716,22 @@ fn eval_tie_interchange_system(
 
 fn emit_tie_interchange_borders_system(
     inbound: Res<SubdomainInboundFrame>,
+    cfg: Res<QlimControlConfig>,
     grid: Res<HostGrid>,
     mut border: ResMut<BorderTable>,
     mut sens: ResMut<SubdomainSensitivityTable>,
     mut state: ResMut<HostState>,
-    tie_q: Query<&TieBoundaryPort>,
     mut q: Query<(&TieActiveInterchange, &mut TieActiveInterchangeState)>,
 ) {
     let n_ties = sens.tie_lin.len();
     if n_ties == 0
         || (!inbound.tie_in_service.is_empty() && inbound.tie_in_service.iter().all(|&b| !b))
     {
+        for (_, mut st) in &mut q {
+            st.border_handle = None;
+        }
         return;
     }
-    let mut tie_child_perm = vec![usize::MAX; n_ties];
-    for tp in &tie_q {
-        if tp.slot < n_ties {
-            tie_child_perm[tp.slot] = tp.child_perm;
-        }
-    }
-
     let npq = grid.npq;
     let n_active = grid.n_active();
     let mut extra = 0.0_f64;
@@ -649,8 +741,11 @@ fn emit_tie_interchange_borders_system(
             st.border_handle = None;
             continue;
         }
-        let (p_meas, p_set, _) = ic.evaluate_measurement(&sens.tie_lin);
-        let (_, res) = classify_scalar_rvc(
+        let (p_meas, p_set, _) = ic.evaluate_measurement(
+            &sens.tie_lin,
+            cfg.purpose.is_frozen_branch().then_some(st.active_tie),
+        );
+        let (_, res) = cfg.remote(
             st.lambda,
             p_meas,
             p_set,
@@ -658,7 +753,6 @@ fn emit_tie_interchange_borders_system(
             ic.lambda_max,
             ic.gamma,
             st.mode,
-            true,
         );
         let handle = border.alloc_port(None);
         st.border_handle = Some(handle);
@@ -672,7 +766,7 @@ fn emit_tie_interchange_borders_system(
             extra = extra.max((p_meas - p_set).abs());
             let mut any_unsat = false;
             for m in &ic.members {
-                if m.is_unsaturated(st.lambda, 1e-10) {
+                if m.is_unsaturated(st.branch_lambda, 0.) {
                     any_unsat = true;
                     if m.child_perm < n_active {
                         port.u_col.push((m.child_perm, -m.alpha));
@@ -691,7 +785,7 @@ fn emit_tie_interchange_borders_system(
                 if !ic.includes_tie(r, st.active_tie) {
                     continue;
                 }
-                let c_bus = tie_child_perm[r];
+                let c_bus = sens.tie_perm[r];
                 if c_bus < n_active {
                     let j_sg = sens.tie_lin[r].j_sg;
                     let d_theta = -ic.gamma * j_sg[0][0];
@@ -729,25 +823,26 @@ fn apply_tie_interchange_updates_system(
     state: Res<HostState>,
     mut q: Query<(&TieActiveInterchange, &mut TieActiveInterchangeState)>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
+    let is_tangent = state.mode == SolveMode::Tangent;
     let damp = state.damping;
     for (ic, mut st) in &mut q {
         if !ic.enabled {
             continue;
         }
-        match st.mode {
-            RemoteMode::Regulating => {
-                if let Some(h) = st.border_handle
-                    && h.0 < state.du.len()
-                {
-                    st.lambda += damp * state.du[h.0];
-                }
+        if is_tangent || st.is_regulating() {
+            if let Some(h) = st.border_handle {
+                st.lambda += damp * state.du[h.0];
             }
-            RemoteMode::AtMax => st.lambda = ic.lambda_max,
-            RemoteMode::AtMin => st.lambda = ic.lambda_min,
+            continue;
         }
+        st.lambda = if st.mode == RemoteMode::AtMax {
+            ic.lambda_max
+        } else {
+            ic.lambda_min
+        };
     }
 }
 
@@ -835,6 +930,7 @@ pub struct ExternalScalarPlugin;
 
 impl Plugin for ExternalScalarPlugin {
     fn build(&self, app: &mut App) {
+        super::nonsmooth_cpf::events::external_events(app);
         app.add_systems(
             SolverCompile,
             sync_external_scalar_perm_system.in_set(CompileSet::ReserveBorders),
@@ -875,40 +971,50 @@ fn eval_external_scalar_actuators_system(
         if j >= inbound.scalar_lambda.len() || !inbound.scalar_enabled[j] {
             continue;
         }
-        let lam = inbound.scalar_lambda[j];
-        for m in &act.members {
-            ports.accumulate(PortStampEntry {
-                host_perm_s: m.child_perm,
-                s_port: Complex64::new(-m.p_at(lam), -m.q_at(lam)),
-                ..Default::default()
-            });
-        }
-        if !inbound.scalar_regulating[j] {
-            continue;
-        }
+        let lam = inbound
+            .scalar_branch_lambda
+            .get(j)
+            .copied()
+            .unwrap_or(inbound.scalar_lambda[j]);
+        let delta = inbound.scalar_lambda[j] - lam;
         let any_unsat = act
             .members
             .iter()
-            .any(|m| m.p_unsat(lam, 1e-10) || m.q_unsat(lam, 1e-10));
+            .any(|m| m.p_unsat(lam, 0.) || m.q_unsat(lam, 0.));
         for m in &act.members {
             let dp = if any_unsat {
-                if m.p_unsat(lam, 1e-10) {
-                    -m.p_alpha
-                } else {
-                    0.0
-                }
+                if m.p_unsat(lam, 0.) { -m.p_alpha } else { 0.0 }
             } else {
                 -m.p_alpha
             };
             let dq = if any_unsat {
-                if m.q_unsat(lam, 1e-10) {
-                    -m.q_alpha
-                } else {
-                    0.0
-                }
+                if m.q_unsat(lam, 0.) { -m.q_alpha } else { 0.0 }
             } else {
                 -m.q_alpha
             };
+            let (dp, dq) = if inbound.scalar_inward.get(j) == Some(&true) {
+                let inward = |base: f64, a: f64, lo: f64, hi: f64| {
+                    let raw = base + a * lam;
+                    if lo < hi && lo <= raw && raw <= hi {
+                        -a
+                    } else {
+                        0.
+                    }
+                };
+                (
+                    inward(m.p0_pu, m.p_alpha, m.p_min_pu, m.p_max_pu),
+                    inward(m.q0_pu, m.q_alpha, m.q_min_pu, m.q_max_pu),
+                )
+            } else if inbound.scalar_regulating[j] {
+                (dp, dq)
+            } else {
+                (0., 0.)
+            };
+            ports.accumulate(PortStampEntry {
+                host_perm_s: m.child_perm,
+                s_port: Complex64::new(-m.p_at(lam) + delta * dp, -m.q_at(lam) + delta * dq),
+                ..Default::default()
+            });
             if dp != 0.0 || dq != 0.0 {
                 sens.scalar_bus_sens.push((j, m.child_perm, dp, dq));
             }
@@ -933,6 +1039,7 @@ pub struct CrossAreaControl {
 
 #[derive(Component, Clone, Copy, Debug)]
 pub struct CrossAreaControlState {
+    pub(crate) branch_lambda: f64,
     pub lambda: f64,
     pub(crate) mode: RemoteMode,
     pub border_handle: Option<BorderHandle>,
@@ -951,6 +1058,7 @@ impl CrossAreaControlState {
             RemoteMode::Regulating
         };
         Self {
+            branch_lambda: lambda,
             lambda,
             mode,
             border_handle: None,
@@ -984,7 +1092,9 @@ impl<S: Solve + Default + Send + Sync + 'static> Default for CrossAreaControlPlu
 
 impl<S: Solve + Default + Send + Sync + 'static> Plugin for CrossAreaControlPlugin<S> {
     fn build(&self, app: &mut App) {
+        super::nonsmooth_cpf::events::cross_events(app);
         app.init_resource::<CrossAreaCommandPipe>();
+        register_checkpoint_component::<CrossAreaControlState>(app);
         app.add_systems(SolverReset, reset_cross_area_control_system);
         app.add_systems(
             SolverCompile,
@@ -1000,12 +1110,7 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for CrossAreaControlPlug
         );
         app.add_systems(
             SolverPost,
-            (
-                extract_cross_area_recovery_system::<S>
-                    .in_set(PostSet::ComputeDamping)
-                    .before(subdomain_compute_damping_system::<S>),
-                apply_cross_area_updates_system.in_set(PostSet::ApplyUpdates),
-            ),
+            (apply_cross_area_updates_system.in_set(PostSet::ApplyUpdates),),
         );
     }
 }
@@ -1079,12 +1184,14 @@ fn classify_and_push_cross_area_system<S: Solve + Default + Send + Sync + 'stati
             .world_mut()
             .resource_mut::<SubdomainInboundFrame>();
         inbound.scalar_lambda.clear();
+        inbound.scalar_branch_lambda.clear();
         inbound.scalar_enabled.clear();
         inbound.scalar_regulating.clear();
+        inbound.scalar_inward.clear();
     }
     for (ctrl, mut st) in &mut ctrl_q {
         if ctrl.enabled && ctrl.sensor_perm < state.v_m.len() {
-            let (mode, _) = classify_scalar_rvc(
+            let (mode, _) = cfg.remote(
                 st.lambda,
                 state.v_m[ctrl.sensor_perm],
                 ctrl.target_vm_pu,
@@ -1092,9 +1199,11 @@ fn classify_and_push_cross_area_system<S: Solve + Default + Send + Sync + 'stati
                 ctrl.lambda_max,
                 cfg.gamma_scale * ctrl.b_scale,
                 st.mode,
-                true,
             );
             st.mode = mode;
+            if cfg.purpose.allows_reclassify() {
+                st.branch_lambda = st.lambda;
+            }
         }
         for (eid, mut sub) in &mut sub_q {
             if eid.0 != ctrl.target_subdomain {
@@ -1107,13 +1216,20 @@ fn classify_and_push_cross_area_system<S: Solve + Default + Send + Sync + 'stati
             let need = ctrl.scalar_slot + 1;
             if inbound.scalar_lambda.len() < need {
                 inbound.scalar_lambda.resize(need, 0.0);
+                inbound.scalar_branch_lambda.resize(need, 0.0);
                 inbound.scalar_enabled.resize(need, false);
                 inbound.scalar_regulating.resize(need, false);
+                inbound.scalar_inward.resize(need, false);
             }
             inbound.scalar_lambda[ctrl.scalar_slot] = st.lambda;
+            inbound.scalar_branch_lambda[ctrl.scalar_slot] = st.branch_lambda;
             inbound.scalar_enabled[ctrl.scalar_slot] = ctrl.enabled;
             inbound.scalar_regulating[ctrl.scalar_slot] =
                 ctrl.enabled && st.mode == RemoteMode::Regulating;
+            // At a release, retain the inward actuator derivative in the
+            // scalar column. Its identity row fixes d_lambda until eta enters.
+            inbound.scalar_inward[ctrl.scalar_slot] =
+                ctrl.enabled && !st.is_regulating() && cfg.purpose.is_frozen_branch();
         }
     }
 }
@@ -1124,7 +1240,7 @@ fn emit_cross_area_borders_system<S: Solve + Default + Send + Sync + 'static>(
     cfg: Res<QlimControlConfig>,
     mut border: ResMut<BorderTable>,
     mut state: ResMut<HostState>,
-    sub_q: Query<(&ElementId, &TieLinePorts, &SubdomainHost<S>)>,
+    sub_q: Query<(&ElementId, &TieLinePorts, &SubdomainHost<S>), Without<FrozenExternalEquivalent>>,
     mut ctrl_q: Query<(&CrossAreaControl, &mut CrossAreaControlState)>,
 ) {
     let npq = grid.npq;
@@ -1146,7 +1262,7 @@ fn emit_cross_area_borders_system<S: Solve + Default + Send + Sync + 'static>(
         let condensed = sub.child.world().resource::<SubdomainCondensedFrame>();
         let gamma = cfg.gamma_scale * ctrl.b_scale;
         let v_t = state.v_m[ctrl.sensor_perm];
-        let (_, res) = classify_scalar_rvc(
+        let (_, res) = cfg.remote(
             st.lambda,
             v_t,
             ctrl.target_vm_pu,
@@ -1154,88 +1270,89 @@ fn emit_cross_area_borders_system<S: Solve + Default + Send + Sync + 'static>(
             ctrl.lambda_max,
             gamma,
             st.mode,
-            true,
         );
         let handle = border.alloc_port(None);
         st.border_handle = Some(handle);
 
-        let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
-        port.u_col.clear();
-        port.w_row.clear();
-        port.c_row.clear();
+        let mut vm_border_couplings: Vec<(usize, f64)> = Vec::new();
+        {
+            let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
+            port.u_col.clear();
+            port.w_row.clear();
+            port.c_row.clear();
 
-        if st.mode == RemoteMode::Regulating {
-            extra = extra.max((v_t - ctrl.target_vm_pu).abs());
-            let m = condensed.n_scalars;
-            let j = ctrl.scalar_slot;
-            if j < m {
-                for tie in &tie_ports.ties {
-                    let p_bus = tie.parent_perm;
-                    if p_bus >= n_active {
-                        continue;
-                    }
-                    let u_ij = condensed.u_scalar[tie.slot * m + j];
-                    let kappa = ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
-                    let u_p = u_ij[0] - kappa * u_ij[1];
-                    if u_p != 0.0 {
-                        port.u_col.push((p_bus, u_p));
-                    }
-                    if p_bus < npq && u_ij[1] != 0.0 {
-                        port.u_col.push((n_active + p_bus, u_ij[1]));
+            if condensed.status != SubdomainStatus::Interconnected {
+                port.c_row.push((handle.0, 1.0));
+                port.phi = 0.0;
+            } else {
+                port.scalar_link = Some((ctrl.target_subdomain, ctrl.scalar_slot));
+
+                let m = condensed.n_scalars;
+                let j = ctrl.scalar_slot;
+                if j < m {
+                    for tie in &tie_ports.ties {
+                        if !tie.in_service {
+                            continue;
+                        }
+                        let p_bus = tie.parent_perm;
+                        if p_bus >= grid.n_host {
+                            continue;
+                        }
+                        let u_ij = condensed.u_scalar[tie.slot * m + j];
+                        if p_bus < n_active {
+                            let kappa = ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
+                            let u_p = u_ij[0] - kappa * u_ij[1];
+                            if u_p != 0.0 {
+                                port.u_col.push((p_bus, u_p));
+                            }
+                        }
+                        if p_bus < npq {
+                            if u_ij[1] != 0.0 {
+                                port.u_col.push((n_active + p_bus, u_ij[1]));
+                            }
+                        } else if u_ij[1] != 0.0
+                            && p_bus < perm_to_vm.len()
+                            && perm_to_vm[p_bus] != usize::MAX
+                        {
+                            vm_border_couplings.push((perm_to_vm[p_bus], u_ij[1]));
+                        }
                     }
                 }
+                if st.mode == RemoteMode::Regulating {
+                    extra = extra.max((v_t - ctrl.target_vm_pu).abs());
+                    let t_bus = ctrl.sensor_perm;
+                    if t_bus < npq {
+                        port.w_row.push((n_active + t_bus, gamma));
+                    } else if t_bus < perm_to_vm.len() && perm_to_vm[t_bus] != usize::MAX {
+                        port.c_row.push((perm_to_vm[t_bus], gamma));
+                    }
+                    port.phi = gamma * (v_t - ctrl.target_vm_pu);
+                } else {
+                    port.c_row.push((handle.0, 1.0));
+                    port.phi = res;
+                }
             }
-            let t_bus = ctrl.sensor_perm;
-            if t_bus < npq {
-                port.w_row.push((n_active + t_bus, gamma));
-            } else if t_bus < perm_to_vm.len() && perm_to_vm[t_bus] != usize::MAX {
-                port.c_row.push((perm_to_vm[t_bus], gamma));
-            }
-            port.phi = gamma * (v_t - ctrl.target_vm_pu);
-        } else {
-            port.c_row.push((handle.0, 1.0));
-            port.phi = res;
+        }
+        for (vm_b_row, val) in vm_border_couplings {
+            border
+                .port_mut(BorderHandle(vm_b_row))
+                .c_row
+                .push((handle.0, val));
         }
     }
     state.extra_mismatch = state.extra_mismatch.max(extra);
 }
 
-fn extract_cross_area_recovery_system<S: Solve + Default + Send + Sync + 'static>(
-    state: Res<HostState>,
-    ctrl_q: Query<(&CrossAreaControl, &CrossAreaControlState)>,
-    mut sub_q: Query<(&ElementId, &mut SubdomainHost<S>)>,
-) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
-        return;
-    }
-    for (_, mut sub) in &mut sub_q {
-        sub.child
-            .world_mut()
-            .resource_mut::<SubdomainRecoveryFrame>()
-            .d_scalar
-            .clear();
-    }
-    for (ctrl, st) in &ctrl_q {
-        let d_lam = if ctrl.enabled && st.mode == RemoteMode::Regulating {
-            st.border_handle
-                .and_then(|h| state.du.get(h.0).copied())
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        for (eid, mut sub) in &mut sub_q {
-            if eid.0 != ctrl.target_subdomain {
-                continue;
+fn scalar_increments(b: &BorderTable, z: &HostState, id: u64, rec: &mut SubdomainRecoveryFrame) {
+    rec.d_scalar.clear();
+    for (j, port) in b.ports().iter().enumerate() {
+        if let Some((target, slot)) = port.scalar_link
+            && target == id
+        {
+            if rec.d_scalar.len() <= slot {
+                rec.d_scalar.resize(slot + 1, 0.);
             }
-            let mut rec = sub
-                .child
-                .world_mut()
-                .resource_mut::<SubdomainRecoveryFrame>();
-            let need = ctrl.scalar_slot + 1;
-            if rec.d_scalar.len() < need {
-                rec.d_scalar.resize(need, 0.0);
-            }
-            rec.d_scalar[ctrl.scalar_slot] = d_lam;
+            rec.d_scalar[slot] = z.du[j];
         }
     }
 }
@@ -1244,25 +1361,26 @@ fn apply_cross_area_updates_system(
     state: Res<HostState>,
     mut q: Query<(&CrossAreaControl, &mut CrossAreaControlState)>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
+    let is_tangent = state.mode == SolveMode::Tangent;
     let damp = state.damping;
     for (ctrl, mut st) in &mut q {
         if !ctrl.enabled {
             continue;
         }
-        match st.mode {
-            RemoteMode::Regulating => {
-                if let Some(h) = st.border_handle
-                    && h.0 < state.du.len()
-                {
-                    st.lambda += damp * state.du[h.0];
-                }
+        if is_tangent || st.is_regulating() {
+            if let Some(h) = st.border_handle {
+                st.lambda += damp * state.du[h.0];
             }
-            RemoteMode::AtMax => st.lambda = ctrl.lambda_max,
-            RemoteMode::AtMin => st.lambda = ctrl.lambda_min,
+            continue;
         }
+        st.lambda = if st.mode == RemoteMode::AtMax {
+            ctrl.lambda_max
+        } else {
+            ctrl.lambda_min
+        };
     }
 }
 
@@ -1389,13 +1507,13 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         iter: usize,
         opts: &HostSolveOptions,
     ) -> Result<(), String> {
-        let (n_ties, n_scalars, active_ties) = {
+        let (n_ties, n_scalars, active_ties, track_dalpha) = {
             let inbound = self.world().resource::<SubdomainInboundFrame>();
             let nt = inbound.parent_v.len();
             let act = (0..nt)
                 .filter(|&r| inbound.tie_in_service.get(r).copied().unwrap_or(true))
                 .count();
-            (nt, inbound.scalar_lambda.len(), act)
+            (nt, inbound.scalar_lambda.len(), act, inbound.track_dalpha)
         };
         if n_ties == 0 {
             return Ok(());
@@ -1422,6 +1540,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                     let mut sc = self.world_mut().resource_mut::<SubdomainCondenseScratch>();
                     sc.n_ties = 0;
                     sc.n_scalars = 0;
+                    sc.has_dalpha = false;
+                    sc.alpha_col = 0;
                     sc.recovered_dx.fill(0.0);
                     sc.recovered_du.fill(0.0);
                 }
@@ -1438,6 +1558,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                     out.dj_ties.fill([[0.0; 2]; 2]);
                     out.u_scalar.resize(n_ties * n_scalars, [0.0; 2]);
                     out.u_scalar.fill([0.0; 2]);
+                    out.db_parent.resize(n_ties, [0.0; 2]);
+                    out.db_parent.fill([0.0; 2]);
                     out.child_mismatch = 0.0;
                     out.child_force_continue = false;
                 }
@@ -1464,50 +1586,107 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             let mut solve_err: Option<String> = None;
             self.world_mut()
                 .resource_scope(|world, grid: Mut<HostGrid>| {
-                    world.resource_scope(|world, child_border: Mut<BorderTable>| {
-                        world.resource_scope(|world, child_state: Mut<HostState>| {
-                            world.resource_scope(
-                                |world, mut scratch: Mut<SubdomainCondenseScratch>| {
-                                    let scratch = &mut *scratch;
-                                    let n_state = grid.n_state();
-                                    let k_child = child_border.len();
-                                    scratch.n_ties = 0;
-                                    scratch.n_scalars = 0;
-                                    scratch.sol_x.resize_zero(n_state, 1);
-                                    scratch.sol_u.resize_zero(k_child, 1);
-                                    scratch.sol_x.col_mut(0).copy_from_slice(&child_state.dx_0);
-                                    let res_u = scratch.sol_u.col_mut(0);
-                                    for (i, port) in child_border.ports().iter().enumerate() {
-                                        res_u[i] = -port.phi;
-                                    }
-                                    let mut ws = world.resource_mut::<MatrixWorkspace<S>>();
-                                    if let Err(err) = ws.solve_bordered_multi_rhs(
-                                        n_state,
-                                        &child_border,
-                                        opts,
-                                        true,
-                                        &mut scratch.sol_x,
-                                        &mut scratch.sol_u,
-                                    ) {
-                                        solve_err = Some(err);
-                                        return;
-                                    }
-                                    let mut out = world.resource_mut::<SubdomainCondensedFrame>();
-                                    out.status = SubdomainStatus::IslandedEnergized;
-                                    out.n_ties = n_ties;
-                                    out.n_scalars = n_scalars;
-                                    out.s_parent.resize(n_ties, Complex64::new(0.0, 0.0));
-                                    out.s_parent.fill(Complex64::new(0.0, 0.0));
-                                    out.tie_export_pu.resize(n_ties, Complex64::new(0.0, 0.0));
-                                    out.tie_export_pu.fill(Complex64::new(0.0, 0.0));
-                                    out.dj_ties.resize(n_ties * n_ties, [[0.0; 2]; 2]);
-                                    out.dj_ties.fill([[0.0; 2]; 2]);
-                                    out.u_scalar.resize(n_ties * n_scalars, [0.0; 2]);
-                                    out.u_scalar.fill([0.0; 2]);
-                                    out.child_mismatch = child_mismatch;
-                                    out.child_force_continue = child_force_continue;
-                                },
-                            );
+                    world.resource_scope(|world, child_ports: Mut<PortStampTable>| {
+                        world.resource_scope(|world, child_border: Mut<BorderTable>| {
+                            world.resource_scope(|world, child_state: Mut<HostState>| {
+                                world.resource_scope(
+                                    |world, mut scratch: Mut<SubdomainCondenseScratch>| {
+                                        let scratch = &mut *scratch;
+                                        let n_state = grid.n_state();
+                                        let n_active = grid.n_active();
+                                        let npq = grid.npq;
+                                        let k_child = child_border.len();
+                                        let isl_cols = 1
+                                            + usize::from(track_dalpha)
+                                            + world.resource::<EventTable>().selected.len();
+                                        scratch.n_ties = 0;
+                                        scratch.n_scalars = 0;
+                                        scratch.has_dalpha = track_dalpha;
+                                        scratch.alpha_col = 1;
+                                        scratch.sol_x.resize_zero(n_state, isl_cols);
+                                        scratch.sol_u.resize_zero(k_child, isl_cols);
+                                        scratch.sol_x.col_mut(0).copy_from_slice(&child_state.dx_0);
+                                        let res_u = scratch.sol_u.col_mut(0);
+                                        for (i, port) in child_border.ports().iter().enumerate() {
+                                            res_u[i] = -port.phi;
+                                        }
+                                        if track_dalpha {
+                                            for i in 0..n_active {
+                                                let (dp, dq) =
+                                                    super::cpf_adapter::host_bus_dalpha_pq(
+                                                        &grid,
+                                                        &child_ports,
+                                                        i,
+                                                        true,
+                                                    );
+                                                if dp != 0.0 {
+                                                    scratch.sol_x.col_mut(1)[i] += dp;
+                                                }
+                                                if i < npq && dq != 0.0 {
+                                                    scratch.sol_x.col_mut(1)[n_active + i] += dq;
+                                                }
+                                            }
+                                            for pv_bus in npq..grid.n_host {
+                                                if let Some(b_row) =
+                                                    child_border.vm_border_of(pv_bus)
+                                                {
+                                                    let (_, dq) =
+                                                        super::cpf_adapter::host_bus_dalpha_pq(
+                                                            &grid,
+                                                            &child_ports,
+                                                            pv_bus,
+                                                            false,
+                                                        );
+                                                    if dq != 0.0 {
+                                                        scratch.sol_u.col_mut(1)[b_row] += dq;
+                                                    }
+                                                }
+                                            }
+                                            for (b_row, port) in
+                                                child_border.ports().iter().enumerate()
+                                            {
+                                                if port.b_u != 0.0 {
+                                                    scratch.sol_u.col_mut(1)[b_row] += port.b_u;
+                                                }
+                                            }
+                                        }
+                                        let events = world.resource::<EventTable>();
+                                        recursive::stamp_columns(events, scratch);
+                                        let fallback =
+                                            (!events.active).then_some(opts.schur_damping);
+                                        let mut ws = world.resource_mut::<MatrixWorkspace<S>>();
+                                        if let Err(err) = ws.solve_bordered_block(
+                                            n_state,
+                                            &child_border,
+                                            opts,
+                                            true,
+                                            &mut scratch.sol_x,
+                                            &mut scratch.sol_u,
+                                            fallback,
+                                        ) {
+                                            solve_err = Some(err);
+                                            return;
+                                        }
+                                        let mut out =
+                                            world.resource_mut::<SubdomainCondensedFrame>();
+                                        out.status = SubdomainStatus::IslandedEnergized;
+                                        out.n_ties = n_ties;
+                                        out.n_scalars = n_scalars;
+                                        out.s_parent.resize(n_ties, Complex64::new(0.0, 0.0));
+                                        out.s_parent.fill(Complex64::new(0.0, 0.0));
+                                        out.tie_export_pu.resize(n_ties, Complex64::new(0.0, 0.0));
+                                        out.tie_export_pu.fill(Complex64::new(0.0, 0.0));
+                                        out.dj_ties.resize(n_ties * n_ties, [[0.0; 2]; 2]);
+                                        out.dj_ties.fill([[0.0; 2]; 2]);
+                                        out.u_scalar.resize(n_ties * n_scalars, [0.0; 2]);
+                                        out.u_scalar.fill([0.0; 2]);
+                                        out.db_parent.resize(n_ties, [0.0; 2]);
+                                        out.db_parent.fill([0.0; 2]);
+                                        out.child_mismatch = child_mismatch;
+                                        out.child_force_continue = child_force_continue;
+                                    },
+                                );
+                            });
                         });
                     });
                 });
@@ -1536,19 +1715,11 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         self.world_mut().resource_mut::<HostState>().mode = SolveMode::Condense;
         self.run_update()?;
 
-        // Collect child tie perm indices (small O(b) vector)
-        let mut tie_child_perm = vec![usize::MAX; n_ties];
-        {
-            let mut q = self.world_mut().query::<&TieBoundaryPort>();
-            for tp in q.iter(self.world()) {
-                if tp.slot < n_ties {
-                    tie_child_perm[tp.slot] = tp.child_perm;
-                }
-            }
-        }
-
         // Pure linear algebra multi-RHS solve (zero business plugin knowledge!)
-        let total_cols = 1 + 2 * n_ties + n_scalars;
+        let alpha_col = 1 + 2 * n_ties + n_scalars;
+        let total_cols = alpha_col
+            + usize::from(track_dalpha)
+            + self.world().resource::<EventTable>().selected.len();
         let mut solve_err: Option<String> = None;
 
         self.world_mut()
@@ -1567,6 +1738,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
 
                                         scratch.n_ties = n_ties;
                                         scratch.n_scalars = n_scalars;
+                                        scratch.has_dalpha = track_dalpha;
+                                        scratch.alpha_col = alpha_col;
                                         scratch.sol_x.resize_zero(n_state, total_cols);
                                         scratch.sol_u.resize_zero(k_child, total_cols);
 
@@ -1579,7 +1752,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
 
                                         // Columns 1..1+2b: physical tie-line sensitivities
                                         for r in 0..n_ties {
-                                            let c_bus = tie_child_perm[r];
+                                            let c_bus = sens.tie_perm[r];
                                             let j_gs = sens.tie_lin[r].j_gs;
                                             let kappa = if c_bus < n_active {
                                                 child_ports
@@ -1591,17 +1764,30 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                                             for dof in 0..2 {
                                                 let col = 1 + 2 * r + dof;
                                                 if c_bus < n_active {
-                                                    let col_x = scratch.sol_x.col_mut(col);
-                                                    col_x[c_bus] +=
+                                                    scratch.sol_x.col_mut(col)[c_bus] +=
                                                         j_gs[0][dof] - kappa * j_gs[1][dof];
-                                                    if c_bus < npq {
-                                                        col_x[n_active + c_bus] += j_gs[1][dof];
-                                                    } else if let Some(b_row) =
-                                                        child_border.vm_border_of(c_bus)
+                                                } else {
+                                                    for (b_row, port) in
+                                                        child_border.ports().iter().enumerate()
                                                     {
-                                                        scratch.sol_u.col_mut(col)[b_row] +=
-                                                            j_gs[1][dof];
+                                                        if port.active_balance == Some(c_bus) {
+                                                            scratch.sol_u.col_mut(col)[b_row] +=
+                                                                j_gs[0][dof];
+                                                        }
                                                     }
+                                                }
+                                                if c_bus < npq {
+                                                    scratch.sol_x.col_mut(col)[n_active + c_bus] +=
+                                                        j_gs[1][dof];
+                                                } else if c_bus < grid.n_host
+                                                    && let Some(b_row) = child_border
+                                                        .vm_border_of(c_bus)
+                                                        .filter(|&j| {
+                                                            !child_border.ports()[j].voltage_pin
+                                                        })
+                                                {
+                                                    scratch.sol_u.col_mut(col)[b_row] +=
+                                                        j_gs[1][dof];
                                                 }
                                             }
                                         }
@@ -1615,34 +1801,97 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
 
                                         // Columns 1+2b..1+2b+m: generic external scalar columns
                                         for &(j, c_bus, dp, dq) in &sens.scalar_bus_sens {
-                                            if j >= n_scalars || c_bus >= n_active {
+                                            if j >= n_scalars || c_bus >= grid.n_host {
                                                 continue;
                                             }
                                             let col = 1 + 2 * n_ties + j;
-                                            let kappa = child_ports
-                                                .get_by_host(c_bus)
-                                                .map_or(0.0, |e| e.kappa);
-                                            scratch.sol_x.col_mut(col)[c_bus] += dp - kappa * dq;
+                                            if c_bus < n_active {
+                                                let kappa = child_ports
+                                                    .get_by_host(c_bus)
+                                                    .map_or(0.0, |e| e.kappa);
+                                                scratch.sol_x.col_mut(col)[c_bus] +=
+                                                    dp - kappa * dq;
+                                            } else if dp != 0.0 {
+                                                for (b_row, port) in
+                                                    child_border.ports().iter().enumerate()
+                                                {
+                                                    if port.active_balance == Some(c_bus) {
+                                                        scratch.sol_u.col_mut(col)[b_row] += dp;
+                                                    }
+                                                }
+                                            }
                                             if dq != 0.0 {
                                                 if c_bus < npq {
                                                     scratch.sol_x.col_mut(col)[n_active + c_bus] +=
                                                         dq;
                                                 } else if let Some(b_row) =
-                                                    child_border.vm_border_of(c_bus)
+                                                    child_border.vm_border_of(c_bus).filter(|&j| {
+                                                        !child_border.ports()[j].voltage_pin
+                                                    })
                                                 {
                                                     scratch.sol_u.col_mut(col)[b_row] += dq;
                                                 }
                                             }
                                         }
 
+                                        // Optional column `1+2b+m`: loading-factor sensitivity `dF_child / dalpha`
+                                        if track_dalpha {
+                                            for i in 0..n_active {
+                                                let (dp, dq) =
+                                                    super::cpf_adapter::host_bus_dalpha_pq(
+                                                        &grid,
+                                                        &child_ports,
+                                                        i,
+                                                        true,
+                                                    );
+                                                if dp != 0.0 {
+                                                    scratch.sol_x.col_mut(alpha_col)[i] += dp;
+                                                }
+                                                if i < npq && dq != 0.0 {
+                                                    scratch.sol_x.col_mut(alpha_col)
+                                                        [n_active + i] += dq;
+                                                }
+                                            }
+                                            for pv_bus in npq..grid.n_host {
+                                                if let Some(b_row) =
+                                                    child_border.vm_border_of(pv_bus)
+                                                {
+                                                    let (_, dq) =
+                                                        super::cpf_adapter::host_bus_dalpha_pq(
+                                                            &grid,
+                                                            &child_ports,
+                                                            pv_bus,
+                                                            false,
+                                                        );
+                                                    if dq != 0.0 {
+                                                        scratch.sol_u.col_mut(alpha_col)[b_row] +=
+                                                            dq;
+                                                    }
+                                                }
+                                            }
+                                            for (b_row, port) in
+                                                child_border.ports().iter().enumerate()
+                                            {
+                                                if port.b_u != 0.0 {
+                                                    scratch.sol_u.col_mut(alpha_col)[b_row] +=
+                                                        port.b_u;
+                                                }
+                                            }
+                                        }
+
+                                        let events = world.resource::<EventTable>();
+                                        recursive::stamp_columns(events, scratch);
+                                        let fallback =
+                                            (!events.active).then_some(opts.schur_damping);
                                         let mut ws = world.resource_mut::<MatrixWorkspace<S>>();
-                                        if let Err(err) = ws.solve_bordered_multi_rhs(
+                                        if let Err(err) = ws.solve_bordered_block(
                                             n_state,
                                             &child_border,
                                             opts,
                                             true,
                                             &mut scratch.sol_x,
                                             &mut scratch.sol_u,
+                                            fallback,
                                         ) {
                                             solve_err = Some(err);
                                             return;
@@ -1660,19 +1909,23 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                                         out.dj_ties.fill([[0.0; 2]; 2]);
                                         out.u_scalar.resize(n_ties * n_scalars, [0.0; 2]);
                                         out.u_scalar.fill([0.0; 2]);
+                                        out.db_parent.resize(n_ties, [0.0; 2]);
+                                        out.db_parent.fill([0.0; 2]);
                                         out.child_mismatch = child_mismatch;
                                         out.child_force_continue = child_force_continue;
 
                                         let read_child_dx =
                                             |col: usize, c_bus: usize| -> [f64; 2] {
-                                                if c_bus >= n_active {
-                                                    return [0.0, 0.0];
-                                                }
-                                                let d_va = scratch.sol_x.col(col)[c_bus];
+                                                let d_va = if c_bus < n_active {
+                                                    scratch.sol_x.col(col)[c_bus]
+                                                } else {
+                                                    0.0
+                                                };
                                                 let d_vm = if c_bus < npq {
                                                     scratch.sol_x.col(col)[n_active + c_bus]
-                                                } else if let Some(b_row) =
-                                                    child_border.vm_border_of(c_bus)
+                                                } else if c_bus < grid.n_host
+                                                    && let Some(b_row) =
+                                                        child_border.vm_border_of(c_bus)
                                                 {
                                                     scratch.sol_u.col(col)[b_row]
                                                 } else {
@@ -1682,7 +1935,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                                             };
 
                                         for r in 0..n_ties {
-                                            let c_bus = tie_child_perm[r];
+                                            let c_bus = sens.tie_perm[r];
                                             let lin = sens.tie_lin[r];
                                             out.tie_export_pu[r] = -lin.s_s;
                                             let d0 = read_child_dx(0, c_bus);
@@ -1712,6 +1965,12 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                                                 out.u_scalar[r * n_scalars + j] =
                                                     [-prod[0], -prod[1]];
                                             }
+
+                                            if track_dalpha {
+                                                let da_c = read_child_dx(alpha_col, c_bus);
+                                                let prod = mat2_vec(lin.j_sg, da_c);
+                                                out.db_parent[r] = [-prod[0], -prod[1]];
+                                            }
                                         }
                                     },
                                 );
@@ -1727,107 +1986,153 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         Ok(())
     }
 
-    /// Combine `(recovered_dx, recovered_du)` from `SubdomainRecoveryFrame` and recursively tighten
-    /// global damping across this child and any nested grandchildren!
-    pub fn recover_subdomain_damping(&mut self, parent_damp: f64) -> f64 {
+    /// Combine `(recovered_dx, recovered_du)` from `SubdomainRecoveryFrame` and (in `Newton` mode)
+    /// recursively tighten global damping across this child and any nested grandchildren.
+    pub fn recover_subdomain_damping(&mut self, parent_damp: f64, mode: SolveMode) -> f64 {
         if self.world().resource::<SubdomainCondensedFrame>().status
             == SubdomainStatus::IslandedBlackout
         {
             return parent_damp;
         }
+        let is_tangent = mode == SolveMode::Tangent;
         let mut damp = parent_damp;
+        let mut rec_d_alpha = 0.0_f64;
         self.world_mut()
             .resource_scope(|world, grid: Mut<HostGrid>| {
                 world.resource_scope(|world, child_border: Mut<BorderTable>| {
-                    world.resource_scope(|world, child_state: Mut<HostState>| {
+                    world.resource_scope(|world, mut child_state: Mut<HostState>| {
                         world.resource_scope(|world, rec: Mut<SubdomainRecoveryFrame>| {
-                            let mut scratch = world.resource_mut::<SubdomainCondenseScratch>();
-                            let scratch = &mut *scratch;
-                            let n_state = grid.n_state();
-                            let k_child = child_border.len();
-                            let n_ties = scratch.n_ties;
-                            let n_scalars = scratch.n_scalars;
+                            world.resource_scope(
+                                |world, mut scratch: Mut<SubdomainCondenseScratch>| {
+                                    let scratch = &mut *scratch;
+                                    let n_state = grid.n_state();
+                                    let k_child = child_border.len();
+                                    let n_ties = scratch.n_ties;
+                                    let n_scalars = scratch.n_scalars;
+                                    rec_d_alpha = rec.d_alpha;
+                                    child_state.d_alpha = rec_d_alpha;
 
-                            scratch.recovered_dx.resize(n_state, 0.0);
-                            scratch.recovered_du.resize(k_child, 0.0);
-                            scratch.recovered_dx.copy_from_slice(scratch.sol_x.col(0));
-                            scratch.recovered_du.copy_from_slice(scratch.sol_u.col(0));
-
-                            for r in 0..n_ties.min(rec.dv_parent.len()) {
-                                for dof in 0..2 {
-                                    let dv = rec.dv_parent[r][dof];
-                                    if dv == 0.0 {
-                                        continue;
+                                    scratch.recovered_dx.resize(n_state, 0.0);
+                                    scratch.recovered_du.resize(k_child, 0.0);
+                                    if is_tangent || scratch.sol_x.n_cols() == 0 {
+                                        scratch.recovered_dx.fill(0.0);
+                                        scratch.recovered_du.fill(0.0);
+                                    } else {
+                                        scratch.recovered_dx.copy_from_slice(scratch.sol_x.col(0));
+                                        scratch.recovered_du.copy_from_slice(scratch.sol_u.col(0));
                                     }
-                                    let col = 1 + 2 * r + dof;
-                                    let lx = scratch.sol_x.col(col);
-                                    for i in 0..n_state {
-                                        scratch.recovered_dx[i] -= lx[i] * dv;
-                                    }
-                                    let lu = scratch.sol_u.col(col);
-                                    for i in 0..k_child {
-                                        scratch.recovered_du[i] -= lu[i] * dv;
-                                    }
-                                }
-                            }
 
-                            for j in 0..n_scalars.min(rec.d_scalar.len()) {
-                                let dl = rec.d_scalar[j];
-                                if dl == 0.0 {
-                                    continue;
-                                }
-                                let col = 1 + 2 * n_ties + j;
-                                let lx = scratch.sol_x.col(col);
-                                for i in 0..n_state {
-                                    scratch.recovered_dx[i] -= lx[i] * dl;
-                                }
-                                let lu = scratch.sol_u.col(col);
-                                for i in 0..k_child {
-                                    scratch.recovered_du[i] -= lu[i] * dl;
-                                }
-                            }
+                                    for r in 0..n_ties.min(rec.dv_parent.len()) {
+                                        for dof in 0..2 {
+                                            let dv = rec.dv_parent[r][dof];
+                                            if dv == 0.0 {
+                                                continue;
+                                            }
+                                            let col = 1 + 2 * r + dof;
+                                            if col < scratch.sol_x.n_cols() {
+                                                let lx = scratch.sol_x.col(col);
+                                                for i in 0..n_state {
+                                                    scratch.recovered_dx[i] -= lx[i] * dv;
+                                                }
+                                                let lu = scratch.sol_u.col(col);
+                                                for i in 0..k_child {
+                                                    scratch.recovered_du[i] -= lu[i] * dv;
+                                                }
+                                            }
+                                        }
+                                    }
 
-                            let npq = grid.npq;
-                            let n_active = grid.n_active();
-                            for i in 0..n_active {
-                                let dva = scratch.recovered_dx[i].abs();
-                                if damp * dva > MAX_SUBDOMAIN_DVA_RAD {
-                                    damp = damp.min(MAX_SUBDOMAIN_DVA_RAD / dva);
-                                }
-                            }
-                            for i in 0..npq {
-                                damp = tighten_vm_damping(
-                                    damp,
-                                    child_state.v_m[i],
-                                    scratch.recovered_dx[n_active + i],
-                                    0.1,
-                                    Some(MAX_SUBDOMAIN_DVM_PU),
-                                );
-                            }
-                            for (b_idx, port) in child_border.ports().iter().enumerate() {
-                                if let Some(s) = port.host_pv_bus {
-                                    damp = tighten_vm_damping(
-                                        damp,
-                                        child_state.v_m[s],
-                                        scratch.recovered_du[b_idx],
-                                        0.1,
-                                        Some(MAX_SUBDOMAIN_DVM_PU),
-                                    );
-                                }
-                            }
+                                    for j in 0..n_scalars.min(rec.d_scalar.len()) {
+                                        let dl = rec.d_scalar[j];
+                                        if dl == 0.0 {
+                                            continue;
+                                        }
+                                        let col = 1 + 2 * n_ties + j;
+                                        if col < scratch.sol_x.n_cols() {
+                                            let lx = scratch.sol_x.col(col);
+                                            for i in 0..n_state {
+                                                scratch.recovered_dx[i] -= lx[i] * dl;
+                                            }
+                                            let lu = scratch.sol_u.col(col);
+                                            for i in 0..k_child {
+                                                scratch.recovered_du[i] -= lu[i] * dl;
+                                            }
+                                        }
+                                    }
+
+                                    if scratch.has_dalpha
+                                        && rec_d_alpha != 0.0
+                                        && scratch.alpha_col < scratch.sol_x.n_cols()
+                                    {
+                                        let col = scratch.alpha_col;
+                                        let lx = scratch.sol_x.col(col);
+                                        for i in 0..n_state {
+                                            scratch.recovered_dx[i] -= lx[i] * rec_d_alpha;
+                                        }
+                                        let lu = scratch.sol_u.col(col);
+                                        for i in 0..k_child {
+                                            scratch.recovered_du[i] -= lu[i] * rec_d_alpha;
+                                        }
+                                    }
+
+                                    if is_tangent {
+                                        recursive::recover_eta(world.resource(), scratch);
+                                    }
+                                    if !is_tangent {
+                                        let npq = grid.npq;
+                                        let n_active = grid.n_active();
+                                        for i in 0..n_active {
+                                            let dva = scratch.recovered_dx[i].abs();
+                                            if damp * dva > MAX_SUBDOMAIN_DVA_RAD {
+                                                damp = damp.min(MAX_SUBDOMAIN_DVA_RAD / dva);
+                                            }
+                                        }
+                                        for i in 0..npq {
+                                            damp = tighten_vm_damping(
+                                                damp,
+                                                child_state.v_m[i],
+                                                scratch.recovered_dx[n_active + i],
+                                                0.1,
+                                                Some(MAX_SUBDOMAIN_DVM_PU),
+                                            );
+                                        }
+                                        for (b_idx, port) in child_border.ports().iter().enumerate()
+                                        {
+                                            if let Some(s) = port.host_pv_bus {
+                                                damp = tighten_vm_damping(
+                                                    damp,
+                                                    child_state.v_m[s],
+                                                    scratch.recovered_du[b_idx],
+                                                    0.1,
+                                                    Some(MAX_SUBDOMAIN_DVM_PU),
+                                                );
+                                            }
+                                        }
+                                        damp = tighten_local_damping(
+                                            world,
+                                            &grid,
+                                            &child_border,
+                                            &scratch.recovered_dx,
+                                            &scratch.recovered_du,
+                                            rec_d_alpha,
+                                            damp,
+                                        );
+                                    }
+                                },
+                            );
                         });
                     });
                 });
             });
 
-        // Recursively propagate `(recovered_dx, recovered_du)` into any nested grandchildren!
+        // Recursively propagate `(recovered_dx, recovered_du)` into any live nested grandchildren!
         let has_nested = self
             .world_mut()
-            .query::<&SubdomainHost<S>>()
+            .query_filtered::<&SubdomainHost<S>, Without<FrozenExternalEquivalent>>()
             .iter(self.world())
             .next()
             .is_some();
-        if has_nested {
+        if has_nested || is_tangent {
             let (rec_dx, rec_du) = {
                 let s = self.world().resource::<SubdomainCondenseScratch>();
                 (s.recovered_dx.clone(), s.recovered_du.clone())
@@ -1837,79 +2142,60 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 st.dx_0.copy_from_slice(&rec_dx);
                 st.du.clear();
                 st.du.extend_from_slice(&rec_du);
-                st.mode = SolveMode::Newton;
+                st.d_alpha = rec_d_alpha;
+                st.mode = mode;
                 st.damping = damp;
             }
-            // Push grandchild cross-area d_scalar & tie dv_parent, then recursively tighten damp!
-            self.world_mut()
-                .resource_scope(|world, grid: Mut<HostGrid>| {
-                    world.resource_scope(|world, border: Mut<BorderTable>| {
-                        world.resource_scope(|world, state: Mut<HostState>| {
-                            // Cross-area controls targeting grandchildren
-                            let mut d_scalars: HashMap<u64, Vec<(usize, f64)>> = HashMap::new();
-                            {
-                                let mut q =
-                                    world.query::<(&CrossAreaControl, &CrossAreaControlState)>();
-                                for (ctrl, st) in q.iter(world) {
-                                    let dl = if ctrl.enabled && st.mode == RemoteMode::Regulating {
-                                        st.border_handle
-                                            .and_then(|h| state.du.get(h.0).copied())
-                                            .unwrap_or(0.0)
-                                    } else {
-                                        0.0
-                                    };
-                                    d_scalars
-                                        .entry(ctrl.target_subdomain)
-                                        .or_default()
-                                        .push((ctrl.scalar_slot, dl));
-                                }
-                            }
-                            let mut q_sub =
-                                world.query::<(&ElementId, &TieLinePorts, &mut SubdomainHost<S>)>();
-                            for (eid, ties, mut sub) in q_sub.iter_mut(world) {
-                                {
-                                    let mut rec = sub
-                                        .child
-                                        .world_mut()
-                                        .resource_mut::<SubdomainRecoveryFrame>();
-                                    rec.dv_parent.resize(ties.ties.len(), [0.0; 2]);
-                                    for tie in &ties.ties {
-                                        let (dva, dvm) = host_bus_increment(
-                                            &grid,
-                                            &border,
-                                            &state,
-                                            tie.parent_perm,
-                                        );
-                                        rec.dv_parent[tie.slot] = [dva, dvm];
-                                    }
-                                    rec.d_scalar.clear();
-                                    if let Some(list) = d_scalars.get(&eid.0) {
-                                        for &(slot, dl) in list {
-                                            if rec.d_scalar.len() <= slot {
-                                                rec.d_scalar.resize(slot + 1, 0.0);
-                                            }
-                                            rec.d_scalar[slot] = dl;
-                                        }
-                                    }
-                                }
-                                damp = sub.child.recover_subdomain_damping(damp);
-                            }
-                        });
-                    });
-                });
+            if has_nested {
+                damp = self.recover_descendants(damp, mode);
+            }
         }
         damp
     }
 
+    pub(super) fn recover_descendants(&mut self, mut damp: f64, mode: SolveMode) -> f64 {
+        self.world_mut()
+            .resource_scope(|world, grid: Mut<HostGrid>| {
+                world.resource_scope(|world, border: Mut<BorderTable>| {
+                    world.resource_scope(|world, state: Mut<HostState>| {
+                        let mut q_sub = world.query_filtered::<(
+                                &ElementId,
+                                &TieLinePorts,
+                                &mut SubdomainHost<S>,
+                            ), Without<FrozenExternalEquivalent>>();
+                        for (eid, ties, mut sub) in q_sub.iter_mut(world) {
+                            {
+                                let mut rec = sub
+                                    .child
+                                    .world_mut()
+                                    .resource_mut::<SubdomainRecoveryFrame>();
+                                rec.dv_parent.resize(ties.ties.len(), [0.0; 2]);
+                                for tie in &ties.ties {
+                                    let (dva, dvm) =
+                                        host_bus_increment(&grid, &border, &state, tie.parent_perm);
+                                    rec.dv_parent[tie.slot] = [dva, dvm];
+                                }
+                                scalar_increments(&border, &state, eid.0, &mut rec);
+                                rec.d_alpha = state.d_alpha;
+                            }
+                            damp = sub.child.recover_subdomain_damping(damp, mode);
+                        }
+                    });
+                });
+            });
+        damp
+    }
+
     /// Apply unified global `damping` by pushing `(recovered_dx, recovered_du)` and executing
-    /// Child's standard `SolverPost` (updating child V, Vsc, Storage, StarPlant, TieInterchange,
-    /// AND recursively applying to grandchildren!).
-    pub fn apply_subdomain_recovery(&mut self, damping: f64) {
+    /// Child's standard `SolverPost` (handling both `Newton` recovery and `Tangent` prediction
+    /// across all installed plugins and grandchildren with zero manual component enumeration!).
+    pub fn apply_subdomain_recovery(&mut self, damping: f64, mode: SolveMode) {
         if self.world().resource::<SubdomainCondensedFrame>().status
             == SubdomainStatus::IslandedBlackout
         {
             return;
         }
+        let rec_d_alpha = self.world().resource::<SubdomainRecoveryFrame>().d_alpha;
         let (rec_dx, rec_du) = {
             let s = self.world().resource::<SubdomainCondenseScratch>();
             (s.recovered_dx.clone(), s.recovered_du.clone())
@@ -1919,12 +2205,17 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             st.dx_0.copy_from_slice(&rec_dx);
             st.du.clear();
             st.du.extend_from_slice(&rec_du);
-            st.mode = SolveMode::Newton;
+            st.d_alpha = rec_d_alpha;
+            st.mode = mode;
             st.damping = damping;
         }
-        self.world_mut().resource_mut::<SubdomainApplyGuard>().0 = true;
+        self.world_mut().resource_mut::<SubdomainApplyGuard>().0 = Some(damping);
         self.run_post();
-        self.world_mut().resource_mut::<SubdomainApplyGuard>().0 = false;
+        self.world_mut().resource_mut::<SubdomainApplyGuard>().0 = None;
+        self.world_mut().resource_mut::<HostState>().mode = SolveMode::Newton;
+        if rec_d_alpha != 0.0 {
+            self.world_mut().resource_mut::<HostState>().loading_alpha += damping * rec_d_alpha;
+        }
     }
 }
 
@@ -1950,6 +2241,7 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for SubdomainPlugin<S> {
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
+        recursive::install::<S>(app);
         app.init_resource::<SubdomainApplyGuard>()
             .init_resource::<TieLineCommandPipe>();
 
@@ -1964,6 +2256,9 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for SubdomainPlugin<S> {
             compile_and_sync_subdomains_system::<S>.in_set(CompileSet::ReserveBorders),
         );
         app.add_systems(SolverReset, reset_subdomains_system::<S>);
+        app.add_systems(SolverSaveCheckpoint, save_subdomains_checkpoint_system::<S>);
+        app.add_systems(SolverRollback, rollback_subdomains_checkpoint_system::<S>);
+        app.add_systems(SolverSyncLoading, sync_subdomains_loading_system::<S>);
         app.add_systems(
             SolverPre,
             (
@@ -2149,6 +2444,33 @@ fn reset_subdomains_system<S: Solve + Default + Send + Sync + 'static>(
     }
 }
 
+fn save_subdomains_checkpoint_system<S: Solve + Default + Send + Sync + 'static>(
+    mut q: Query<&mut SubdomainHost<S>>,
+) {
+    for mut sub in &mut q {
+        sub.child.save_checkpoint();
+    }
+}
+
+fn rollback_subdomains_checkpoint_system<S: Solve + Default + Send + Sync + 'static>(
+    mut q: Query<&mut SubdomainHost<S>>,
+) {
+    for mut sub in &mut q {
+        sub.child.rollback_checkpoint();
+    }
+}
+
+fn sync_subdomains_loading_system<S: Solve + Default + Send + Sync + 'static>(
+    state: Res<HostState>,
+    mut q: Query<&mut SubdomainHost<S>>,
+) {
+    let alpha = state.loading_alpha;
+    for mut sub in &mut q {
+        sub.child.push_command(HostCommand::SetLoading(alpha));
+        sub.child.flush_commands();
+    }
+}
+
 fn frozen_subdomain_eval_system<S: Solve + Default + Send + Sync + 'static>(
     mut ports: ResMut<PortStampTable>,
     state: Res<HostState>,
@@ -2185,10 +2507,14 @@ fn frozen_subdomain_eval_system<S: Solve + Default + Send + Sync + 'static>(
             .resource_mut::<SubdomainCondensedFrame>();
         condensed.status = SubdomainStatus::Interconnected;
         condensed.n_ties = b;
+        condensed.n_scalars = 0;
         condensed.s_parent.resize(b, Complex64::new(0.0, 0.0));
         condensed.tie_export_pu.resize(b, Complex64::new(0.0, 0.0));
         condensed.dj_ties.resize(b * b, [[0.0; 2]; 2]);
         condensed.dj_ties.copy_from_slice(&eq.dj_ref);
+        condensed.u_scalar.clear();
+        condensed.db_parent.resize(b, [0.0; 2]);
+        condensed.db_parent.fill([0.0; 2]);
         condensed.child_mismatch = 0.0;
         condensed.child_force_continue = false;
 
@@ -2229,9 +2555,13 @@ fn frozen_subdomain_eval_system<S: Solve + Default + Send + Sync + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
     opts: Res<HostSolveOptions>,
     cfg: Res<QlimControlConfig>,
+    cpf: Option<Res<super::cpf_adapter::CpfBorderState>>,
+    parent_inbound: Option<Res<SubdomainInboundFrame>>,
+    events: Option<Res<EventTable>>,
     mut ports: ResMut<PortStampTable>,
     mut state: ResMut<HostState>,
     mut q: Query<(&TieLinePorts, &mut SubdomainHost<S>), Without<FrozenExternalEquivalent>>,
@@ -2240,12 +2570,36 @@ fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
     if s.last_error.is_some() {
         return;
     }
+    let track_dalpha = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, super::cpf_adapter::CpfPortMode::FixedLoading))
+        || parent_inbound.as_ref().is_some_and(|ib| ib.track_dalpha);
+    let plane = events
+        .as_deref()
+        .filter(|t| t.active && t.locate.is_none())
+        .and_then(|t| t.tree.plane_for_children(cpf.as_deref()));
     for (ties, mut sub) in &mut q {
         let b = ties.ties.len();
         if b == 0 {
             continue;
         }
-        // Sync Point 1 (Inbound): copy parent tie voltages & live `in_service` flags into Child's InboundFrame
+        // Sync Point 1 (Inbound): copy parent tie voltages, `loading_alpha`, and live `in_service` flags into Child
+        sub.child
+            .world_mut()
+            .resource_mut::<HostState>()
+            .loading_alpha = s.loading_alpha;
+        if let Some(mut child_cfg) = sub
+            .child
+            .world_mut()
+            .get_resource_mut::<QlimControlConfig>()
+        {
+            if cfg.qlim_active {
+                child_cfg.qlim_active = true;
+            }
+            child_cfg.purpose = cfg.purpose;
+            child_cfg.gamma_scale = cfg.gamma_scale;
+            child_cfg.allow_pv_release = cfg.allow_pv_release;
+        }
         {
             let mut inbound = sub
                 .child
@@ -2256,6 +2610,8 @@ fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
             inbound.parent_inv_vm.resize(b, 1.0);
             inbound.tie_in_service.resize(b, true);
             inbound.gamma_scale = cfg.gamma_scale;
+            inbound.loading_alpha = s.loading_alpha;
+            inbound.track_dalpha = track_dalpha;
             for tie in &ties.ties {
                 let p = tie.parent_perm;
                 inbound.parent_v[tie.slot] = s.v[p];
@@ -2265,12 +2621,19 @@ fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
             }
         }
 
+        if let Some(parent) = events.as_deref().filter(|t| t.active) {
+            recursive::sync(
+                parent,
+                plane.clone(),
+                sub.child.world_mut().resource_mut::<EventTable>().as_mut(),
+            );
+        }
         if let Err(err) = sub.child.condense_subdomain_step(s.iter, &opts) {
             s.last_error = Some(err);
             return;
         }
 
-        // Sync Point 2 (Outbound): read Child's CondensedFrame -> stamp diagonal blocks into Parent Channel A
+        // Sync Point 2 (Outbound): read Child's CondensedFrame -> stamp diagonal blocks & `db_parent` into Parent Channel A
         let condensed = sub.child.world().resource::<SubdomainCondensedFrame>();
         s.extra_mismatch = s.extra_mismatch.max(condensed.child_mismatch);
         s.force_continue |= condensed.child_force_continue;
@@ -2292,8 +2655,13 @@ fn subdomain_condense_sync_system<S: Solve + Default + Send + Sync + 'static>(
             }
             ports.accumulate(PortStampEntry {
                 host_perm_s: tie.parent_perm,
-                s_port: condensed.s_parent[r],
+                s_port: -condensed.tie_export_pu[r],
+                df: {
+                    let shift = condensed.s_parent[r] + condensed.tie_export_pu[r];
+                    [shift.re, shift.im]
+                },
                 dj: dj_same_bus,
+                db: condensed.db_parent.get(r).copied().unwrap_or([0.0; 2]),
                 ..Default::default()
             });
         }
@@ -2324,14 +2692,18 @@ fn subdomain_emit_tie_borders_system<S: Solve + Default + Send + Sync + 'static>
             }
             let q_idx = tie_q.slot;
             let q_bus = tie_q.parent_perm;
-            if q_bus >= n_active {
+            if q_bus >= grid.n_host {
                 continue;
             }
             for dof in 0..2 {
+                if dof == 0 && q_bus >= n_active {
+                    continue;
+                }
                 if dof == 1 && q_bus >= npq && border.vm_border_of(q_bus).is_none() {
                     continue;
                 }
                 let mut u_col = Vec::new();
+                let mut vm_border_couplings = Vec::new();
                 for tie_r in &ties.ties {
                     if !tie_r.in_service {
                         continue;
@@ -2342,20 +2714,28 @@ fn subdomain_emit_tie_borders_system<S: Solve + Default + Send + Sync + 'static>
                         continue;
                     }
                     let p_bus = tie_r.parent_perm;
-                    if p_bus >= n_active {
+                    if p_bus >= grid.n_host {
                         continue;
                     }
                     let blk = condensed.dj_ties[r_idx * b + q_idx];
-                    let kappa = ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
-                    let u_p = blk[0][dof] - kappa * blk[1][dof];
-                    if u_p.abs() > 1e-16 {
-                        u_col.push((p_bus, u_p));
+                    if p_bus < n_active {
+                        let kappa = ports.get_by_host(p_bus).map_or(0.0, |e| e.kappa);
+                        let u_p = blk[0][dof] - kappa * blk[1][dof];
+                        if u_p != 0.0 {
+                            u_col.push((p_bus, u_p));
+                        }
                     }
-                    if p_bus < npq && blk[1][dof].abs() > 1e-16 {
-                        u_col.push((n_active + p_bus, blk[1][dof]));
+                    if p_bus < npq {
+                        if blk[1][dof] != 0.0 {
+                            u_col.push((n_active + p_bus, blk[1][dof]));
+                        }
+                    } else if blk[1][dof] != 0.0
+                        && let Some(vm_b_row) = border.vm_border_of(p_bus)
+                    {
+                        vm_border_couplings.push((vm_b_row, blk[1][dof]));
                     }
                 }
-                if u_col.is_empty() {
+                if u_col.is_empty() && vm_border_couplings.is_empty() {
                     continue;
                 }
                 let handle = border.alloc_port(None);
@@ -2372,6 +2752,12 @@ fn subdomain_emit_tie_borders_system<S: Solve + Default + Send + Sync + 'static>
                 }
                 port.c_row.push((handle.0, -1.0));
                 port.phi = 0.0;
+                for (vm_b_row, val) in vm_border_couplings {
+                    border
+                        .port_mut(BorderHandle(vm_b_row))
+                        .c_row
+                        .push((handle.0, val));
+                }
             }
         }
     }
@@ -2382,13 +2768,17 @@ fn subdomain_compute_damping_system<S: Solve + Default + Send + Sync + 'static>(
     grid: Res<HostGrid>,
     border: Res<BorderTable>,
     mut state: ResMut<HostState>,
-    mut q: Query<(&TieLinePorts, &mut SubdomainHost<S>), Without<FrozenExternalEquivalent>>,
+    mut q: Query<
+        (&ElementId, &TieLinePorts, &mut SubdomainHost<S>),
+        Without<FrozenExternalEquivalent>,
+    >,
 ) {
-    if guard.0 || state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if guard.0.is_some() || !state.is_step_apply_mode() {
         return;
     }
+    let mode = state.mode;
     let mut damp = state.damping;
-    for (ties, mut sub) in &mut q {
+    for (eid, ties, mut sub) in &mut q {
         if ties.ties.is_empty() {
             continue;
         }
@@ -2403,8 +2793,10 @@ fn subdomain_compute_damping_system<S: Solve + Default + Send + Sync + 'static>(
                 let (dva, dvm) = host_bus_increment(&grid, &border, &state, tie.parent_perm);
                 rec.dv_parent[tie.slot] = [dva, dvm];
             }
+            scalar_increments(&border, &state, eid.0, &mut rec);
+            rec.d_alpha = state.d_alpha;
         }
-        damp = sub.child.recover_subdomain_damping(damp);
+        damp = sub.child.recover_subdomain_damping(damp, mode);
     }
     state.damping = damp;
 }
@@ -2413,12 +2805,13 @@ fn subdomain_apply_recovery_system<S: Solve + Default + Send + Sync + 'static>(
     state: Res<HostState>,
     mut q: Query<&mut SubdomainHost<S>, Without<FrozenExternalEquivalent>>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
     let damp = state.damping;
+    let mode = state.mode;
     for mut sub in &mut q {
-        sub.child.apply_subdomain_recovery(damp);
+        sub.child.apply_subdomain_recovery(damp, mode);
     }
 }
 
@@ -2445,8 +2838,11 @@ pub struct CrossAreaQControlCase {
     pub members: Vec<CoordMemberCase>,
 }
 
+#[derive(Component)]
+pub(super) struct FlatInterface(pub Vec<TieBranchCase>);
+
 /// Pure `BusID`-addressed child-localized tie-line active interchange control.
-#[derive(Clone, Debug)]
+#[derive(Component, Clone, Debug)]
 pub struct TieActiveInterchangeCase {
     pub id: u64,
     pub enabled: bool,
@@ -2605,7 +3001,14 @@ fn build_recursive_dualkron<S: Solve + Default + Send + Sync + 'static>(
     // 2. Recursively compile and attach child subgrids on this host!
     let mut has_subgrids = false;
     let mut has_cross_controls = false;
+    let mut child_ids = std::collections::HashSet::new();
     for att in &mut composite.subgrids {
+        if !child_ids.insert(att.subgrid.id) {
+            return Err(format!(
+                "Duplicate subdomain {} under {}",
+                att.subgrid.id, composite.id
+            ));
+        }
         has_subgrids = true;
         let child_id = att.subgrid.id;
         let child_host = build_recursive_dualkron::<S>(
@@ -3004,6 +3407,7 @@ fn flatten_recursive(
         let child_id = att.subgrid.id;
         flatten_recursive(&mut att.subgrid, flat, map, next_bus_id, next_elem_id)?;
 
+        let mut flat_ties = Vec::new();
         for tie in &att.tie_branches {
             let p_flat = *local_to_flat.get(&tie.parent_bus).ok_or_else(|| {
                 format!(
@@ -3018,6 +3422,26 @@ fn flatten_recursive(
                 )
             })?;
             flat.spawn((FromBus(p_flat), ToBus(c_flat), tie.branch));
+            flat_ties.push(TieBranchCase {
+                parent_bus: p_flat,
+                child_bus: c_flat,
+                ..*tie
+            });
+        }
+        for ic in &att.active_interchanges {
+            let mut mapped = ic.clone();
+            for m in &mut mapped.members {
+                m.bus = *map.bus_map.get(&(child_id, m.bus)).ok_or_else(|| {
+                    format!("flatten interchange {} missing child bus {}", ic.id, m.bus)
+                })?;
+            }
+            // Preserve interface order for PerLineMax targets, including parallel lines.
+            flat.spawn((
+                ElementId(*next_elem_id),
+                mapped,
+                FlatInterface(flat_ties.clone()),
+            ));
+            *next_elem_id += 1;
         }
 
         for cq in &att.cross_q_controls {
@@ -3031,6 +3455,9 @@ fn flatten_recursive(
                 )
             })?;
             let mut members = Vec::with_capacity(cq.members.len());
+            // Use the same actuator coordinate as the live interface. A
+            // different normalization preserves V but rescales delta and eta.
+            let weight_sum: f64 = cq.members.iter().map(|m| m.weight).sum();
             for m in &cq.members {
                 let c_flat = *map.bus_map.get(&(child_id, m.bus)).ok_or_else(|| {
                     format!(
@@ -3038,7 +3465,12 @@ fn flatten_recursive(
                         cq.id, m.bus
                     )
                 })?;
-                members.push(CoordMemberCase { bus: c_flat, ..*m });
+                members.push(CoordMemberCase {
+                    bus: c_flat,
+                    weight: m.weight / weight_sum,
+                    base_pu: m.base_pu.clamp(m.min_pu, m.max_pu),
+                    ..*m
+                });
             }
             let id = *next_elem_id;
             *next_elem_id += 1;

@@ -9,6 +9,7 @@ pub(crate) mod kernels;
 pub mod model;
 
 pub use cpf::{BifurcationType, CpfQlimOptions, CpfQlimPoint, CpfQlimReport};
+pub use kernels::{BoxBranch, BoxEvaluation, evaluate_box_mcp};
 pub use model::{
     BusQLimits, BusQStatus, QlimOptions, QlimReport, QlimTimings, RemoteGroupResult,
     RemoteGroupStatus, RemoteVoltageGroup, RemoteVoltageGroups, RemoteVoltageMember,

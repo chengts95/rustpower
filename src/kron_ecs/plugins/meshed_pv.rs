@@ -15,7 +15,7 @@ use super::{
     super::{
         contract::{
             BorderHandle, BorderTable, HostGrid, HostState, PortStampTable, PreSet, SolverPre,
-            SolverReset,
+            SolverReset, register_checkpoint_component,
         },
         kernel::compute_grid_power_and_inv_vmag,
         math::row_q_pair,
@@ -187,7 +187,7 @@ fn meshed_pv_register_border_system(
 
     let alpha_load = state.loading_alpha;
     let mut any_snapped = false;
-    if !cfg.freeze_active_set {
+    if cfg.purpose.allows_reclassify() {
         for (spec, mut st) in &mut q {
             let s = spec.local.perm_bus;
             let q_gen = state.s_calc_total[s].im - alpha_load * spec.local.q_fixed_pu;
@@ -198,7 +198,7 @@ fn meshed_pv_register_border_system(
                 &spec.local,
                 cfg.gamma_scale * spec.local.b_scale,
                 prev,
-                cfg.allow_pv_release,
+                cfg.allows_release(),
             );
             if new_mode == LocalPvMode::Pv && prev != LocalPvMode::Pv {
                 let va_s = state.v_a[s];
@@ -226,7 +226,9 @@ fn meshed_pv_register_border_system(
                 .max(spec.local.q_min_pu - q_gen);
         }
     }
-    state.extra_mismatch = state.extra_mismatch.max(inact_err);
+    if cfg.purpose.allows_reclassify() {
+        state.extra_mismatch = state.extra_mismatch.max(inact_err);
+    }
 }
 
 fn refresh_after_pv_snap(
@@ -253,7 +255,7 @@ fn refresh_after_pv_snap(
                 alpha,
                 true,
                 true,
-                cfg.allow_pv_release,
+                cfg.allows_release(),
                 cfg.gamma_scale,
             );
             ports.accumulate(stamp_delta(s, &old_e, &new_e));
@@ -307,9 +309,11 @@ pub struct MeshedPvPlugin;
 
 impl Plugin for MeshedPvPlugin {
     fn build(&self, app: &mut App) {
+        crate::kron_ecs::nonsmooth_cpf::events::meshed_events(app);
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
+        register_checkpoint_component::<MeshedPvState>(app);
         app.add_systems(SolverReset, |mut q: Query<&mut MeshedPvState>| {
             for mut st in &mut q {
                 *st = MeshedPvState::default();

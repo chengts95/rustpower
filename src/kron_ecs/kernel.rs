@@ -16,15 +16,15 @@ use crate::{
         jacobian_operator::{JacobianBlock, JacobianOperator},
         solver::{DefaultSolver, Solve},
     },
-    qlim::kernels::solve_dense_schur,
+    qlim::kernels::{SchurFactor, solve_dense_schur},
 };
 
 use super::{
     contract::{
         BorderTable, CompileSet, CustomBorderRegistry, DofOwnershipTable, HostGrid,
         HostSolveOptions, HostState, HostTimings, PortStamp, PortStampTable, PostSet, PowerPort,
-        PreSet, SolveMode, SolverCompile, SolverPost, SolverPre, SolverUpdate, SolverValidate,
-        ValidateSet,
+        PreSet, SolveMode, SolverCompile, SolverPost, SolverPre, SolverRollback,
+        SolverSaveCheckpoint, SolverUpdate, SolverValidate, ValidateSet,
     },
     math::{DenseCols, row_q_pair},
 };
@@ -312,7 +312,7 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
     /// reusing the already-factored `J_host` and factoring the `k x k` Schur complement ONCE.
     ///
     /// - `skip_col0_host_solve`: if `true`, column 0 of `rhs_0` already holds `J_host^{-1} R_0[:, 0]`.
-    /// - Updates `rhs_0` (`n_state x n_cols`) and `rhs_u` (`k x n_cols`) in-place with zero heap churn.
+    /// - Updates `rhs_0` (`n_state x n_cols`) and `rhs_u` (`k x n_cols`) in-place with a shared Schur factor.
     pub fn solve_bordered_multi_rhs(
         &mut self,
         n_state: usize,
@@ -321,6 +321,28 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
         skip_col0_host_solve: bool,
         rhs_0: &mut DenseCols,
         rhs_u: &mut DenseCols,
+    ) -> Result<(), String> {
+        self.solve_bordered_block(
+            n_state,
+            border,
+            opts,
+            skip_col0_host_solve,
+            rhs_0,
+            rhs_u,
+            Some(opts.schur_damping),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn solve_bordered_block(
+        &mut self,
+        n_state: usize,
+        border: &BorderTable,
+        opts: &HostSolveOptions,
+        skip_col0_host_solve: bool,
+        rhs_0: &mut DenseCols,
+        rhs_u: &mut DenseCols,
+        fallback: Option<f64>,
     ) -> Result<(), String> {
         let n_cols = rhs_0.n_cols();
         if n_cols == 0 {
@@ -381,6 +403,8 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
         }
 
         let mut schur_rhs = DVector::<f64>::zeros(k);
+        let factor = SchurFactor::factor(&s_mat, fallback)
+            .ok_or_else(|| format!("multi-RHS dense Schur factorization failed (k={k})"))?;
         for col_idx in 0..n_cols {
             let x_col = rhs_0.col_mut(col_idx);
             let u_col = rhs_u.col_mut(col_idx);
@@ -392,8 +416,7 @@ impl<S: Solve + Default + Send + Sync + 'static> MatrixWorkspace<S> {
                 };
                 schur_rhs[i] = u_col[i] - w_dot_x;
             }
-            let Some((du_sol, _)) = solve_dense_schur(&s_mat, &schur_rhs, opts.schur_damping)
-            else {
+            let Some(du_sol) = factor.solve(&schur_rhs) else {
                 return Err(format!("multi-RHS dense Schur solve failed (k={k})"));
             };
             u_col.copy_from_slice(du_sol.as_slice());
@@ -605,7 +628,9 @@ pub fn host_matrix_update_system<S: Solve + Default + Send + Sync + 'static>(
     mut state: ResMut<HostState>,
     mut ws: ResMut<MatrixWorkspace<S>>,
 ) {
-    state.last_error = None;
+    if state.last_error.is_some() {
+        return;
+    }
     state.schur_fallback_used = false;
 
     let n_state = grid.n_state();
@@ -695,18 +720,23 @@ pub fn host_voltage_post_update_system(
     border: Res<BorderTable>,
     mut state: ResMut<HostState>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
 
     let damp = state.damping;
+    let vm_floor = if state.mode == SolveMode::Tangent {
+        0.15
+    } else {
+        1e-4
+    };
     let npq = grid.npq;
     let n_active = grid.n_active();
     let s = state.as_mut();
 
     for i in 0..npq {
         let va = s.v_a[i] + damp * s.dx_0[i];
-        let vm = (s.v_m[i] + damp * s.dx_0[n_active + i]).max(1e-4);
+        let vm = (s.v_m[i] + damp * s.dx_0[n_active + i]).max(vm_floor);
         s.v_a[i] = va;
         s.v_m[i] = vm;
         s.inv_vmag[i] = 1.0 / vm;
@@ -718,7 +748,7 @@ pub fn host_voltage_post_update_system(
         let va = s.v_a[i] + damp * s.dx_0[i];
         let b_idx = perm_to_vm[i];
         let vm = if b_idx != usize::MAX {
-            let new_vm = (s.v_m[i] + damp * s.du[b_idx]).max(1e-4);
+            let new_vm = (s.v_m[i] + damp * s.du[b_idx]).max(vm_floor);
             s.v_m[i] = new_vm;
             s.inv_vmag[i] = 1.0 / new_vm;
             new_vm
@@ -732,7 +762,7 @@ pub fn host_voltage_post_update_system(
     for i in n_active..grid.n_host {
         let b_idx = perm_to_vm[i];
         if b_idx != usize::MAX {
-            let new_vm = (s.v_m[i] + damp * s.du[b_idx]).max(1e-4);
+            let new_vm = (s.v_m[i] + damp * s.du[b_idx]).max(vm_floor);
             s.v_m[i] = new_vm;
             s.inv_vmag[i] = 1.0 / new_vm;
             let (sin, cos) = s.v_a[i].sin_cos();
@@ -745,7 +775,7 @@ pub fn host_voltage_post_update_system(
         for d in 0..grid.n_dyn {
             let g = n_static + d;
             let va = s.v_a[g] + damp * s.dx_dyn[2 * d];
-            let vm = (s.v_m[g] + damp * s.dx_dyn[2 * d + 1]).max(1e-4);
+            let vm = (s.v_m[g] + damp * s.dx_dyn[2 * d + 1]).max(vm_floor);
             s.v_a[g] = va;
             s.v_m[g] = vm;
             s.inv_vmag[g] = 1.0 / vm;
@@ -758,6 +788,45 @@ pub fn host_voltage_post_update_system(
             s.z[a] += damp * s.dz[a];
         }
     }
+}
+
+#[derive(Resource, Default)]
+struct HostCoreCheckpoint {
+    saved: Option<(Option<u64>, HostState, BorderTable)>,
+}
+
+fn host_core_save_checkpoint_system(
+    topo: Option<Res<super::constraint_world::ConstraintTopology>>,
+    state: Res<HostState>,
+    border: Res<BorderTable>,
+    mut ckpt: ResMut<HostCoreCheckpoint>,
+) {
+    let compile_gen = topo.map(|t| t.compile_generation());
+    ckpt.saved = Some((compile_gen, state.clone(), border.clone()));
+}
+
+fn host_core_rollback_system(
+    topo: Option<Res<super::constraint_world::ConstraintTopology>>,
+    ckpt: Res<HostCoreCheckpoint>,
+    mut state: ResMut<HostState>,
+    mut border: ResMut<BorderTable>,
+) {
+    let Some((saved_gen, ref saved_state, ref saved_border)) = ckpt.saved else {
+        return;
+    };
+    if let (Some(expected), Some(t)) = (saved_gen, topo) {
+        assert_eq!(
+            t.compile_generation(),
+            expected,
+            "Checkpoint cannot roll back across a dynamic structural recompilation"
+        );
+    }
+    *border = saved_border.clone();
+    *state = saved_state.clone();
+    state.mode = SolveMode::Newton;
+    state.damping = 1.0;
+    state.last_error = None;
+    state.force_continue = false;
 }
 
 /// Core matrix solver plugin installed automatically by [`super::host::KronHostBuilder`].
@@ -850,6 +919,11 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for HostMatrixPlugin<S> 
             )
                 .chain(),
         );
+        if !app.world().contains_resource::<HostCoreCheckpoint>() {
+            app.insert_resource(HostCoreCheckpoint::default());
+        }
+        app.add_systems(SolverSaveCheckpoint, host_core_save_checkpoint_system);
+        app.add_systems(SolverRollback, host_core_rollback_system);
         app.add_systems(
             SolverPre,
             port_stamp_assembly_system.in_set(PreSet::Condense1Port),

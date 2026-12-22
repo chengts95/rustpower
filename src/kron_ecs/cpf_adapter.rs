@@ -1,44 +1,39 @@
-//! Outer `crate::cpf` integration (`KronCpfKernel` + `CpfBorderPlugin`).
-//!
-//! Zero duplication of continuation predictor/corrector/nose-tracing logic:
-//! `crate::cpf::driver::run_continuation_driver` stays strictly the outer nose-tracing
-//! framework, while `CpfBorderPlugin` appends one `(k + 1)`-th loading/hyperplane port
-//! onto [`BorderTable`] inside [`KronHost`].
-//!
-//! Both tangent evaluation and perpendicular-hyperplane correction execute through the
-//! exact same `SolverPre -> SolverUpdate -> SolverPost` pure-matrix pipeline — uniformly
-//! supporting unconstrained (`k = 0`), local Q-limits, POI-RVC stars, remote RVC, and
-//! recursive `VirtualPowerPlantMesh` subdomains.
+//! Fixed-base CPF adapter. Event continuation lives in nonsmooth_cpf.
 
 use bevy_app::{App, Plugin};
 use bevy_ecs::prelude::*;
-use nalgebra::{DMatrix, DVector};
+use nalgebra::DVector;
 use num_complex::Complex64;
 
 use crate::{
     basic::solver::{DefaultSolver, Solve},
-    cpf::{
-        ContinuationCoords, CorrectorOutcome, CpfKernel, CpfPointRecord, LibCornerOutput,
-        TangentOutput,
-    },
-    qlim::kernels::{LocalPvMode, RemoteMode, classify_local_pv},
+    cpf::{ContinuationCoords, CorrectorOutcome, CpfKernel, CpfPointRecord, TangentOutput},
+    qlim::kernels::{LocalPvMode, RemoteMode},
 };
 
 use super::{
+    constraint_world::{ConstraintTopology, DynamicAugmentedBus},
     contract::{
         BorderHandle, BorderTable, HostCommand, HostGrid, HostSolveOptions, HostState,
-        PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre,
+        PortStampTable, PostSet, PreSet, SolveMode, SolverPost, SolverPre, SolverRollback,
+        SolverSaveCheckpoint,
     },
+    global_native::{NativeGlobalWorkspace, is_world_native_global},
     host::KronHost,
-    kernel::{MatrixWorkspace, assemble_host_jacobian_pure},
+    kernel::MatrixWorkspace,
     plugins::{
-        MeshedPvSpec, MeshedPvState, PoiRvcStarSpec, PoiRvcStarState, QlimControlConfig,
-        RemoteRvcSpec, RemoteRvcState, TerminalUnitSpec, TerminalUnitState,
+        EvaluationPurpose, HostBusEntities, HostOrigBus, MeshedPvSpec, MeshedPvState, PinVm,
+        PoiRvcStarSpec, PoiRvcStarState, QlimControlConfig, RemoteRvcSpec, RemoteRvcState,
+        TerminalUnitSpec, TerminalUnitState,
     },
+    spectral::{SpectralDiagnostics, diagnostics},
 };
 
-const LIB_FALLBACK_Q_MARGIN_PU: f64 = 0.08;
-const MIN_PREDICTED_VM_PU: f64 = 0.15;
+#[derive(Resource, Default, Clone)]
+struct CpfPortCheckpoint {
+    handle: Option<BorderHandle>,
+    d_alpha: f64,
+}
 
 // ============================================================================
 // 1. CpfBorderPlugin: The (k + 1)-th Continuation Hyperplane Port
@@ -76,9 +71,28 @@ pub struct CpfBorderPlugin;
 
 impl Plugin for CpfBorderPlugin {
     fn build(&self, app: &mut App) {
+        super::nonsmooth_cpf::install(app);
         if !app.world().contains_resource::<CpfBorderState>() {
             app.insert_resource(CpfBorderState::default());
         }
+        if !app.world().contains_resource::<CpfPortCheckpoint>() {
+            app.insert_resource(CpfPortCheckpoint::default());
+        }
+        app.add_systems(
+            SolverSaveCheckpoint,
+            |cpf: Res<CpfBorderState>, mut ck: ResMut<CpfPortCheckpoint>| {
+                ck.handle = cpf.handle;
+                ck.d_alpha = cpf.d_alpha;
+            },
+        );
+        app.add_systems(
+            SolverRollback,
+            |ck: Res<CpfPortCheckpoint>, mut cpf: ResMut<CpfBorderState>| {
+                cpf.mode = CpfPortMode::FixedLoading;
+                cpf.handle = ck.handle;
+                cpf.d_alpha = ck.d_alpha;
+            },
+        );
         app.add_systems(
             SolverPre,
             cpf_emit_border_system.in_set(PreSet::EmitOuterBorders),
@@ -93,14 +107,49 @@ impl Plugin for CpfBorderPlugin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpf_emit_border_system(
+    topo: Option<Res<ConstraintTopology>>,
+    native: Option<Res<NativeGlobalWorkspace>>,
     grid: Res<HostGrid>,
     ports: Res<PortStampTable>,
     mut border: ResMut<BorderTable>,
     mut state: ResMut<HostState>,
     mut cpf: ResMut<CpfBorderState>,
     remote_q: Query<(&RemoteRvcSpec, &RemoteRvcState)>,
+    events: Res<super::EventTable>,
 ) {
+    // NativeGlobal handles its CPF continuation row/col directly inside `NativeGlobalWorkspace`
+    // (`BorderTable` must remain 100% empty!), while still publishing the hyperplane mismatch into
+    // `HostState::extra_mismatch` so convergence requires BOTH `||F|| < tol` AND `|t^T(z-z_p)| < tol`!
+    if topo.is_some() && native.is_some() {
+        cpf.handle = None;
+        match &cpf.mode {
+            CpfPortMode::FixedLoading => {
+                cpf.d_alpha = 0.0;
+            }
+            CpfPortMode::Tangent { .. } => {}
+            CpfPortMode::Corrector { pred, tangent } => {
+                let h = if let Some(id) = &events.locate {
+                    let Some(e) = events.get(id) else {
+                        state.last_error = Some("Native CPF event port disappeared".into());
+                        return;
+                    };
+                    e.value
+                } else {
+                    eval_hyperplane_residual(&grid, &state, &remote_q, pred, tangent)
+                };
+                if !h.is_finite() {
+                    state.last_error =
+                        Some("CPF NativeGlobal hyperplane residual became non-finite".into());
+                } else {
+                    state.extra_mismatch = state.extra_mismatch.max(h.abs());
+                }
+            }
+        }
+        return;
+    }
+
     if matches!(cpf.mode, CpfPortMode::FixedLoading) {
         cpf.handle = None;
         cpf.d_alpha = 0.0;
@@ -110,43 +159,79 @@ fn cpf_emit_border_system(
     let handle = border.alloc_port(None);
     cpf.handle = Some(handle);
 
-    let (u_col, pv_dalpha_injections) = build_dalpha_column(&grid, &ports, &border);
+    let (u_col, border_dalpha_injections) = build_dalpha_column(&grid, &ports, &border, handle.0);
     let mut w_row = Vec::new();
     let mut c_row = Vec::new();
 
-    let phi = match &cpf.mode {
-        CpfPortMode::FixedLoading => unreachable!(),
-        CpfPortMode::Tangent { prev_tangent } => {
-            if let Some(pt) = prev_tangent {
-                fill_hyperplane_row(
-                    &grid, &border, &remote_q, pt, handle.0, &mut w_row, &mut c_row,
-                );
+    let phi = if let Some(id) = &events.locate {
+        let Some(e) = events.get(id) else {
+            state.last_error = Some("Event port disappeared".into());
+            return;
+        };
+        let n = grid.n_state();
+        for &(j, v) in &e.row {
+            if j < n {
+                w_row.push((j, v))
             } else {
-                // Base-point tangent: fix `t_alpha = 1.0`.
-                c_row.push((handle.0, 1.0));
+                c_row.push((j - n, v))
             }
-            // Tangent solves `J_aug * tau = [0; +1]`; `rhs_u = -phi` => `phi = -1.0`.
-            -1.0
         }
-        CpfPortMode::Corrector { pred, tangent } => {
-            fill_hyperplane_row(
-                &grid, &border, &remote_q, tangent, handle.0, &mut w_row, &mut c_row,
-            );
-            eval_hyperplane_residual(&grid, &state, &remote_q, pred, tangent)
+        c_row.push((handle.0, e.h_lambda));
+        state.extra_mismatch = state.extra_mismatch.max(e.value.abs());
+        e.value + e.correction
+    } else {
+        match &cpf.mode {
+            CpfPortMode::FixedLoading => unreachable!(),
+            CpfPortMode::Tangent { prev_tangent } => {
+                if let Some(pt) = prev_tangent {
+                    fill_hyperplane_row(
+                        &grid, &border, &remote_q, pt, handle.0, &mut w_row, &mut c_row,
+                    );
+                } else {
+                    // Base-point tangent: fix `t_alpha = 1.0`.
+                    c_row.push((handle.0, 1.0));
+                }
+                // Tangent solves `J_aug * tau = [0; +1]`; `rhs_u = -phi` => `phi = -1.0`.
+                -1.0
+            }
+            CpfPortMode::Corrector { pred, tangent } => {
+                fill_hyperplane_row(
+                    &grid, &border, &remote_q, tangent, handle.0, &mut w_row, &mut c_row,
+                );
+                eval_hyperplane_residual(&grid, &state, &remote_q, pred, tangent)
+            }
         }
     };
 
+    let mut phi = phi;
+    if events.locate.is_none() {
+        let arc = &events.tree.arc;
+        for &(j, x) in &arc.row {
+            if j < grid.n_state() {
+                w_row.push((j, x))
+            } else {
+                c_row.push((j - grid.n_state(), x))
+            }
+        }
+        if arc.loading != 0. {
+            c_row.push((handle.0, arc.loading));
+        }
+        if matches!(cpf.mode, CpfPortMode::Corrector { .. }) {
+            state.extra_mismatch = state.extra_mismatch.max((phi + arc.value).abs());
+            phi += arc.value + arc.correction;
+        }
+    }
     let port = border.port_mut(handle);
     port.u_col = u_col;
     port.w_row = w_row;
     port.c_row = c_row;
     port.phi = phi;
 
-    for (b_row, dq) in pv_dalpha_injections {
+    for (b_row, db_val) in border_dalpha_injections {
         border
             .port_mut(BorderHandle(b_row))
             .c_row
-            .push((handle.0, dq));
+            .push((handle.0, db_val));
     }
 
     if matches!(cpf.mode, CpfPortMode::Tangent { .. }) {
@@ -154,29 +239,43 @@ fn cpf_emit_border_system(
     }
 }
 
+/// Shared mathematical helper computing `(dF_P / dalpha, dF_Q / dalpha)` at `bus_perm`,
+/// optionally applying `PoiRvcStar` row-`P` elimination `dp -= kappa * dq`.
+#[inline]
+pub(crate) fn host_bus_dalpha_pq(
+    grid: &HostGrid,
+    ports: &PortStampTable,
+    bus_perm: usize,
+    apply_kappa: bool,
+) -> (f64, f64) {
+    let mut dp = -grid.s_dir_pu[bus_perm].re;
+    let mut dq = -grid.s_dir_pu[bus_perm].im;
+    let mut kappa = 0.0;
+    if let Some(pe) = ports.get_by_host(bus_perm) {
+        dp += pe.db[0];
+        dq += pe.db[1];
+        kappa = pe.kappa;
+    }
+    if apply_kappa && kappa != 0.0 {
+        dp -= kappa * dq;
+    }
+    (dp, dq)
+}
+
 /// Build `u_col = dF_0 / dalpha = -s_dir_pu + PortStampTable.db` (adjusted by `kappa`) and
-/// record reactive loading injections into any active saturated host-PV border rows.
-fn build_dalpha_column(
+/// record loading derivatives into all active Schur border rows (`vm_border_of(npq..n_host)` + `port.b_u`).
+pub(super) fn build_dalpha_column(
     grid: &HostGrid,
     ports: &PortStampTable,
     border: &BorderTable,
+    cpf_port_idx: usize,
 ) -> (Vec<(usize, f64)>, Vec<(usize, f64)>) {
     let n_active = grid.n_active();
     let npq = grid.npq;
 
     let mut u_col = Vec::with_capacity(grid.n_state());
     for i in 0..n_active {
-        let mut dp = -grid.s_dir_pu[i].re;
-        let mut dq = -grid.s_dir_pu[i].im;
-        let mut kappa = 0.0;
-        if let Some(pe) = ports.get_by_host(i) {
-            dp += pe.db[0];
-            dq += pe.db[1];
-            kappa = pe.kappa;
-        }
-        if kappa != 0.0 {
-            dp -= kappa * dq;
-        }
+        let (dp, dq) = host_bus_dalpha_pq(grid, ports, i, true);
         if dp != 0.0 {
             u_col.push((i, dp));
         }
@@ -185,20 +284,23 @@ fn build_dalpha_column(
         }
     }
 
-    let mut pv_dalpha_injections = Vec::new();
-    for pv_bus in npq..n_active {
+    let mut border_dalpha_injections = Vec::new();
+    for pv_bus in npq..grid.n_host {
         if let Some(b_row) = border.vm_border_of(pv_bus) {
-            let mut dq = -grid.s_dir_pu[pv_bus].im;
-            if let Some(pe) = ports.get_by_host(pv_bus) {
-                dq += pe.db[1];
-            }
+            let (_, dq) = host_bus_dalpha_pq(grid, ports, pv_bus, false);
             if dq != 0.0 {
-                pv_dalpha_injections.push((b_row, dq));
+                border_dalpha_injections.push((b_row, dq));
             }
         }
     }
+    for b_row in 0..cpf_port_idx {
+        let bu = border.ports()[b_row].b_u;
+        if bu != 0.0 {
+            border_dalpha_injections.push((b_row, bu));
+        }
+    }
 
-    (u_col, pv_dalpha_injections)
+    (u_col, border_dalpha_injections)
 }
 
 fn fill_hyperplane_row(
@@ -214,35 +316,37 @@ fn fill_hyperplane_row(
     let npq = grid.npq;
 
     for i in 0..n_active {
-        if tangent.va[i] != 0.0 {
-            w_row.push((i, tangent.va[i]));
+        let orig = grid.perm_to_orig[i];
+        if orig < tangent.va.len() && tangent.va[orig] != 0.0 {
+            w_row.push((i, tangent.va[orig]));
         }
     }
     for i in 0..npq {
-        if tangent.vm[i] != 0.0 {
-            w_row.push((n_active + i, tangent.vm[i]));
+        let orig = grid.perm_to_orig[i];
+        if orig < tangent.vm.len() && tangent.vm[orig] != 0.0 {
+            w_row.push((n_active + i, tangent.vm[orig]));
         }
     }
-    for i in npq..n_active {
-        if let Some(b_col) = border.vm_border_of(i) {
-            if tangent.vm[i] != 0.0 {
-                c_row.push((b_col, tangent.vm[i]));
+    for perm in npq..grid.n_host {
+        if let Some(b_col) = border.vm_border_of(perm) {
+            let orig = grid.perm_to_orig[perm];
+            if orig < tangent.vm.len() && tangent.vm[orig] != 0.0 {
+                c_row.push((b_col, tangent.vm[orig]));
             }
         }
     }
     for (spec, st) in remote_q.iter() {
-        if let Some(h) = st.border_handle {
-            if let Some(&t_aux) = tangent.aux.get(spec.rvc_group_idx) {
-                if t_aux != 0.0 {
-                    c_row.push((h.0, t_aux));
-                }
-            }
+        if let Some(h) = st.border_handle
+            && let Some(&t_aux) = tangent.aux.get(spec.rvc_group_idx)
+            && t_aux != 0.0
+        {
+            c_row.push((h.0, t_aux));
         }
     }
     c_row.push((cpf_port_idx, tangent.lambda));
 }
 
-fn eval_hyperplane_residual(
+pub(crate) fn eval_hyperplane_residual(
     grid: &HostGrid,
     state: &HostState,
     remote_q: &Query<(&RemoteRvcSpec, &RemoteRvcState)>,
@@ -250,9 +354,11 @@ fn eval_hyperplane_residual(
     tangent: &ContinuationCoords,
 ) -> f64 {
     let mut r = tangent.lambda * (state.loading_alpha - pred.lambda);
-    for i in 0..grid.n_active() {
-        r += tangent.va[i] * (state.v_a[i] - pred.va[i]);
-        r += tangent.vm[i] * (state.v_m[i] - pred.vm[i]);
+    for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
+        if orig < tangent.va.len() && orig < pred.va.len() {
+            r += tangent.va[orig] * (state.v_a[perm] - pred.va[orig]);
+            r += tangent.vm[orig] * (state.v_m[perm] - pred.vm[orig]);
+        }
     }
     for (spec, st) in remote_q.iter() {
         if let Some(&t_aux) = tangent.aux.get(spec.rvc_group_idx) {
@@ -269,15 +375,32 @@ fn zero_non_cpf_residuals(state: &mut HostState, border: &mut BorderTable, cpf_p
     }
 }
 
-fn cpf_extract_step_system(mut state: ResMut<HostState>, mut cpf: ResMut<CpfBorderState>) {
-    let valid_corrector = state.mode == SolveMode::Newton
-        && state.last_error.is_none()
-        && matches!(cpf.mode, CpfPortMode::Corrector { .. });
-
-    let da = if valid_corrector {
-        cpf.handle
-            .and_then(|h| state.du.get(h.0).copied())
-            .unwrap_or(0.0)
+fn cpf_extract_step_system(
+    topo: Option<Res<ConstraintTopology>>,
+    native: Option<Res<NativeGlobalWorkspace>>,
+    mut state: ResMut<HostState>,
+    mut cpf: ResMut<CpfBorderState>,
+) {
+    if state.last_error.is_some() {
+        cpf.d_alpha = 0.0;
+        state.d_alpha = 0.0;
+        return;
+    }
+    if state.mode == SolveMode::Tangent {
+        state.d_alpha = cpf.d_alpha;
+        return;
+    }
+    let da = if state.mode == SolveMode::Newton && matches!(cpf.mode, CpfPortMode::Corrector { .. })
+    {
+        if topo.is_some()
+            && let Some(ref nat) = native
+        {
+            nat.last_d_alpha
+        } else {
+            cpf.handle
+                .and_then(|h| state.du.get(h.0).copied())
+                .unwrap_or(0.0)
+        }
     } else {
         0.0
     };
@@ -286,11 +409,12 @@ fn cpf_extract_step_system(mut state: ResMut<HostState>, mut cpf: ResMut<CpfBord
 }
 
 fn cpf_post_update_system(mut state: ResMut<HostState>, cpf: Res<CpfBorderState>) {
-    if state.mode == SolveMode::Newton
-        && state.last_error.is_none()
-        && matches!(cpf.mode, CpfPortMode::Corrector { .. })
-        && cpf.d_alpha != 0.0
-    {
+    if state.last_error.is_some() {
+        return;
+    }
+    let active = state.mode == SolveMode::Tangent
+        || (state.mode == SolveMode::Newton && matches!(cpf.mode, CpfPortMode::Corrector { .. }));
+    if active && cpf.d_alpha != 0.0 {
         state.loading_alpha += state.damping * cpf.d_alpha;
     }
 }
@@ -314,7 +438,7 @@ fn for_each_pair<A: Component, B: Component>(world: &World, mut f: impl FnMut(&A
     }
 }
 
-fn for_each_comp<A: Component>(world: &World, mut f: impl FnMut(&A)) {
+pub(super) fn for_each_comp<A: Component>(world: &World, mut f: impl FnMut(&A)) {
     let Some(a_id) = world.component_id::<A>() else {
         return;
     };
@@ -338,79 +462,35 @@ fn remote_mode_code(mode: RemoteMode) -> u8 {
     }
 }
 
-// ============================================================================
-// 3. Snapshot Checkpoint & LIB Trigger Types
-// ============================================================================
-
-struct KronCpfCheckpoint {
-    v_host: Vec<Complex64>,
-    loading_alpha: f64,
-    qlim_active: bool,
-    term_states: Vec<TerminalUnitState>,
-    poi_states: Vec<PoiRvcStarState>,
-    meshed_states: Vec<MeshedPvState>,
-    remote_states: Vec<RemoteRvcState>,
+/// Check whether a `MeshedPvSpec` represents a real PV/Slack Q-limit generator rather than a
+/// synthetic `need_free_vm` PQ sensor bus (e.g. a `DistributedSlack` angle sensor without `PinVm`).
+#[inline]
+fn is_real_meshed_pv(world: &World, spec: &MeshedPvSpec) -> bool {
+    let Some(buses) = world.get_resource::<HostBusEntities>() else {
+        return true;
+    };
+    buses
+        .by_orig(spec.local.orig_bus)
+        .is_none_or(|ent| world.get::<PinVm>(ent).is_some())
 }
-
-#[derive(Clone, Copy)]
-struct LibTrigger {
-    orig_bus: usize,
-    is_terminal: bool,
-    host_perm: usize,
-    mode: LocalPvMode,
-}
-
-fn restore_world_state(w: &mut World, ckpt: &KronCpfCheckpoint) {
-    {
-        let mut st = w.resource_mut::<HostState>();
-        st.v.copy_from_slice(&ckpt.v_host);
-        st.sync_polar_from_v();
-        st.loading_alpha = ckpt.loading_alpha;
-    }
-    if let Some(mut cfg) = w.get_resource_mut::<QlimControlConfig>() {
-        cfg.qlim_active = ckpt.qlim_active;
-    }
-    for (mut dst, src) in w
-        .query::<&mut TerminalUnitState>()
-        .iter_mut(w)
-        .zip(&ckpt.term_states)
-    {
-        *dst = *src;
-    }
-    for (mut dst, src) in w
-        .query::<&mut PoiRvcStarState>()
-        .iter_mut(w)
-        .zip(&ckpt.poi_states)
-    {
-        *dst = src.clone();
-    }
-    for (mut dst, src) in w
-        .query::<&mut MeshedPvState>()
-        .iter_mut(w)
-        .zip(&ckpt.meshed_states)
-    {
-        *dst = *src;
-    }
-    for (mut dst, src) in w
-        .query::<&mut RemoteRvcState>()
-        .iter_mut(w)
-        .zip(&ckpt.remote_states)
-    {
-        *dst = src.clone();
-    }
-}
-
-// ============================================================================
-// 4. KronCpfKernel: Thin Outer `CpfKernel` Adapter
-// ============================================================================
 
 /// Thin outer [`CpfKernel`] adapter wrapping any [`KronHost`] with [`CpfBorderPlugin`] installed.
+///
+/// Zero manual enumeration of concrete device or subdomain plugins:
+/// - `save_checkpoint` / `rollback_checkpoint` dispatch exclusively through [`SolverSaveCheckpoint`]
+///   and [`SolverRollback`];
+/// - `apply_prediction` dispatches exclusively through [`SolverPost`] (`SolveMode::Tangent`).
 pub struct KronCpfKernel<S: Solve + Default + Send + Sync + 'static = DefaultSolver> {
     host: KronHost<S>,
     total_rvc_groups: usize,
-    solve_opts: HostSolveOptions,
+    pub(super) solve_opts: HostSolveOptions,
     accepted_mode_by_orig: Vec<LocalPvMode>,
-    checkpoint: Option<KronCpfCheckpoint>,
+    accepted_term_modes: Vec<(Entity, usize, LocalPvMode)>,
+    pub(super) tangent_raw_scale: f64,
+    saved_tangent_raw_scale: f64,
+    spectra: SpectralDiagnostics,
+    pub(super) predicted_step: f64,
+    event_orientation: Option<ContinuationCoords>,
 }
 
 impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
@@ -421,8 +501,18 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
             total_rvc_groups,
             solve_opts,
             accepted_mode_by_orig: vec![LocalPvMode::Pv; n_orig],
-            checkpoint: None,
+            accepted_term_modes: Vec::new(),
+            tangent_raw_scale: 0.0,
+            saved_tangent_raw_scale: 0.0,
+            spectra: SpectralDiagnostics::default(),
+            predicted_step: 0.,
+            event_orientation: None,
         }
+    }
+
+    /// Latest tangent diagnostics, including the physical augmented system.
+    pub fn spectral_diagnostics(&self) -> SpectralDiagnostics {
+        self.spectra
     }
 
     pub fn host(&self) -> &KronHost<S> {
@@ -433,253 +523,91 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         &mut self.host
     }
 
-    pub fn into_host(self) -> KronHost<S> {
-        self.host
-    }
-
-    fn set_freeze_active_set(&mut self, freeze: bool) {
+    fn clear_transient_flags(&mut self) {
+        if self.host.world().contains_resource::<super::EventTable>() {
+            super::nonsmooth_cpf::recursive::end(&mut self.host);
+        }
+        if let Some(mut cpf) = self.host.world_mut().get_resource_mut::<CpfBorderState>() {
+            cpf.mode = CpfPortMode::FixedLoading;
+            cpf.handle = None;
+            cpf.d_alpha = 0.0;
+        }
         if let Some(mut cfg) = self
             .host
             .world_mut()
             .get_resource_mut::<QlimControlConfig>()
         {
-            cfg.freeze_active_set = freeze;
+            cfg.purpose = EvaluationPurpose::BaseSolve;
         }
+        let mut st = self.host.world_mut().resource_mut::<HostState>();
+        st.mode = SolveMode::Newton;
+        st.d_alpha = 0.0;
+    }
+
+    /// Unwrap the underlying [`KronHost`] at its final continuation operating point.
+    pub fn into_host(mut self) -> KronHost<S> {
+        self.clear_transient_flags();
+        self.host
+    }
+
+    /// Unwrap the underlying [`KronHost`] and reset `loading_alpha = 1.0` across the host and
+    /// any attached subdomains via [`HostCommand::SetLoading`].
+    pub fn into_host_at_unit_loading(mut self) -> KronHost<S> {
+        self.clear_transient_flags();
+        self.host.push_command(HostCommand::SetLoading(1.0));
+        self.host.flush_commands();
+        self.host
+    }
+
+    pub(super) fn set_purpose(&mut self, purpose: EvaluationPurpose) {
+        super::nonsmooth_cpf::recursive::purpose(&mut self.host, purpose);
     }
 
     fn current_mode_by_orig(&mut self) -> Vec<LocalPvMode> {
         let mut modes = vec![LocalPvMode::Pv; self.host.grid().n_orig_buses];
         let w = self.host.world();
         for_each_pair::<MeshedPvSpec, MeshedPvState>(w, |spec, st| {
-            modes[spec.local.orig_bus] = st.mode;
+            if is_real_meshed_pv(w, spec) && spec.local.orig_bus < modes.len() {
+                modes[spec.local.orig_bus] = st.mode;
+            }
         });
         for_each_pair::<TerminalUnitSpec, TerminalUnitState>(w, |spec, st| {
-            modes[spec.orig_g] = st.mode;
+            if spec.orig_g < modes.len() {
+                modes[spec.orig_g] = st.mode;
+            }
+        });
+        for_each_pair::<HostOrigBus, DynamicAugmentedBus>(w, |orig, db| {
+            if let Some(m) = db.q_mode
+                && orig.0 < modes.len()
+            {
+                modes[orig.0] = m;
+            }
         });
         modes
     }
 
-    fn snapshot_state(&mut self) -> KronCpfCheckpoint {
-        let w = self.host.world_mut();
-        let st = w.resource::<HostState>();
-        let v_host = st.v.clone();
-        let loading_alpha = st.loading_alpha;
-        let qlim_active = w
-            .get_resource::<QlimControlConfig>()
-            .map_or(false, |c| c.qlim_active);
-        let term_states = w.query::<&TerminalUnitState>().iter(w).copied().collect();
-        let poi_states = w.query::<&PoiRvcStarState>().iter(w).cloned().collect();
-        let meshed_states = w.query::<&MeshedPvState>().iter(w).copied().collect();
-        let remote_states = w.query::<&RemoteRvcState>().iter(w).cloned().collect();
-        KronCpfCheckpoint {
-            v_host,
-            loading_alpha,
-            qlim_active,
-            term_states,
-            poi_states,
-            meshed_states,
-            remote_states,
-        }
-    }
-
-    /// Evaluate fixed-loading residuals at the current state (optionally freezing active sets).
-    fn eval_fixed_loading_residuals(&mut self, freeze_active_set: bool) {
-        self.host.prepare_iteration(0);
-        self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::FixedLoading;
-        self.set_freeze_active_set(freeze_active_set);
-        self.host.run_pre();
-        let _ = self.host.assemble_residual();
-        if freeze_active_set {
-            self.set_freeze_active_set(false);
-        }
-    }
-
-    /// Probe slightly along `pre_tangent` and collect every PV unit that crosses its Q-limit.
-    fn probe_crossed_q_limits(
-        &mut self,
-        pre_tangent: &ContinuationCoords,
-        probe_step: f64,
-        gamma_scale: f64,
-        allow_release: bool,
-    ) -> Vec<LibTrigger> {
-        let _ = self.apply_prediction(pre_tangent, probe_step);
-        self.eval_fixed_loading_residuals(true);
-
-        let mut triggers = Vec::new();
+    fn current_term_modes(&self) -> Vec<(Entity, usize, LocalPvMode)> {
+        let n_orig = self.host.grid().n_orig_buses;
         let w = self.host.world();
-        let state = w.resource::<HostState>();
-
-        for_each_pair::<MeshedPvSpec, MeshedPvState>(w, |spec, st| {
-            if st.mode != LocalPvMode::Pv {
-                return;
-            }
-            let p = spec.local.perm_bus;
-            let q_gen = state.s_calc_total[p].im - state.loading_alpha * spec.local.q_fixed_pu;
-            let cand = classify_local_pv(
-                q_gen,
-                state.v_m[p],
-                &spec.local,
-                gamma_scale * spec.local.b_scale,
-                LocalPvMode::Pv,
-                allow_release,
-            );
-            if cand != LocalPvMode::Pv {
-                triggers.push(LibTrigger {
-                    orig_bus: spec.local.orig_bus,
-                    is_terminal: false,
-                    host_perm: p,
-                    mode: cand,
-                });
-            }
-        });
-
-        for_each_pair::<TerminalUnitSpec, TerminalUnitState>(w, |spec, st| {
-            if st.mode != LocalPvMode::Pv {
-                return;
-            }
-            let mode = if st.q_gen_pu > spec.q_max_pu {
-                LocalPvMode::QMax
-            } else if st.q_gen_pu < spec.q_min_pu {
-                LocalPvMode::QMin
-            } else {
-                LocalPvMode::Pv
-            };
-            if mode != LocalPvMode::Pv {
-                triggers.push(LibTrigger {
-                    orig_bus: spec.orig_g,
-                    is_terminal: true,
-                    host_perm: spec.host_perm_s,
-                    mode,
-                });
-            }
-        });
-
-        triggers
-    }
-
-    /// Fallback when a tiny tangent probe hasn't crossed yet: find the tightest PV unit within
-    /// `LIB_FALLBACK_Q_MARGIN_PU` of its reactive limit at the exact corner state.
-    fn find_tightest_q_margin(&mut self) -> Option<LibTrigger> {
-        self.eval_fixed_loading_residuals(true);
-
-        let w = self.host.world();
-        let state = w.resource::<HostState>();
-        let mut best: Option<(f64, LibTrigger)> = None;
-
-        let mut consider = |margin: f64, trig: LibTrigger| {
-            if margin.is_finite()
-                && margin < LIB_FALLBACK_Q_MARGIN_PU
-                && best.is_none_or(|(b, _)| margin < b)
-            {
-                best = Some((margin, trig));
-            }
-        };
-
-        for_each_pair::<MeshedPvSpec, MeshedPvState>(w, |spec, st| {
-            if st.mode != LocalPvMode::Pv {
-                return;
-            }
-            let p = spec.local.perm_bus;
-            let q_gen = state.s_calc_total[p].im - state.loading_alpha * spec.local.q_fixed_pu;
-            consider(
-                spec.local.q_max_pu - q_gen,
-                LibTrigger {
-                    orig_bus: spec.local.orig_bus,
-                    is_terminal: false,
-                    host_perm: p,
-                    mode: LocalPvMode::QMax,
-                },
-            );
-            consider(
-                q_gen - spec.local.q_min_pu,
-                LibTrigger {
-                    orig_bus: spec.local.orig_bus,
-                    is_terminal: false,
-                    host_perm: p,
-                    mode: LocalPvMode::QMin,
-                },
-            );
-        });
-
-        for_each_pair::<TerminalUnitSpec, TerminalUnitState>(w, |spec, st| {
-            if st.mode != LocalPvMode::Pv {
-                return;
-            }
-            consider(
-                spec.q_max_pu - st.q_gen_pu,
-                LibTrigger {
-                    orig_bus: spec.orig_g,
-                    is_terminal: true,
-                    host_perm: spec.host_perm_s,
-                    mode: LocalPvMode::QMax,
-                },
-            );
-            consider(
-                st.q_gen_pu - spec.q_min_pu,
-                LibTrigger {
-                    orig_bus: spec.orig_g,
-                    is_terminal: true,
-                    host_perm: spec.host_perm_s,
-                    mode: LocalPvMode::QMin,
-                },
-            );
-        });
-
-        best.map(|(_, trig)| trig)
-    }
-
-    fn apply_lib_triggers(&mut self, triggers: &[LibTrigger]) {
-        let w = self.host.world_mut();
-        for &trig in triggers {
-            if trig.is_terminal {
-                for (spec, mut st) in w
-                    .query::<(&TerminalUnitSpec, &mut TerminalUnitState)>()
-                    .iter_mut(w)
-                {
-                    if spec.orig_g == trig.orig_bus {
-                        st.mode = trig.mode;
-                    }
-                }
-            } else {
-                for (spec, mut st) in w.query::<(&MeshedPvSpec, &mut MeshedPvState)>().iter_mut(w) {
-                    if spec.local.orig_bus == trig.orig_bus {
-                        st.mode = trig.mode;
-                    }
+        let mut out = Vec::new();
+        for arch in w.archetypes().iter() {
+            for e in arch.entities() {
+                let ent = e.id();
+                if let (Some(spec), Some(st)) = (
+                    w.get::<TerminalUnitSpec>(ent),
+                    w.get::<TerminalUnitState>(ent),
+                ) {
+                    let rep_bus = if spec.orig_g < n_orig {
+                        spec.orig_g
+                    } else {
+                        spec.orig_s
+                    };
+                    out.push((ent, rep_bus, st.mode));
                 }
             }
         }
-    }
-
-    /// Orient post-limit tangent into the KKT-feasible half-space (`QMax => d|V| < 0`,
-    /// `QMin => d|V| > 0`).
-    fn orient_post_tangent_kkt(&self, triggers: &[LibTrigger], tangent: &mut ContinuationCoords) {
-        let w = self.host.world();
-        let mut score = 0.0;
-
-        for &trig in triggers {
-            let tv = if !trig.is_terminal {
-                tangent.vm[trig.host_perm]
-            } else {
-                let mut t_vm_g = 0.0;
-                for_each_pair::<TerminalUnitSpec, TerminalUnitState>(w, |spec, st| {
-                    if spec.orig_g == trig.orig_bus {
-                        let t_va_s = tangent.va[trig.host_perm];
-                        let t_vm_s = tangent.vm[trig.host_perm];
-                        t_vm_g = -(st.l_gs[1][0] * t_va_s + st.l_gs[1][1] * t_vm_s)
-                            + st.inv_da[1] * tangent.lambda;
-                    }
-                });
-                t_vm_g
-            };
-            match trig.mode {
-                LocalPvMode::QMax => score -= tv,
-                LocalPvMode::QMin => score += tv,
-                LocalPvMode::Pv => {}
-            }
-        }
-        if score < 0.0 {
-            tangent.scale(-1.0);
-        }
+        out.sort_by_key(|&(ent, _, _)| ent);
+        out
     }
 }
 
@@ -701,6 +629,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         opts.max_iter = max_iter;
         opts.reset_voltages_before_solve = true;
 
+        self.set_purpose(EvaluationPurpose::BaseSolve);
         let rep = self.host.solve(&opts);
         *factorizations += rep.factorizations;
         *resolves += rep.resolves;
@@ -712,28 +641,39 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
                 )
             }));
         }
+        self.accepted_mode_by_orig = self.current_mode_by_orig();
+        self.accepted_term_modes = self.current_term_modes();
         Ok(rep.iterations)
     }
 
     fn save_checkpoint(&mut self) {
-        self.checkpoint = Some(self.snapshot_state());
+        self.saved_tangent_raw_scale = self.tangent_raw_scale;
+        self.host.save_checkpoint();
     }
 
     fn rollback_checkpoint(&mut self) {
-        if let Some(ckpt) = self.checkpoint.as_ref() {
-            restore_world_state(self.host.world_mut(), ckpt);
-        }
+        self.tangent_raw_scale = self.saved_tangent_raw_scale;
+        self.event_orientation = None;
+        self.host.rollback_checkpoint();
     }
 
     fn commit_accepted_point(&mut self) {
         self.accepted_mode_by_orig = self.current_mode_by_orig();
+        self.accepted_term_modes = self.current_term_modes();
     }
 
     fn coords(&self) -> ContinuationCoords {
-        let n_active = self.host.grid().n_active();
+        let grid = self.host.grid();
+        let n_orig = grid.n_orig_buses;
         let state = self.host.state();
-        let va = state.v_a[..n_active].to_vec();
-        let vm = state.v_m[..n_active].to_vec();
+        let mut va = vec![0.0; n_orig];
+        let mut vm = vec![0.0; n_orig];
+        for (perm, &orig) in grid.perm_to_orig.iter().enumerate() {
+            if orig < n_orig {
+                va[orig] = state.v_a[perm];
+                vm[orig] = state.v_m[perm];
+            }
+        }
         let mut aux = vec![0.0; self.total_rvc_groups];
         if self.total_rvc_groups > 0 {
             for_each_pair::<RemoteRvcSpec, RemoteRvcState>(self.host.world(), |spec, st| {
@@ -742,84 +682,30 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
                 }
             });
         }
-        ContinuationCoords {
+        let mut z = ContinuationCoords {
             va,
             vm,
             aux,
             lambda: state.loading_alpha,
-        }
+        };
+        super::nonsmooth_cpf::recursive::extend_coords(&self.host, &mut z);
+        z
     }
 
-    fn apply_prediction(&mut self, tangent: &ContinuationCoords, step: f64) -> ContinuationCoords {
-        let n_active = self.host.grid().n_active();
-        let npq = self.host.grid().npq;
-        let w = self.host.world_mut();
-
-        // 1. Advance host angles, PQ magnitudes, saturated PV/POI magnitudes, and loading alpha.
-        w.resource_scope(|w, mut state: Mut<HostState>| {
-            for i in 0..n_active {
-                let va = state.v_a[i] + step * tangent.va[i];
-                let vm = if i < npq {
-                    (state.v_m[i] + step * tangent.vm[i]).max(MIN_PREDICTED_VM_PU)
-                } else {
-                    state.v_m[i]
-                };
-                state.set_bus_polar(i, vm, va);
-            }
-            for (spec, st) in w.query::<(&MeshedPvSpec, &MeshedPvState)>().iter(w) {
-                let perm = spec.local.perm_bus;
-                let va = state.v_a[perm];
-                let vm = if st.mode != LocalPvMode::Pv {
-                    (state.v_m[perm] + step * tangent.vm[perm]).max(MIN_PREDICTED_VM_PU)
-                } else {
-                    spec.local.v_set_pu
-                };
-                state.set_bus_polar(perm, vm, va);
-            }
-            for (spec, st) in w.query::<(&PoiRvcStarSpec, &PoiRvcStarState)>().iter(w) {
-                let perm = spec.host_perm_s;
-                let va = state.v_a[perm];
-                let vm = if st.rvc_mode != RemoteMode::Regulating {
-                    (state.v_m[perm] + step * tangent.vm[perm]).max(MIN_PREDICTED_VM_PU)
-                } else {
-                    spec.v_set_pu
-                };
-                state.set_bus_polar(perm, vm, va);
-            }
-            state.loading_alpha += step * tangent.lambda;
-        });
-
-        // 2. Advance condensed TerminalUnit states along the exact local manifold tangent:
-        //    `d_g = -L_gs * (step * t_s) + inv_da * (step * t_alpha)`.
-        for (spec, mut st) in w
-            .query::<(&TerminalUnitSpec, &mut TerminalUnitState)>()
-            .iter_mut(w)
+    fn apply_prediction(&mut self, _tangent: &ContinuationCoords, step: f64) -> ContinuationCoords {
+        self.predicted_step = step;
         {
-            let s = spec.host_perm_s;
-            let dva_s = step * tangent.va[s];
-            let dvm_s = step * tangent.vm[s];
-            let da = step * tangent.lambda;
-            st.v_a += -(st.l_gs[0][0] * dva_s + st.l_gs[0][1] * dvm_s) + st.inv_da[0] * da;
-            let new_vm = if st.mode == LocalPvMode::Pv {
-                spec.v_set_pu
-            } else {
-                let dvm_g = -(st.l_gs[1][0] * dva_s + st.l_gs[1][1] * dvm_s) + st.inv_da[1] * da;
-                (st.v_m + dvm_g).max(MIN_PREDICTED_VM_PU)
-            };
-            st.snap_vm(new_vm);
+            let mut st = self.host.world_mut().resource_mut::<HostState>();
+            st.mode = SolveMode::Tangent;
+            st.damping = step * self.tangent_raw_scale;
+            st.last_error = None;
         }
-
-        // 3. Advance RemoteRvc auxiliary variables.
-        for (spec, mut st) in w
-            .query::<(&RemoteRvcSpec, &mut RemoteRvcState)>()
-            .iter_mut(w)
+        self.host.run_post();
         {
-            if let Some(&t_aux) = tangent.aux.get(spec.rvc_group_idx) {
-                st.lambda =
-                    (st.lambda + step * t_aux).clamp(spec.group.lambda_min, spec.group.lambda_max);
-            }
+            let mut st = self.host.world_mut().resource_mut::<HostState>();
+            st.mode = SolveMode::Newton;
+            st.damping = 1.0;
         }
-
         self.coords()
     }
 
@@ -830,6 +716,14 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         factorizations: &mut usize,
         resolves: &mut usize,
     ) -> Result<TangentOutput, String> {
+        self.host.ensure_compiled()?;
+        let orientation = self.event_orientation.take();
+        let prev_tangent = orientation.as_ref().or(prev_tangent);
+        if !self.host.world().contains_resource::<ConstraintTopology>() {
+            if !self.host.world().resource::<super::EventTable>().active {
+                super::nonsmooth_cpf::recursive::begin(&mut self.host);
+            }
+        }
         // 1. Solve `J_aug * tau = [0; 1]` through `SolverPre -> SolverUpdate` with frozen active set.
         self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::Tangent {
             prev_tangent: prev_tangent.cloned(),
@@ -839,13 +733,18 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             .world_mut()
             .resource_mut::<MatrixWorkspace<S>>()
             .reset_run_stats();
-        self.set_freeze_active_set(true);
+        self.set_purpose(EvaluationPurpose::FrozenTangent);
 
-        self.host.prepare_iteration(0);
+        self.host.prepare_iteration(1);
         self.host.world_mut().resource_mut::<HostState>().mode = SolveMode::Newton;
         self.host.run_pre();
+        if let Some(pre_err) = self.host.state().last_error.clone() {
+            self.set_purpose(EvaluationPurpose::BaseSolve);
+            self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::FixedLoading;
+            return Err(pre_err);
+        }
         let upd_res = self.host.run_update();
-        self.set_freeze_active_set(false);
+        self.set_purpose(EvaluationPurpose::BaseSolve);
         self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::FixedLoading;
         upd_res?;
 
@@ -855,38 +754,69 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             *resolves += ws.resolves;
         }
 
-        // 2. Read raw tangent vector from `(dx_0, du)`.
-        let cpf_handle = self
-            .host
-            .world()
-            .resource::<CpfBorderState>()
-            .handle
-            .ok_or("CPF tangent port was not allocated")?;
+        // 2. Read raw tangent vector from `(dx_0, du)` (Schur) or `(dx_0, dx_dyn, dz, last_d_alpha)` (NativeGlobal).
+        let is_native = is_world_native_global(self.host.world());
+        let cpf_handle = if is_native {
+            None
+        } else {
+            Some(
+                self.host
+                    .world()
+                    .resource::<CpfBorderState>()
+                    .handle
+                    .ok_or("CPF tangent port was not allocated")?,
+            )
+        };
         let mut tangent = self.read_tangent_coords(cpf_handle);
+        let raw_d_alpha = tangent.lambda;
+        self.host
+            .world_mut()
+            .resource_mut::<CpfBorderState>()
+            .d_alpha = raw_d_alpha;
+        self.host.world_mut().resource_mut::<HostState>().d_alpha = raw_d_alpha;
 
+        super::nonsmooth_cpf::recursive::extend_tangent(&mut self.host, &mut tangent);
         // 3. Unit-normalize and align orientation with previous tangent (or `+lambda` at base).
         let norm = tangent.norm();
         if !norm.is_finite() || norm < 1e-14 {
             return Err("CPF tangent norm vanished".into());
         }
-        tangent.scale(1.0 / norm);
+        let mut raw_scale = 1.0 / norm;
+        tangent.scale(raw_scale);
         let flip = match prev_tangent {
             Some(prev) => tangent.dot(prev) < 0.0,
             None => tangent.lambda < 0.0,
         };
         if flip {
             tangent.scale(-1.0);
+            raw_scale = -raw_scale;
         }
         let renorm = tangent.norm();
         if (renorm - 1.0).abs() > 1e-12 {
             tangent.scale(1.0 / renorm);
+            raw_scale /= renorm;
         }
+        self.tangent_raw_scale = raw_scale;
 
-        let (sigma_min_j0, sigma_min_s) = if track_spectral {
-            self.compute_spectral_diagnostics(cpf_handle.0)
+        self.spectra = if track_spectral {
+            let world = self.host.world();
+            let grid = self.host.grid();
+            let n = grid.n_state();
+            let k = cpf_handle.map_or_else(|| grid.global_mat_dim() - n, |h| h.0);
+            diagnostics(
+                world.resource::<MatrixWorkspace<S>>(),
+                n,
+                k,
+                (!is_native).then(|| world.resource::<BorderTable>()),
+            )
         } else {
-            (None, None)
+            SpectralDiagnostics::default()
         };
+        let SpectralDiagnostics {
+            sigma_min_j0,
+            sigma_min_s,
+            ..
+        } = self.spectra;
 
         Ok(TangentOutput {
             tangent,
@@ -904,6 +834,49 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         factorizations: &mut usize,
         resolves: &mut usize,
     ) -> Result<CorrectorOutcome, ()> {
+        let checkpoint = &self.host.world().resource::<super::EventCheckpoint>().0;
+        if !checkpoint.events.is_empty() {
+            let start = checkpoint.clone();
+            let mut stats = crate::cpf::CpfStats::default();
+            let opts = crate::cpf::CpfOptions {
+                tol: tol.min(super::nonsmooth_cpf::CERTIFICATION_TOL),
+                max_corr_iter: max_iter,
+                ..Default::default()
+            };
+            let trial = self.advance(
+                &start,
+                pred,
+                tangent,
+                self.predicted_step,
+                &opts,
+                &mut stats,
+            );
+            *factorizations += stats.factorizations;
+            *resolves += stats.resolves;
+            if let Ok(super::nonsmooth_cpf::Trial::Accepted {
+                iters,
+                orient,
+                event,
+                ..
+            }) = trial
+            {
+                self.event_orientation = Some(orient);
+                let newly_clamped_orig_buses = event
+                    .map(|(r, _)| {
+                        r.constraints
+                            .iter()
+                            .filter(|e| !e.release)
+                            .map(|e| e.bus)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                return Ok(CorrectorOutcome {
+                    iterations: iters,
+                    newly_clamped_orig_buses,
+                });
+            }
+            return Err(());
+        }
         self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::Corrector {
             pred: pred.clone(),
             tangent: tangent.clone(),
@@ -919,8 +892,11 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         opts.tol = tol;
         opts.max_iter = max_iter;
         opts.reset_voltages_before_solve = false;
+        opts.init_with_dc = false;
 
+        self.set_purpose(EvaluationPurpose::FreeCorrector);
         let rep = self.host.solve(&opts);
+        self.set_purpose(EvaluationPurpose::BaseSolve);
         *factorizations += rep.factorizations;
         *resolves += rep.resolves;
         self.host.world_mut().resource_mut::<CpfBorderState>().mode = CpfPortMode::FixedLoading;
@@ -930,7 +906,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
         }
 
         let cur_modes = self.current_mode_by_orig();
-        let newly_clamped_orig_buses = self
+        let mut newly_clamped_orig_buses: Vec<usize> = self
             .accepted_mode_by_orig
             .iter()
             .zip(cur_modes.iter())
@@ -939,69 +915,22 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
                 (prev == LocalPvMode::Pv && cur != LocalPvMode::Pv).then_some(orig)
             })
             .collect();
+        let cur_terms = self.current_term_modes();
+        for &(ent, rep_bus, cur_m) in &cur_terms {
+            if cur_m != LocalPvMode::Pv
+                && let Ok(idx) = self
+                    .accepted_term_modes
+                    .binary_search_by_key(&ent, |&(e, _, _)| e)
+                && self.accepted_term_modes[idx].2 == LocalPvMode::Pv
+                && !newly_clamped_orig_buses.contains(&rep_bus)
+            {
+                newly_clamped_orig_buses.push(rep_bus);
+            }
+        }
 
         Ok(CorrectorOutcome {
             iterations: rep.iterations,
             newly_clamped_orig_buses,
-        })
-    }
-
-    fn try_turn_lib_corner(
-        &mut self,
-        pre_tangent: &ContinuationCoords,
-        probe_step: f64,
-        track_spectral: bool,
-        factorizations: &mut usize,
-        resolves: &mut usize,
-    ) -> Option<LibCornerOutput> {
-        let cfg = self
-            .host
-            .world()
-            .get_resource::<QlimControlConfig>()
-            .copied()?;
-        if !cfg.enable_local_qlim {
-            return None;
-        }
-
-        // 1. Probe forward along the pre-limit tangent to detect newly crossed Q-limits.
-        self.save_checkpoint();
-        let mut triggers = self.probe_crossed_q_limits(
-            pre_tangent,
-            probe_step,
-            cfg.gamma_scale,
-            cfg.allow_pv_release,
-        );
-        self.rollback_checkpoint();
-
-        // 2. Fallback: pick the tightest PV unit near its Q-limit at the exact corner.
-        if triggers.is_empty() {
-            if let Some(tightest) = self.find_tightest_q_margin() {
-                triggers.push(tightest);
-            }
-        }
-        if triggers.is_empty() {
-            return None;
-        }
-
-        // 3. Enforce candidate post-limit modes and compute the post-limit tangent.
-        let trigger_buses = triggers.iter().map(|t| t.orig_bus).collect();
-        self.apply_lib_triggers(&triggers);
-        let Ok(mut post_out) = self.compute_tangent(None, track_spectral, factorizations, resolves)
-        else {
-            self.rollback_checkpoint();
-            return None;
-        };
-
-        // 4. Orient into the KKT-feasible half-space and accept only a true LIB fold (`t_lambda < 0`).
-        self.orient_post_tangent_kkt(&triggers, &mut post_out.tangent);
-        if post_out.tangent.lambda >= 0.0 {
-            self.rollback_checkpoint();
-            return None;
-        }
-
-        Some(LibCornerOutput {
-            trigger_buses,
-            post_tangent: post_out,
         })
     }
 
@@ -1040,7 +969,16 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             }
             tally_pv(st.mode);
         });
-        for_each_comp::<MeshedPvState>(w, |st| tally_pv(st.mode));
+        for_each_pair::<MeshedPvSpec, MeshedPvState>(w, |spec, st| {
+            if is_real_meshed_pv(w, spec) {
+                tally_pv(st.mode);
+            }
+        });
+        for_each_comp::<DynamicAugmentedBus>(w, |db| {
+            if let Some(m) = db.q_mode {
+                tally_pv(m);
+            }
+        });
 
         for_each_pair::<PoiRvcStarSpec, PoiRvcStarState>(w, |spec, st| {
             for (us, ust) in spec.units.iter().zip(st.units.iter()) {
@@ -1065,6 +1003,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             }
         });
 
+        super::nonsmooth_cpf::recursive::extend_voltages(&self.host, &mut voltage);
         let k_cpf = usize::from(w.resource::<CpfBorderState>().handle.is_some());
         CpfPointRecord {
             lambda: state.loading_alpha,
@@ -1083,155 +1022,75 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
 }
 
 impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
-    /// Compute `(sigma_min(J_0), sigma_min(S))` for spectral SNB vs. LIB singularity isolation
-    /// across both `Schur` and `Global` backends.
-    fn compute_spectral_diagnostics(&mut self, k_phys: usize) -> (Option<f64>, Option<f64>) {
-        let mut s_j0 = None;
-        let mut s_schur = None;
-        let w = self.host.world_mut();
-        w.resource_scope(|w, grid: Mut<HostGrid>| {
-            w.resource_scope(|w, ports: Mut<PortStampTable>| {
-                w.resource_scope(|w, border: Mut<BorderTable>| {
-                    w.resource_scope(|w, state: Mut<HostState>| {
-                        let mut ws = w.resource_mut::<MatrixWorkspace<S>>();
-                        let n_state = grid.n_state();
-                        assemble_host_jacobian_pure(&grid, &ports, &state, &mut ws.j_values);
-                        let cp = &grid.j_pat.j_col_ptrs;
-                        let ri = &grid.j_pat.j_row_indices;
-
-                        if n_state <= 800 {
-                            let mut j0 = DMatrix::<f64>::zeros(n_state, n_state);
-                            for col in 0..n_state {
-                                for p in cp[col]..cp[col + 1] {
-                                    j0[(ri[p], col)] = ws.j_values[p];
-                                }
-                            }
-                            s_j0 = Some(j0.clone().svd(false, false).singular_values.min());
-                            if k_phys > 0 {
-                                let b_ports = &border.ports()[..k_phys];
-                                let mut u_mat = DMatrix::<f64>::zeros(n_state, k_phys);
-                                let mut s_mat = DMatrix::<f64>::zeros(k_phys, k_phys);
-                                for (j, p) in b_ports.iter().enumerate() {
-                                    for &(r, v) in &p.u_col {
-                                        u_mat[(r, j)] += v;
-                                    }
-                                    for &(c, v) in &p.c_row {
-                                        if c < k_phys {
-                                            s_mat[(j, c)] += v;
-                                        }
-                                    }
-                                }
-                                if let Some(z_mat) = j0.lu().solve(&u_mat) {
-                                    for (i, p) in b_ports.iter().enumerate() {
-                                        for col in 0..k_phys {
-                                            let w_dot_z: f64 = p
-                                                .w_row
-                                                .iter()
-                                                .map(|&(r, v)| v * z_mat[(r, col)])
-                                                .sum();
-                                            s_mat[(i, col)] -= w_dot_z;
-                                        }
-                                    }
-                                    s_schur = Some(s_mat.svd(false, false).singular_values.min());
-                                }
-                            }
-                        } else {
-                            let mut dummy_rhs = vec![0.0; n_state];
-                            if ws.factor_and_solve(n_state, &mut dummy_rhs).is_ok() {
-                                let mut vec = vec![1.0 / (n_state as f64).sqrt(); n_state];
-                                let mut est = 0.0;
-                                for _ in 0..10 {
-                                    if ws.solver.resolve(&mut vec).is_err() {
-                                        est = 0.0;
-                                        break;
-                                    }
-                                    let norm = vec.iter().map(|x| x * x).sum::<f64>().sqrt();
-                                    if !norm.is_finite() || norm <= 0.0 {
-                                        est = 0.0;
-                                        break;
-                                    }
-                                    est = 1.0 / norm;
-                                    for x in &mut vec {
-                                        *x /= norm;
-                                    }
-                                }
-                                s_j0 = Some(est);
-                                if k_phys > 0 {
-                                    let b_ports = &border.ports()[..k_phys];
-                                    let mut z_buf = vec![0.0; n_state * k_phys];
-                                    let mut s_mat = DMatrix::<f64>::zeros(k_phys, k_phys);
-                                    for (j, p) in b_ports.iter().enumerate() {
-                                        for &(r, v) in &p.u_col {
-                                            z_buf[j * n_state + r] += v;
-                                        }
-                                        for &(c, v) in &p.c_row {
-                                            if c < k_phys {
-                                                s_mat[(j, c)] += v;
-                                            }
-                                        }
-                                    }
-                                    if ws.solver.resolve_multi(&mut z_buf, k_phys).is_ok() {
-                                        for (i, p) in b_ports.iter().enumerate() {
-                                            for col in 0..k_phys {
-                                                let z_col =
-                                                    &z_buf[col * n_state..(col + 1) * n_state];
-                                                let w_dot_z: f64 = p
-                                                    .w_row
-                                                    .iter()
-                                                    .map(|&(r, v)| v * z_col[r])
-                                                    .sum();
-                                                s_mat[(i, col)] -= w_dot_z;
-                                            }
-                                        }
-                                        s_schur =
-                                            Some(s_mat.svd(false, false).singular_values.min());
-                                    }
-                                }
-                            }
-                        }
-                    });
-                });
-            });
-        });
-        (s_j0, s_schur)
-    }
-    fn read_tangent_coords(&self, cpf_handle: BorderHandle) -> ContinuationCoords {
+    pub(super) fn read_tangent_coords(
+        &self,
+        cpf_handle: Option<BorderHandle>,
+    ) -> ContinuationCoords {
         let grid = self.host.grid();
         let state = self.host.state();
         let w = self.host.world();
         let border = w.resource::<BorderTable>();
+        let is_native = is_world_native_global(w);
+        let n_orig = grid.n_orig_buses;
         let n_active = grid.n_active();
         let npq = grid.npq;
 
-        let mut va = vec![0.0; n_active];
-        let mut vm = vec![0.0; n_active];
+        let mut va = vec![0.0; n_orig];
+        let mut vm = vec![0.0; n_orig];
         for i in 0..n_active {
-            va[i] = state.dx_0[i];
-            if i < npq {
-                vm[i] = state.dx_0[n_active + i];
-            } else if let Some(b_idx) = border.vm_border_of(i) {
-                vm[i] = state.du[b_idx];
+            let orig = grid.perm_to_orig[i];
+            if orig < n_orig {
+                va[orig] = state.dx_0[i];
+                if i < npq {
+                    vm[orig] = state.dx_0[n_active + i];
+                } else if !is_native && let Some(b_idx) = border.vm_border_of(i) {
+                    vm[orig] = state.du[b_idx];
+                }
+            }
+        }
+        if is_native {
+            let n_static = grid.n_static_buses();
+            for d in 0..grid.n_dyn {
+                let orig = grid.perm_to_orig[n_static + d];
+                if orig < n_orig {
+                    va[orig] = state.dx_dyn[2 * d];
+                    vm[orig] = state.dx_dyn[2 * d + 1];
+                }
+            }
+        } else {
+            for perm in n_active..grid.n_host {
+                if let Some(b_idx) = border.vm_border_of(perm) {
+                    let orig = grid.perm_to_orig[perm];
+                    if orig < n_orig {
+                        vm[orig] = state.du[b_idx];
+                    }
+                }
             }
         }
 
         let mut aux = vec![0.0; self.total_rvc_groups];
         if self.total_rvc_groups > 0 {
             for_each_pair::<RemoteRvcSpec, RemoteRvcState>(w, |spec, st| {
-                if let Some(h) = st.border_handle {
-                    if let (Some(slot), Some(&val)) =
+                if let Some(h) = st.border_handle
+                    && let (Some(slot), Some(&val)) =
                         (aux.get_mut(spec.rvc_group_idx), state.du.get(h.0))
-                    {
-                        *slot = val;
-                    }
+                {
+                    *slot = val;
                 }
             });
         }
+
+        let lambda = if is_native {
+            w.resource::<NativeGlobalWorkspace>().last_d_alpha
+        } else {
+            state.du[cpf_handle.expect("Schur CPF port handle").0]
+        };
 
         ContinuationCoords {
             va,
             vm,
             aux,
-            lambda: state.du[cpf_handle.0],
+            lambda,
         }
     }
 }

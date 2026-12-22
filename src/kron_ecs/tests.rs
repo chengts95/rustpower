@@ -749,3 +749,147 @@ fn extract_honors_switch_type_a_merge_and_pending_param_diff_without_run_pf() {
         "prepare_augmented missed pending SBusChangeEvent / ParamDiff: {dv_diff:.3e}"
     );
 }
+
+#[test]
+fn box_mcp_identity_and_legacy_modes() {
+    use super::math::{classify_local_box_mcp, classify_scalar_rvc};
+    use crate::qlim::{kernels::*, model::LocalPvSpec};
+    let spec = LocalPvSpec {
+        perm_bus: 0,
+        orig_bus: 0,
+        v_set_pu: 1.,
+        q_fixed_pu: 0.,
+        q_min_pu: -1.,
+        q_max_pu: 1.,
+        b_scale: 2.,
+    };
+    for m in [-2., -1., 0., 1., 2.] {
+        for x in [0.5, 1., 1.5] {
+            let b = 2. * (x - 1.);
+            let ev = evaluate_box_mcp(m, x, 1., -1., 1., 2.);
+            assert_eq!(ev.upper_gap, m - 1. - b);
+            assert_eq!(ev.lower_gap, b - m - 1.);
+            assert_eq!(ev.phi, b + ev.upper_gap.max(0.) - ev.lower_gap.max(0.));
+            let (l, r, lim, d) = if b <= m - 1. {
+                (LocalPvMode::QMax, RemoteMode::AtMax, (false, 1.), (1., 0.))
+            } else if b >= m + 1. {
+                (LocalPvMode::QMin, RemoteMode::AtMin, (false, -1.), (1., 0.))
+            } else {
+                (
+                    LocalPvMode::Pv,
+                    RemoteMode::Regulating,
+                    (true, 0.),
+                    (0., 2.),
+                )
+            };
+            assert_eq!((ev.d_actuator, ev.d_sensor), d);
+            assert_eq!(classify_local_pv(m, x, &spec, 2., LocalPvMode::Pv, true), l);
+            assert_eq!(
+                classify_local_box_mcp(m, x, 1., -1., 1., 2., LocalPvMode::Pv, true),
+                l
+            );
+            assert_eq!(
+                classify_scalar_rvc(m, x, 1., -1., 1., 2., RemoteMode::Regulating, true),
+                (r, ev.phi)
+            );
+            assert_eq!(eval_box_mcp_stateless(m, x, 1., -1., 1., 2., true), lim);
+        }
+    }
+    assert_eq!(
+        evaluate_box_mcp(0., 1., 1., f64::NEG_INFINITY, f64::INFINITY, 2.).phi,
+        0.
+    );
+    assert_eq!(
+        classify_scalar_rvc(0., 2., 1., 0., 0., 2., RemoteMode::Regulating, true),
+        (RemoteMode::AtMax, 0.)
+    );
+}
+
+#[test]
+fn frozen_branch_preserves_residual_even_when_no_release_would_switch() {
+    use crate::qlim::kernels::{BoxBranch, RemoteMode::*};
+    use EvaluationPurpose::*;
+    let mut cfg = QlimControlConfig::default();
+    assert_eq!(cfg.gamma(0.5), 1.);
+    cfg.gamma_scale = 0.25;
+    assert_eq!(cfg.gamma(0.5), 0.25);
+    cfg.allow_pv_release = false;
+    for purpose in [FrozenTangent, EventScreen, LocateEvent, Directional] {
+        cfg.purpose = purpose;
+        assert_eq!(
+            cfg.remote(2., 0.5, 1., -1., 1., 2., Regulating),
+            (Regulating, -1.)
+        );
+        let mut branch = BoxBranch::Interior;
+        assert_eq!(
+            cfg.select_box(&mut branch, 2., 0.5, 1., -1., 1., 2., true),
+            (true, 0.)
+        );
+        assert_eq!(cfg.remote(0., 1., 1., -1., 1., 2., AtMax), (AtMax, -1.));
+    }
+    let m = CoordMember {
+        perm: 0,
+        orig: 0,
+        weight: 1.,
+        base_pu: 0.,
+        min_pu: -1.,
+        max_pu: 1.,
+    };
+    let mut coord = CoordValue::default();
+    coord.branch_rho = Some(0.);
+    assert_eq!(coord.member(&m, 2., true, true), (2., false));
+    assert_eq!(coord.member(&m, 2., true, false), (1., true));
+    for purpose in [BaseSolve, FreeCorrector, Commit] {
+        cfg.purpose = purpose;
+        assert_eq!(
+            cfg.remote(2., 0.5, 1., -1., 1., 2., Regulating),
+            (AtMax, 1.)
+        );
+        assert_eq!(cfg.remote(0., 1., 1., -1., 1., 2., AtMax), (AtMax, -1.));
+    }
+}
+
+#[test]
+fn bordered_batch_matches_columns_and_damped_fallback() {
+    use super::math::DenseCols;
+    let mut ws = MatrixWorkspace::<crate::basic::solver::DefaultSolver>::from_grid(
+        &HostGrid::empty(0, 100.),
+    );
+    ws.col_ptrs = vec![0, 1, 2];
+    ws.row_indices = vec![0, 1];
+    ws.j_values = vec![2., 4.];
+    ws.factor_and_solve(2, &mut [0.; 2]).unwrap();
+    for pivot in [3., 0., f64::EPSILON] {
+        let mut border = BorderTable::new(2);
+        for i in 0..2 {
+            let h = border.alloc_port(None);
+            let p = border.port_mut(h);
+            p.u_col.push((i, 1.));
+            p.w_row.push((i, 1.));
+            p.c_row.push((i, if i == 0 { 2.5 } else { 0.25 + pivot }));
+        }
+        let mut x = DenseCols::default();
+        let mut u = DenseCols::default();
+        x.resize_zero(2, 3);
+        u.resize_zero(2, 3);
+        let opts = HostSolveOptions::default();
+        let mut expected = Vec::new();
+        for j in 0..3 {
+            x.col_mut(j).copy_from_slice(&[1. + j as f64, 2.]);
+            u.col_mut(j).copy_from_slice(&[3., j as f64]);
+            let mut dx = x.col(j).to_vec();
+            ws.resolve_single(&mut dx).unwrap();
+            let (du, fallback) = ws
+                .solve_border_schur(2, &border, u.col(j), &opts, &mut dx)
+                .unwrap();
+            assert_eq!(fallback, pivot < 1.);
+            expected.push((dx, du));
+        }
+        ws.solve_bordered_multi_rhs(2, &border, &opts, false, &mut x, &mut u)
+            .unwrap();
+        for (j, (dx, du)) in expected.iter().enumerate() {
+            assert_eq!(x.col(j), dx);
+            assert_eq!(u.col(j), du);
+        }
+    }
+}

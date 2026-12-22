@@ -149,6 +149,9 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHostBuilder<S> {
         let mut app = App::new();
         for schedule in [
             single_threaded_schedule(SolverReset),
+            single_threaded_schedule(SolverSaveCheckpoint),
+            single_threaded_schedule(SolverRollback),
+            single_threaded_schedule(SolverSyncLoading),
             single_threaded_schedule(SolverValidate),
             single_threaded_schedule(SolverCompile),
             single_threaded_schedule(SolverPre),
@@ -275,11 +278,15 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             }
             std::mem::take(&mut pipe.queue)
         };
+        let mut loading_changed = false;
         self.world.resource_scope(|world, grid: Mut<HostGrid>| {
             let mut state = world.resource_mut::<HostState>();
             for cmd in cmds {
                 match cmd {
-                    HostCommand::SetLoading(alpha) => state.loading_alpha = alpha,
+                    HostCommand::SetLoading(alpha) => {
+                        state.loading_alpha = alpha;
+                        loading_changed = true;
+                    }
                     HostCommand::SetSolveMode(mode) => state.mode = mode,
                     HostCommand::ResetVoltagesToInit => state.reset_to_init(&grid),
                     HostCommand::SetVoltages(v_new) => {
@@ -291,6 +298,9 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
                 }
             }
         });
+        if loading_changed {
+            self.world.run_schedule(SolverSyncLoading);
+        }
     }
 
     /// Clear per-iteration channel tables and refresh `s_calc_grid` + `inv_vmag` once.
@@ -353,6 +363,16 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
             .resource_mut::<MatrixWorkspace<S>>()
             .timings
             .post_update += dt;
+    }
+
+    /// Snapshot host and all installed plugin states via [`SolverSaveCheckpoint`].
+    pub fn save_checkpoint(&mut self) {
+        self.world.run_schedule(SolverSaveCheckpoint);
+    }
+
+    /// Restore host and all installed plugin states from the last [`SolverSaveCheckpoint`].
+    pub fn rollback_checkpoint(&mut self) {
+        self.world.run_schedule(SolverRollback);
     }
 
     /// Explicitly drain `ConstraintCommandPipe` and run `SolverValidate -> SolverCompile` when
@@ -443,10 +463,14 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
         if !converged && error.is_none() {
             self.prepare_iteration(iterations);
             self.run_pre();
-            max_mismatch = self.assemble_residual();
-            let force_continue = self.world.resource::<HostState>().force_continue;
-            if max_mismatch < opts.tol && !force_continue {
-                converged = true;
+            if let Some(pre_err) = self.world.resource::<HostState>().last_error.clone() {
+                error = Some(pre_err);
+            } else {
+                max_mismatch = self.assemble_residual();
+                let force_continue = self.world.resource::<HostState>().force_continue;
+                if max_mismatch < opts.tol && !force_continue {
+                    converged = true;
+                }
             }
         }
 

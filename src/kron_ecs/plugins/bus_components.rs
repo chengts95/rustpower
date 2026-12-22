@@ -87,6 +87,7 @@ impl LocalActiveSlack {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct LocalPReaction {
     pub value: f64,
+    pub(crate) branch: crate::qlim::kernels::BoxBranch,
     pub(crate) border_handle: Option<BorderHandle>,
     pub(crate) custom_slot: Option<usize>,
 }
@@ -130,6 +131,7 @@ impl LocalReactiveCtrl {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct LocalQReaction {
     pub value: f64,
+    pub(crate) branch: crate::qlim::kernels::BoxBranch,
     pub(crate) border_handle: Option<BorderHandle>,
     pub(crate) custom_slot: Option<usize>,
 }
@@ -183,7 +185,37 @@ pub struct CoordinatedRvc {
 /// Solved scalar coordination variable (`rho_P` or `rho_Q`) on an external augmented-node entity.
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CoordValue {
+    /// Last free coordination value determines all member clamp branches.
+    pub(crate) branch_rho: Option<f64>,
     pub value: f64,
+    pub(crate) branch: crate::qlim::kernels::BoxBranch,
     pub(crate) border_handle: Option<BorderHandle>,
     pub(crate) custom_slot: Option<usize>,
+}
+
+impl CoordValue {
+    pub(crate) fn member(
+        &self,
+        m: &CoordMember,
+        rho: f64,
+        enforce: bool,
+        frozen: bool,
+    ) -> (f64, bool) {
+        let raw = m.base_pu + m.weight * rho;
+        let reference = if frozen {
+            self.branch_rho
+        } else {
+            enforce.then_some(rho)
+        };
+        if let Some(r) = reference {
+            let probe = m.base_pu + m.weight * r;
+            if probe > m.max_pu {
+                return (m.max_pu, true);
+            }
+            if probe < m.min_pu {
+                return (m.min_pu, true);
+            }
+        }
+        (raw, false)
+    }
 }

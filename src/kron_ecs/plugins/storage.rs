@@ -18,9 +18,11 @@ use bevy_ecs::prelude::*;
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
-use crate::kron_ecs::contract::{HostState, PortStamp, PowerPort, PreSet, SolverPre};
+use crate::kron_ecs::contract::{
+    HostState, PortStamp, PowerPort, PreSet, SolverPre, register_checkpoint_component,
+};
 
-const CIRCLE_EPS: f64 = 1e-12;
+use crate::kron_ecs::{EventTable, QlimControlConfig, nonsmooth_cpf::events::LocalPort};
 
 /// Inverter priority when total commanded apparent power exceeds `s_max_pu`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -93,6 +95,29 @@ impl PiecewiseDroop {
             y_deadband: 0.0,
             y_high: p_curtail_pu,
         }
+    }
+
+    pub(crate) fn segment(&self, at: f64, vm: f64) -> (f64, f64) {
+        let (y, slope) = self.eval(at);
+        (y + slope * (vm - at), slope)
+    }
+
+    // Coalesce coincident deadband endpoints. Each nonzero jump is one
+    // hinge; the coefficient multiplying eta is the same in both directions.
+    pub(crate) fn hinges(&self) -> impl Iterator<Item = (usize, f64, f64)> {
+        let l = (self.y_deadband - self.y_low) / (self.v_db_low - self.v_low);
+        let h = (self.y_high - self.y_deadband) / (self.v_high - self.v_db_high);
+        let merged = self.v_db_low == self.v_db_high;
+        [
+            (self.v_low, l),
+            (self.v_db_low, if merged { h - l } else { -l }),
+            (self.v_db_high, if merged { 0. } else { h }),
+            (self.v_high, -h),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (_, dy))| *dy != 0.)
+        .map(|(k, (v, dy))| (k + 1, v, dy))
     }
 
     /// Evaluate `(y(vm), dy/dvm)` with exact piecewise-linear slope.
@@ -333,9 +358,11 @@ impl Dual {
 
     #[inline]
     fn circle_cap(s_max: f64, x: Self) -> Self {
-        let r = (s_max * s_max - x.val * x.val).max(0.0).sqrt();
-        let d = if r > CIRCLE_EPS && x.d != 0.0 {
-            -(x.val / r) * x.d
+        let r = ((s_max - x.val.abs()) * (s_max + x.val.abs()))
+            .max(0.0)
+            .sqrt();
+        let d = if r != 0. && x.d != 0.0 {
+            -(x.val * x.d) / r
         } else {
             0.0
         };
@@ -457,12 +484,205 @@ fn resolve_clamp_status(
 // Pure Constitutive ECS System & Plugin
 // ============================================================================
 
+// Local differential in (Vm, eta_1, ..., eta_13). At most eight droop
+// hinges, four box faces and one capability circle. No host DOF is added.
+#[derive(Clone, Copy)]
+struct Jet {
+    value: f64,
+    dv: f64,
+    de: [f64; 13],
+}
+impl Jet {
+    fn new(value: f64, dv: f64) -> Self {
+        Self {
+            value,
+            dv,
+            de: [0.; 13],
+        }
+    }
+    fn combine(self, a: f64, other: Self, b: f64, value: f64) -> Self {
+        Self {
+            value,
+            dv: a * self.dv + b * other.dv,
+            de: std::array::from_fn(|k| a * self.de[k] + b * other.de[k]),
+        }
+    }
+}
+fn guard(ports: &mut Vec<LocalPort>, mut p: LocalPort, h: Jet, orientation: f64) -> usize {
+    p.normal[1] = orientation * h.dv;
+    for (prev, x) in ports.iter().zip(h.de) {
+        if x != 0. {
+            p.event
+                .coupling
+                .push((prev.event.id.clone(), -orientation * x));
+        }
+    }
+    let k = ports.len();
+    ports.push(p);
+    k
+}
+
+#[allow(clippy::too_many_arguments)]
+fn storage_branch(
+    t: &mut EventTable,
+    entity: Entity,
+    bus: usize,
+    s: &Storage,
+    soc: f64,
+    vm: f64,
+    at: f64,
+) -> StorageEval {
+    let mut ports = Vec::new();
+    let (lo, hi, _, _) = s.active_power_window(soc);
+    let rating = s.s_max_pu;
+    let primary = usize::from(s.priority == InverterPriority::ReactiveFirst);
+    let mut output = [Jet::new(0., 0.); 2];
+    let mut anchor = [0.; 2];
+    let mut poles = Vec::new();
+    for (i, (set, droop, channel, box_name, mut l, mut u)) in [
+        (s.p_set_pu, s.volt_watt, "VoltWatt", "StorageP", lo, hi),
+        (
+            s.q_set_pu, s.volt_var, "VoltVar", "StorageQ", s.q_min_pu, s.q_max_pu,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == primary {
+            l = l.max(-rating);
+            u = u.min(rating);
+        }
+        let (y, d) = droop.map_or((0., 0.), |d| d.eval(at));
+        let raw = set + y;
+        let mut cmd = Jet::new(raw + d * (vm - at), d);
+        if let Some(curve) = droop {
+            for (k, v, jump) in curve.hinges() {
+                let above = at > v;
+                let sign = if above { -1. } else { 1. };
+                let p = t.local_port(
+                    entity,
+                    bus,
+                    channel,
+                    k,
+                    true,
+                    above,
+                    sign * (vm - v),
+                    v.abs(),
+                );
+                let idx = guard(&mut ports, p, Jet::new(vm, 1.), sign);
+                cmd.de[idx] = jump;
+            }
+        }
+        anchor[i] = raw.clamp(l, u);
+        let mut bounded = if raw <= l || raw >= u {
+            Jet::new(anchor[i], 0.)
+        } else {
+            cmd
+        };
+        for (upper, bound, sign) in [(true, u, 1.), (false, l, -1.)] {
+            if l == u || !bound.is_finite() || droop.is_none() || (raw == bound && d == 0.) {
+                continue;
+            }
+            let active = sign * (raw - bound) >= 0.;
+            let orient = if active { -sign } else { sign };
+            let p = t.local_port(
+                entity,
+                bus,
+                box_name,
+                0,
+                upper,
+                active,
+                orient * (cmd.value - bound),
+                bound.abs(),
+            );
+            let k = guard(&mut ports, p, cmd, orient);
+            if i == primary && bound.abs() == rating {
+                poles.push(k);
+            }
+            bounded.de[k] = -sign;
+        }
+        output[i] = bounded;
+    }
+    let second = 1 - primary;
+    let (x, y) = (output[primary], output[second]);
+    let sgn = anchor[second].signum();
+    let g = 0.5 * (x.value * x.value + y.value * y.value - rating * rating);
+    let active = anchor[primary].hypot(anchor[second]) > rating;
+    // The primary is fixed first. On entry the secondary changes by
+    // -sign(y)*eta, hence dg/deta = -|y|. No square-root derivative.
+    if !active {
+        let h = x.combine(x.value, y, y.value, g);
+        let mut p = t.local_port(entity, bus, "StorageS", 0, true, false, g, rating * rating);
+        p.event.direct = y.value.abs();
+        let k = guard(&mut ports, p, h, 1.);
+        output[second].de[k] = -y.value.signum();
+    } else {
+        // Solve x dx + y dy = 0 on the incident circle. A constant pole
+        // has no secondary freedom. A moving pole has no regular chart.
+        // A change in the primary clamp at the pole has no finite
+        // secondary derivative. Stop at its root before solving an LCP.
+        for k in poles {
+            ports[k].event.singular = true;
+        }
+        let r = ((rating - x.value.abs()) * (rating + x.value.abs()))
+            .max(0.)
+            .sqrt();
+        let mut cap = Jet::new(sgn * r, 0.);
+        if r != 0. {
+            cap.dv = -(x.value * x.dv) / cap.value;
+            cap.de = x.de.map(|dx| -(x.value * dx) / cap.value);
+        }
+        let gap = sgn * (cap.value - y.value);
+        let p = t.local_port(entity, bus, "StorageS", 0, true, true, gap, rating);
+        let k = guard(&mut ports, p, cap.combine(sgn, y, -sgn, gap), 1.);
+        cap.de[k] = -sgn;
+        output[second] = cap;
+    }
+    for (k, mut p) in ports.into_iter().enumerate() {
+        p.power = output.map(|x| x.de[k]);
+        t.local_ports.push(p);
+    }
+    let [p, q] = output;
+    // Independent physical projection using actual commands, SOC and priority.
+    let check = evaluate_storage_point(s, soc, vm);
+    t.audit(p.value - check.p_abs_pu);
+    t.audit(q.value - check.q_abs_pu);
+    t.audit((p.value.hypot(q.value) - rating).max(0.));
+    StorageEval {
+        p_abs_pu: p.value,
+        q_abs_pu: q.value,
+        dp_dvm: p.dv,
+        dq_dvm: q.dv,
+        limit_status: check.limit_status,
+    }
+}
 fn storage_system(
     state: Res<HostState>,
-    mut query: Query<(&Storage, &mut StorageState, &PowerPort, &mut PortStamp)>,
+    cfg: Option<Res<QlimControlConfig>>,
+    mut events: Option<ResMut<EventTable>>,
+    mut query: Query<(
+        Entity,
+        &Storage,
+        &mut StorageState,
+        &PowerPort,
+        &mut PortStamp,
+    )>,
 ) {
-    for (spec, mut st, port, mut stamp) in &mut query {
-        let out = evaluate_storage_point(spec, st.soc, state.v_m[port.bus]);
+    for (entity, spec, mut st, port, mut stamp) in &mut query {
+        let vm = state.v_m[port.bus];
+        let out = if let Some(t) = events.as_deref_mut().filter(|t| t.active)
+            && spec.in_service
+            && spec.s_max_pu > 0.
+        {
+            let at = t.anchor(
+                entity,
+                vm,
+                cfg.as_ref().is_some_and(|c| c.purpose.is_frozen_branch()),
+            );
+            storage_branch(t, entity, port.bus, spec, st.soc, vm, at)
+        } else {
+            evaluate_storage_point(spec, st.soc, vm)
+        };
         st.record(out);
         *stamp = out.into_stamp();
     }
@@ -476,6 +696,7 @@ pub struct StoragePlugin;
 
 impl Plugin for StoragePlugin {
     fn build(&self, app: &mut App) {
+        register_checkpoint_component::<StorageState>(app);
         app.add_systems(SolverPre, storage_system.in_set(PreSet::EvalDevices));
     }
 }

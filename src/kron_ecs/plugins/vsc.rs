@@ -16,7 +16,10 @@ use bevy_ecs::prelude::*;
 use num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 
-use crate::qlim::kernels::RemoteMode;
+use crate::{
+    kron_ecs::{EventTable, nonsmooth_cpf::events::LocalPort},
+    qlim::kernels::RemoteMode,
+};
 
 use super::{
     super::{
@@ -24,6 +27,7 @@ use super::{
             BorderHandle, BorderTable, CompileSet, CustomBorderRegistry, DofOwnershipTable,
             HostGrid, HostState, PermIdx, PortStamp, PostSet, PowerPort, PreSet, SolveMode,
             SolverCompile, SolverPost, SolverPre, SolverReset, SolverValidate, ValidateSet,
+            register_checkpoint_component,
         },
         global_native::is_native_global,
         math::classify_scalar_rvc,
@@ -35,7 +39,6 @@ const MAX_LOC_DIM: usize = 5;
 const LOCAL_SSN_TOL: f64 = 1e-13;
 const LOCAL_SSN_MAX_ITER: usize = 24;
 const MCP_GAMMA: f64 = 5.0;
-const PIVOT_EPS: f64 = 1e-13;
 const PROBE_Q_PU: f64 = 50.0;
 
 /// Local state condensation strategy (sharing the identical [`PortStamp`] output contract).
@@ -277,16 +280,19 @@ pub struct VscState {
     pub(crate) pcc_mode: RemoteMode,
     pub border_handle: Option<BorderHandle>,
     pub u_lambda_port: [f64; 2],
+    // Condensed PCC stationarity residual and [theta,Vm,lambda_q] row.
+    pub(crate) pcc_row: [f64; 3],
+    pub(crate) pcc_phi: f64,
     pub local_iters: usize,
     /// Minimum pivot magnitude of `A_loc` (BD-regularity / weak-grid LOS diagnostic).
     pub min_pivot: f64,
     pub limits: VscLimitFlags,
     initialized: bool,
     ns_d0: [f64; MAX_LOC_DIM],
-    ns_z_theta: [f64; MAX_LOC_DIM],
-    ns_z_vm: [f64; MAX_LOC_DIM],
-    ns_z_lam: [f64; MAX_LOC_DIM],
-    ns_dim: usize,
+    pub(crate) ns_z_theta: [f64; MAX_LOC_DIM],
+    pub(crate) ns_z_vm: [f64; MAX_LOC_DIM],
+    pub(crate) ns_z_lam: [f64; MAX_LOC_DIM],
+    pub(crate) ns_dim: usize,
     pub(crate) custom_slot: Option<usize>,
 }
 
@@ -306,6 +312,8 @@ impl Default for VscState {
             pcc_mode: RemoteMode::Regulating,
             border_handle: None,
             u_lambda_port: [0.0, -1.0],
+            pcc_row: [0., 1., 0.],
+            pcc_phi: 0.,
             local_iters: 0,
             min_pivot: 1.0,
             limits: VscLimitFlags::default(),
@@ -453,6 +461,12 @@ impl LocalLayout {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Frozen {
+    flags: VscLimitFlags,
+    vm: f64,
+}
+#[derive(Clone, Copy)]
 struct LocalAssembly {
     f: [f64; MAX_LOC_DIM],
     a: [[f64; MAX_LOC_DIM]; MAX_LOC_DIM],
@@ -473,6 +487,7 @@ fn assemble_local_kkt(
     theta_s: f64,
     vm_s: f64,
     z: &[f64; MAX_LOC_DIM],
+    frozen: Option<Frozen>,
 ) -> LocalAssembly {
     let ip = z[0];
     let iq = z[1];
@@ -542,7 +557,7 @@ fn assemble_local_kkt(
             j_z_lam[1] = -inv_vs;
         }
         VscReactiveControl::VoltVar { droop, q0_inj_pu } => {
-            let (q_abs_droop, dq_abs_dvs) = droop.eval(vs);
+            let (q_abs_droop, dq_abs_dvs) = droop.segment(frozen.map_or(vs, |f| f.vm), vs);
             let q_target = q0_inj_pu - q_abs_droop;
             let dq_target_dvs = -dq_abs_dvs;
             f[1] = iq + conv.b_filter_pu * vs - q_target * inv_vs;
@@ -581,7 +596,7 @@ fn assemble_local_kkt(
         a[0][k] += layout.inv_wp * ip;
         a[1][k] += layout.inv_wq * iq;
 
-        if mu_i + MCP_GAMMA * g_i > 0.0 {
+        if frozen.map_or(mu_i + MCP_GAMMA * g_i > 0.0, |f| f.flags.current_circle) {
             flags.current_circle = true;
             f[k] = g_i;
             a[k][0] = ip;
@@ -609,7 +624,7 @@ fn assemble_local_kkt(
         j_zs[0][1] += layout.inv_wp * rf * mu_e;
         j_zs[1][1] += layout.inv_wq * xf * mu_e;
 
-        if mu_e + MCP_GAMMA * g_e > 0.0 {
+        if frozen.map_or(mu_e + MCP_GAMMA * g_e > 0.0, |f| f.flags.modulation_ceiling) {
             flags.modulation_ceiling = true;
             f[k] = g_e;
             a[k][0] = dg_dip;
@@ -640,7 +655,7 @@ fn assemble_local_kkt(
 
         let raw_dp_dip = vs + 2.0 * r_tot * ip;
         let raw_dp_diq = 2.0 * r_tot * iq;
-        let is_eq = (env.p_dc_max_pu - env.p_dc_min_pu).abs() <= 1e-14;
+        let is_eq = env.p_dc_max_pu == env.p_dc_min_pu;
         if is_eq {
             flags.dc_power_min = true;
             flags.dc_power_max = true;
@@ -648,13 +663,19 @@ fn assemble_local_kkt(
             a[k][0] = raw_dp_dip;
             a[k][1] = raw_dp_diq;
             j_zs[k][1] = ip;
-        } else if env.p_dc_max_pu.is_finite() && mu_d + MCP_GAMMA * (p_dc - env.p_dc_max_pu) > 0.0 {
+        } else if frozen.map_or(
+            env.p_dc_max_pu.is_finite() && mu_d + MCP_GAMMA * (p_dc - env.p_dc_max_pu) > 0.0,
+            |f| f.flags.dc_power_max,
+        ) {
             flags.dc_power_max = true;
             f[k] = p_dc - env.p_dc_max_pu;
             a[k][0] = raw_dp_dip;
             a[k][1] = raw_dp_diq;
             j_zs[k][1] = ip;
-        } else if env.p_dc_min_pu.is_finite() && mu_d + MCP_GAMMA * (p_dc - env.p_dc_min_pu) < 0.0 {
+        } else if frozen.map_or(
+            env.p_dc_min_pu.is_finite() && mu_d + MCP_GAMMA * (p_dc - env.p_dc_min_pu) < 0.0,
+            |f| f.flags.dc_power_min,
+        ) {
             flags.dc_power_min = true;
             f[k] = p_dc - env.p_dc_min_pu;
             a[k][0] = raw_dp_dip;
@@ -683,6 +704,7 @@ fn solve_stack_multi_rhs<const NRHS: usize>(
     b: &mut [[f64; NRHS]; MAX_LOC_DIM],
 ) -> f64 {
     let mut min_piv = f64::INFINITY;
+    let tol = f64::EPSILON * dim as f64 * a.iter().flatten().map(|x| x.abs()).fold(0., f64::max);
     for col in 0..dim {
         let mut piv_row = col;
         let mut piv_abs = a[col][col].abs();
@@ -698,11 +720,10 @@ fn solve_stack_multi_rhs<const NRHS: usize>(
             b.swap(col, piv_row);
         }
         min_piv = min_piv.min(piv_abs);
-        let diag = if piv_abs >= PIVOT_EPS {
-            a[col][col]
-        } else {
-            PIVOT_EPS.copysign(if a[col][col] == 0.0 { 1.0 } else { a[col][col] })
-        };
+        if !piv_abs.is_finite() || piv_abs <= tol {
+            return 0.;
+        }
+        let diag = a[col][col];
         let inv_diag = 1.0 / diag;
         for r in (col + 1)..dim {
             let factor = a[r][col] * inv_diag;
@@ -719,11 +740,7 @@ fn solve_stack_multi_rhs<const NRHS: usize>(
     }
 
     for r in (0..dim).rev() {
-        let diag = if a[r][r].abs() >= PIVOT_EPS {
-            a[r][r]
-        } else {
-            PIVOT_EPS.copysign(if a[r][r] == 0.0 { 1.0 } else { a[r][r] })
-        };
+        let diag = a[r][r];
         let inv_diag = 1.0 / diag;
         for rhs in 0..NRHS {
             let mut acc = b[r][rhs];
@@ -768,7 +785,7 @@ struct EvalOutcome {
     res_norm: f64,
     min_pivot: f64,
     iters: usize,
-    flags: VscLimitFlags,
+    assembly: LocalAssembly,
     q_ac_inj_pu: f64,
 }
 
@@ -783,6 +800,7 @@ fn evaluate_vsc_inner(
     theta_s: f64,
     vm_s: f64,
     z: &mut [f64; MAX_LOC_DIM],
+    frozen: Option<Frozen>,
     ns_cache: Option<(
         &mut [f64; MAX_LOC_DIM],
         &mut [f64; MAX_LOC_DIM],
@@ -806,6 +824,7 @@ fn evaluate_vsc_inner(
         theta_s,
         vs,
         z,
+        frozen,
     );
 
     if condense_mode == VscCondenseMode::LocalSsn {
@@ -818,7 +837,9 @@ fn evaluate_vsc_inner(
             for r in 0..dim {
                 rhs[r][0] = -asm.f[r];
             }
-            solve_stack_multi_rhs(dim, asm.a, &mut rhs);
+            if solve_stack_multi_rhs(dim, asm.a, &mut rhs) == 0. {
+                break;
+            }
             for r in 0..dim {
                 z[r] += rhs[r][0];
             }
@@ -833,6 +854,7 @@ fn evaluate_vsc_inner(
                 theta_s,
                 vs,
                 z,
+                frozen,
             );
         }
     } else {
@@ -888,7 +910,7 @@ fn evaluate_vsc_inner(
         res_norm,
         min_pivot,
         iters,
-        flags: asm.flags,
+        assembly: asm,
         q_ac_inj_pu: q_inj,
     }
 }
@@ -923,6 +945,7 @@ fn probe_reactive_capability(
         vm_s,
         &mut z_hi,
         None,
+        None,
     );
     let mut z_lo = *z_seed;
     let lo = evaluate_vsc_inner(
@@ -937,6 +960,7 @@ fn probe_reactive_capability(
         theta_s,
         vm_s,
         &mut z_lo,
+        None,
         None,
     );
     (lo.q_ac_inj_pu, hi.q_ac_inj_pu.max(lo.q_ac_inj_pu))
@@ -967,6 +991,172 @@ fn sync_observable_state(
     st.mu = [z[2], z[3], z[4]];
 }
 
+// Incoming local equations A dz + B ds = b eta. For an entering face
+// dmu = sign*eta. For a releasing face dg = -sign*eta. Thus the
+// eliminated normal is h_s - h_z A^-1 B and L_ij = -h_zi A^-1 b_j.
+#[allow(clippy::too_many_arguments)]
+fn publish_kkt(
+    t: &mut EventTable,
+    entity: Entity,
+    bus: usize,
+    c: &VscConverter,
+    ctrl: &VscControl,
+    valve: Option<&VscValveLimits>,
+    dc: Option<&VscDcEnvelope>,
+    layout: LocalLayout,
+    v: f64,
+    at: f64,
+    st: &VscState,
+    z: &[f64; MAX_LOC_DIM],
+    asm: &LocalAssembly,
+) {
+    let (ip, iq) = (z[0], z[1]);
+    let i2 = ip * ip + iq * iq;
+    let pcc = matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. });
+    // Re-evaluate stationarity with the physical droop, independently
+    // of the frozen extension. Projection residuals below use gamma=1.
+    t.audit(asm.f[0]);
+    let mut fq = asm.f[1];
+    if let VscReactiveControl::VoltVar { droop, .. } = ctrl.reactive {
+        fq += (droop.eval(v).0 - droop.segment(at, v).0) / v;
+    }
+    t.audit(fq);
+    if let VscReactiveControl::PccVoltage { v_set_pu } = ctrl.reactive {
+        t.audit(v - v_set_pu + (st.lambda_q - st.q_ac_inj_pu) / v);
+    }
+
+    // A face changes exactly one local equation. Use the four possible
+    // unit columns (reactive, current, modulation, DC) in one stack solve.
+    if layout.dim == 2 && !matches!(ctrl.reactive, VscReactiveControl::VoltVar { .. }) {
+        return;
+    }
+    let mut basis = [[0.; MAX_LOC_DIM - 1]; MAX_LOC_DIM];
+    for k in 1..layout.dim {
+        basis[k][k - 1] = 1.;
+    }
+    solve_stack_multi_rhs(layout.dim, asm.a, &mut basis);
+    let response = |k: usize, scale: f64| basis.map(|row| scale * row[k - 1]).to_vec();
+    let mut rows: Vec<(LocalPort, [f64; MAX_LOC_DIM])> = Vec::new();
+    let mut face =
+        |name, k: usize, upper: bool, active: bool, g: f64, grad: [f64; 3], scale: f64| {
+            let sign = if upper { 1. } else { -1. };
+            let value = if active { -sign * z[k] } else { sign * g };
+            let mut p = t.local_port(entity, bus, name, 0, upper, active, value, scale);
+            let mut normal = [0.; MAX_LOC_DIM];
+            if active {
+                normal[k] = -sign;
+            } else {
+                normal[0] = sign * grad[0];
+                normal[1] = sign * grad[1];
+                p.normal[1] = sign * grad[2];
+            }
+            p.response = response(k, if active { -sign } else { sign });
+            p.event.direct = 0.;
+            rows.push((p, normal));
+        };
+    let mut errors = Vec::new();
+    if let (Some(k), Some(a)) = (layout.idx_i, valve) {
+        let g = 0.5 * (i2 - a.i_max_pu.powi(2));
+        errors.push(z[k] - (z[k] + g).max(0.));
+        face(
+            "VscI",
+            k,
+            true,
+            st.limits.current_circle,
+            g,
+            [ip, iq, 0.],
+            a.i_max_pu.powi(2),
+        );
+    }
+    if let (Some(k), Some(a)) = (layout.idx_e, valve) {
+        let (r, x) = (c.r_pu, c.x_pu);
+        let zz = r * r + x * x;
+        let ed = v + r * ip + x * iq;
+        let g = 0.5 * (ed * ed + (x * ip - r * iq).powi(2) - a.e_max_pu.powi(2));
+        errors.push(z[k] - (z[k] + g).max(0.));
+        face(
+            "VscE",
+            k,
+            true,
+            st.limits.modulation_ceiling,
+            g,
+            [v * r + zz * ip, v * x + zz * iq, ed],
+            a.e_max_pu.powi(2),
+        );
+    }
+    if let (Some(k), Some(a)) = (layout.idx_dc, dc) {
+        let (lo, hi) = (a.p_dc_min_pu, a.p_dc_max_pu);
+        let d = 2. * c.r_total_loss();
+        let power = st.p_dc_in_pu;
+        errors.push(power - (power + z[k]).clamp(lo, hi));
+        for (upper, bound, active, opposite) in [
+            (true, hi, st.limits.dc_power_max, st.limits.dc_power_min),
+            (false, lo, st.limits.dc_power_min, st.limits.dc_power_max),
+        ] {
+            if lo < hi && bound.is_finite() && !opposite {
+                face(
+                    "VscDC",
+                    k,
+                    upper,
+                    active,
+                    power - bound,
+                    [v + d * ip, d * iq, ip],
+                    bound.abs(),
+                );
+            }
+        }
+    }
+    for error in errors {
+        t.audit(error);
+    }
+    if let VscReactiveControl::VoltVar { droop, .. } = ctrl.reactive {
+        for (k, voltage, jump) in droop.hinges() {
+            let above = at > voltage;
+            let sign = if above { -1. } else { 1. };
+            let mut p = t.local_port(
+                entity,
+                bus,
+                "VscVoltVar",
+                k,
+                true,
+                above,
+                sign * (v - voltage),
+                voltage.abs(),
+            );
+            p.normal[1] = sign;
+            p.response = response(1, -jump / v);
+            rows.push((p, [0.; MAX_LOC_DIM]));
+        }
+    }
+    for (p, h) in &mut rows {
+        let dot = |a: &[f64]| h.iter().zip(a).map(|(x, y)| x * y).sum::<f64>();
+        p.event.correction = -dot(&st.ns_d0);
+        p.normal[0] -= dot(&st.ns_z_theta);
+        p.normal[1] -= dot(&st.ns_z_vm);
+        if pcc {
+            p.normal[2] -= dot(&st.ns_z_lam);
+            p.aux_power = -p.response[1];
+        }
+        p.power = [-v * p.response[0], -v * p.response[1]];
+        p.event.direct -= dot(&p.response);
+    }
+    for i in 0..rows.len() {
+        let (p, h) = &rows[i];
+        let mut port = p.clone();
+        for (j, (other, _)) in rows.iter().enumerate() {
+            if i != j {
+                let l = -h
+                    .iter()
+                    .zip(&other.response)
+                    .map(|(x, y)| x * y)
+                    .sum::<f64>();
+                port.event.coupling.push((other.event.id.clone(), l));
+            }
+        }
+        t.local_ports.push(port);
+    }
+}
+
 fn vsc_reset_system(mut q: Query<(&mut VscState, &mut PortStamp)>) {
     for (mut st, mut stamp) in &mut q {
         let custom_slot = st.custom_slot;
@@ -976,11 +1166,17 @@ fn vsc_reset_system(mut q: Query<(&mut VscState, &mut PortStamp)>) {
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn vsc_eval_system(
     condense_mode: Res<VscCondenseMode>,
+    cfg: Option<Res<super::QlimControlConfig>>,
+    grid: Option<Res<HostGrid>>,
+    native: Option<Res<super::super::global_native::NativeGlobalWorkspace>>,
     mut host_state: ResMut<HostState>,
+    mut events: Option<ResMut<EventTable>>,
     mut q: Query<(
+        Entity,
+        Option<&PermIdx>,
         &PowerPort,
         &VscConverter,
         &VscControl,
@@ -990,14 +1186,28 @@ fn vsc_eval_system(
         &mut PortStamp,
     )>,
 ) {
-    let freeze = host_state.mode != SolveMode::Newton;
+    let is_native = native.is_some();
+    let cfg = cfg.as_deref().copied().unwrap_or_default();
+    let freeze = cfg.purpose.is_frozen_branch();
     let mut extra_mis = host_state.extra_mismatch;
 
-    for (port, conv, ctrl, valve, dc_env, mut st, mut stamp) in &mut q {
+    for (entity, perm, port, conv, ctrl, valve, dc_env, mut st, mut stamp) in &mut q {
         st.border_handle = None;
         if !conv.in_service || port.bus >= host_state.v_m.len() {
             *stamp = PortStamp::ZERO;
             continue;
+        }
+        let native_aux_slot = if is_native
+            && let (Some(g), Some(p)) = (grid.as_deref(), perm)
+            && g.is_aux_perm(p.0)
+        {
+            let a = p.0 - g.n_host;
+            (a < host_state.z.len()).then_some(a)
+        } else {
+            None
+        };
+        if let Some(a) = native_aux_slot {
+            st.lambda_q = host_state.z[a];
         }
 
         let theta_s = host_state.v_a[port.bus];
@@ -1010,7 +1220,25 @@ fn vsc_eval_system(
         }
 
         let mut z = [st.i_p_pu, st.i_q_pu, st.mu[0], st.mu[1], st.mu[2]];
+        let table = events.as_deref_mut().filter(|t| t.active);
+        let at = table
+            .as_ref()
+            .and_then(|t| t.anchors.get(&entity))
+            .copied()
+            .unwrap_or(vm_s);
+        let frozen = (freeze && table.is_some()).then_some(Frozen {
+            vm: at,
+            flags: st.limits,
+        });
         let effective_reactive = match ctrl.reactive {
+            VscReactiveControl::PccVoltage { .. } if table.is_some() => {
+                // Keep the command coordinate on both faces. The outer row
+                // below eliminates it from the original Q stationarity law.
+                st.pcc_mode = RemoteMode::Regulating;
+                VscReactiveControl::ReactivePower {
+                    q_inj_pu: st.lambda_q,
+                }
+            }
             VscReactiveControl::PccVoltage { v_set_pu } => {
                 let (q_min_eff, q_max_eff) =
                     probe_reactive_capability(conv, ctrl.active, valve, dc_env, theta_s, vm_s, &z);
@@ -1021,15 +1249,17 @@ fn vsc_eval_system(
                         v_set_pu,
                         q_min_eff,
                         q_max_eff,
-                        0.05 / conv.z_norm(),
+                        cfg.gamma(1.0 / conv.z_norm()),
                         st.pcc_mode,
-                        true,
+                        cfg.allows_release(),
                     );
                     st.pcc_mode = new_mode;
                 }
-                match st.pcc_mode {
+                let eff = match st.pcc_mode {
                     RemoteMode::Regulating => {
-                        st.lambda_q = st.lambda_q.clamp(q_min_eff, q_max_eff);
+                        if !freeze {
+                            st.lambda_q = st.lambda_q.clamp(q_min_eff, q_max_eff);
+                        }
                         VscReactiveControl::ReactivePower {
                             q_inj_pu: st.lambda_q,
                         }
@@ -1046,7 +1276,11 @@ fn vsc_eval_system(
                             q_inj_pu: -PROBE_Q_PU,
                         }
                     }
+                };
+                if let Some(a) = native_aux_slot {
+                    host_state.z[a] = st.lambda_q;
                 }
+                eff
             }
             other => other,
         };
@@ -1062,6 +1296,7 @@ fn vsc_eval_system(
             theta_s,
             vm_s,
             &mut z,
+            frozen,
             Some((
                 &mut st_mut.ns_d0,
                 &mut st_mut.ns_z_theta,
@@ -1075,10 +1310,47 @@ fn vsc_eval_system(
         st.u_lambda_port = out.u_lambda;
         st.local_iters = out.iters;
         st.min_pivot = out.min_pivot;
-        st.limits = out.flags;
+        st.limits = out.assembly.flags;
         *stamp = out.stamp;
-
-        if *condense_mode == VscCondenseMode::NewtonSchur {
+        if let VscReactiveControl::PccVoltage { v_set_pu } = ctrl.reactive {
+            st.pcc_phi = vm_s - v_set_pu;
+            st.pcc_row = [0., 1., 0.];
+            if table.is_some() {
+                st.pcc_phi += (st.lambda_q - st.q_ac_inj_pu) / vm_s + st.ns_d0[1];
+                st.pcc_row = [
+                    st.ns_z_theta[1],
+                    1. - st.lambda_q / vm_s.powi(2) - conv.b_filter_pu + st.ns_z_vm[1],
+                    vm_s.recip() + st.ns_z_lam[1],
+                ];
+            }
+        }
+        if out.min_pivot == 0. {
+            host_state.last_error = Some("Singular VSC local KKT factor".into());
+            return;
+        }
+        if let Some(t) = table {
+            t.anchor(entity, vm_s, freeze);
+            let layout = LocalLayout::build(valve, dc_env);
+            let asm = &out.assembly;
+            publish_kkt(
+                t,
+                entity,
+                port.bus,
+                conv,
+                ctrl,
+                valve,
+                dc_env,
+                layout,
+                vm_s,
+                frozen.map_or(vm_s, |f| f.vm),
+                &st,
+                &z,
+                asm,
+            );
+        }
+        if *condense_mode == VscCondenseMode::NewtonSchur
+            || events.as_ref().is_some_and(|t| t.active)
+        {
             extra_mis = extra_mis.max(out.res_norm);
         }
     }
@@ -1100,7 +1372,7 @@ fn vsc_emit_pcc_border_system(
         if !conv.in_service {
             continue;
         }
-        let VscReactiveControl::PccVoltage { v_set_pu } = ctrl.reactive else {
+        let VscReactiveControl::PccVoltage { .. } = ctrl.reactive else {
             continue;
         };
         if st.pcc_mode != RemoteMode::Regulating || port.bus >= npq {
@@ -1117,8 +1389,10 @@ fn vsc_emit_pcc_border_system(
             bp.u_col.push((bus, st.u_lambda_port[0]));
         }
         bp.u_col.push((n_active + bus, st.u_lambda_port[1]));
-        bp.w_row.push((n_active + bus, 1.0));
-        bp.phi = state.v_m[bus] - v_set_pu;
+        bp.w_row.push((bus, st.pcc_row[0]));
+        bp.w_row.push((n_active + bus, st.pcc_row[1]));
+        bp.c_row.push((h.0, st.pcc_row[2]));
+        bp.phi = st.pcc_phi;
         st.border_handle = Some(h);
         state.extra_mismatch = state.extra_mismatch.max(bp.phi.abs());
     }
@@ -1129,7 +1403,9 @@ fn vsc_post_update_system(
     grid: Res<HostGrid>,
     border: Res<BorderTable>,
     state: Res<HostState>,
+    events: Option<Res<EventTable>>,
     mut q: Query<(
+        Entity,
         Option<&PermIdx>,
         &PowerPort,
         &VscConverter,
@@ -1137,12 +1413,13 @@ fn vsc_post_update_system(
         &mut VscState,
     )>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
+    let is_tangent = state.mode == SolveMode::Tangent;
     let damp = state.damping;
 
-    for (perm_idx, port, conv, ctrl, mut st) in &mut q {
+    for (entity, perm_idx, port, conv, ctrl, mut st) in &mut q {
         if !conv.in_service {
             continue;
         }
@@ -1164,10 +1441,20 @@ fn vsc_post_update_system(
             let (dva_s, dvm_s) = host_bus_increment(&grid, &border, &state, port.bus);
             let mut z = [st.i_p_pu, st.i_q_pu, st.mu[0], st.mu[1], st.mu[2]];
             for (r, zr) in z.iter_mut().enumerate().take(st.ns_dim) {
-                let dz = -(st.ns_d0[r]
+                let d0 = if is_tangent { 0.0 } else { st.ns_d0[r] };
+                let mut dz = -(d0
                     + st.ns_z_theta[r] * dva_s
                     + st.ns_z_vm[r] * dvm_s
                     + st.ns_z_lam[r] * d_lam);
+                if is_tangent && let Some(t) = events.as_deref() {
+                    for (id, u) in &t.recovery {
+                        if id.entity == entity
+                            && let Some(p) = t.local_ports.iter().find(|p| p.event.id == *id)
+                        {
+                            dz += p.response[r] * u[0];
+                        }
+                    }
+                }
                 *zr += damp * dz;
             }
             let theta_new = state.v_a[port.bus] + damp * dva_s;
@@ -1242,7 +1529,11 @@ fn vsc_reserve_pcc_borders_system(
             && port.bus < npq
         {
             let bus = port.bus;
-            let id = reg.push(vec![bus, n_active + bus], vec![n_active + bus], Vec::new());
+            let id = reg.push(
+                vec![bus, n_active + bus],
+                vec![bus, n_active + bus],
+                Vec::new(),
+            );
             st.custom_slot = Some(id);
         } else {
             st.custom_slot = None;
@@ -1253,6 +1544,7 @@ fn vsc_reserve_pcc_borders_system(
 impl Plugin for VscPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(self.condense_mode);
+        register_checkpoint_component::<VscState>(app);
         app.add_systems(SolverReset, vsc_reset_system);
         app.add_systems(
             SolverValidate,

@@ -23,6 +23,7 @@ pub struct SlackControlPlugin;
 
 impl Plugin for SlackControlPlugin {
     fn build(&self, app: &mut App) {
+        crate::kron_ecs::nonsmooth_cpf::events::slack_events(app);
         if !app.is_plugin_added::<ConstraintSchedulePlugin>() {
             app.add_plugins(ConstraintSchedulePlugin);
         }
@@ -33,6 +34,10 @@ impl Plugin for SlackControlPlugin {
             app.add_plugins(ConstraintValidationPlugin);
         }
         app.add_systems(SolverReset, slack_control_reset_system);
+        register_checkpoint_component::<CoordValue>(app);
+        register_checkpoint_component::<LocalPReaction>(app);
+        register_checkpoint_component::<LocalQReaction>(app);
+        register_checkpoint_component::<DynamicAugmentedBus>(app);
         app.add_systems(
             SolverCompile,
             reserve_slack_and_coord_borders_system
@@ -52,9 +57,7 @@ impl Plugin for SlackControlPlugin {
         );
         app.add_systems(
             SolverPost,
-            slack_post_update_system
-                .in_set(PostSet::ApplyUpdates)
-                .run_if(not(is_native_global)),
+            slack_post_update_system.in_set(PostSet::ApplyUpdates),
         );
     }
 }
@@ -65,14 +68,18 @@ fn slack_control_reset_system(
     mut q_cv: Query<&mut CoordValue>,
 ) {
     for mut r in &mut q_lp {
+        r.branch = Default::default();
         r.value = 0.0;
         r.border_handle = None;
     }
     for mut r in &mut q_lq {
+        r.branch = Default::default();
         r.value = 0.0;
         r.border_handle = None;
     }
     for mut c in &mut q_cv {
+        c.branch_rho = None;
+        c.branch = Default::default();
         c.value = 0.0;
         c.border_handle = None;
     }
@@ -178,6 +185,9 @@ fn reserve_slack_and_coord_borders_system(
 #[allow(clippy::too_many_arguments)]
 fn slack_pre_inject_system(
     grid: Res<HostGrid>,
+    cfg: Res<QlimControlConfig>,
+    cpf: Option<Res<super::super::cpf_adapter::CpfBorderState>>,
+    inbound: Option<Res<super::super::subdomain::SubdomainInboundFrame>>,
     state: Res<HostState>,
     mut ports: ResMut<PortStampTable>,
     q_lp: Query<
@@ -193,14 +203,21 @@ fn slack_pre_inject_system(
 ) {
     let n_active = grid.n_active();
     let npq = grid.npq;
-    let iter = state.iter;
+    let cpf_active = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, super::super::cpf_adapter::CpfPortMode::FixedLoading))
+        || inbound.as_ref().is_some_and(|ib| ib.track_dalpha);
+    let active_pass = state.iter >= 1 || cfg.purpose.is_frozen_branch() || cpf_active;
 
     for (perm, act, react) in &q_lp {
         if perm.0 >= n_active {
             continue;
         }
-        let enforce = act.enforce_limits && iter >= 1;
-        let p_inj = if enforce {
+        let enforce = act.enforce_limits && active_pass;
+        let p_inj = if cfg.purpose.is_frozen_branch() {
+            let (reg, lim) = react.branch.limit(act.min_pu, act.max_pu);
+            if reg { act.base_pu + react.value } else { lim }
+        } else if enforce {
             (act.base_pu + react.value).clamp(act.min_pu, act.max_pu)
         } else {
             act.base_pu + react.value
@@ -216,8 +233,11 @@ fn slack_pre_inject_system(
         if perm.0 >= npq {
             continue;
         }
-        let enforce = act.enforce_limits && iter >= 1;
-        let q_inj = if enforce {
+        let enforce = act.enforce_limits && active_pass;
+        let q_inj = if cfg.purpose.is_frozen_branch() {
+            let (reg, lim) = react.branch.limit(act.min_pu, act.max_pu);
+            if reg { act.base_pu + react.value } else { lim }
+        } else if enforce {
             (act.base_pu + react.value).clamp(act.min_pu, act.max_pu)
         } else {
             act.base_pu + react.value
@@ -230,17 +250,12 @@ fn slack_pre_inject_system(
     }
 
     for (ds, val) in &q_ds {
-        let enforce = ds.enforce_limits && iter >= 1;
+        let enforce = ds.enforce_limits && active_pass;
         for m in &ds.members {
             if m.perm >= n_active {
                 continue;
             }
-            let raw = m.base_pu + m.weight * val.value;
-            let p_inj = if enforce {
-                raw.clamp(m.min_pu, m.max_pu)
-            } else {
-                raw
-            };
+            let (p_inj, _) = val.member(m, val.value, enforce, cfg.purpose.is_frozen_branch());
             ports.accumulate(PortStampEntry {
                 host_perm_s: m.perm,
                 s_port: Complex64::new(-p_inj, 0.0),
@@ -250,17 +265,12 @@ fn slack_pre_inject_system(
     }
 
     for (rvc, val) in &q_rvc {
-        let enforce = rvc.enforce_limits && iter >= 1;
+        let enforce = rvc.enforce_limits && active_pass;
         for m in &rvc.members {
             if m.perm >= npq {
                 continue;
             }
-            let raw = m.base_pu + m.weight * val.value;
-            let q_inj = if enforce {
-                raw.clamp(m.min_pu, m.max_pu)
-            } else {
-                raw
-            };
+            let (q_inj, _) = val.member(m, val.value, enforce, cfg.purpose.is_frozen_branch());
             ports.accumulate(PortStampEntry {
                 host_perm_s: m.perm,
                 s_port: Complex64::new(0.0, -q_inj),
@@ -275,6 +285,8 @@ fn slack_pre_inject_system(
 fn slack_emit_borders_system(
     grid: Res<HostGrid>,
     cfg: Res<QlimControlConfig>,
+    cpf: Option<Res<super::super::cpf_adapter::CpfBorderState>>,
+    inbound: Option<Res<super::super::subdomain::SubdomainInboundFrame>>,
     ports: Res<PortStampTable>,
     buses: Res<HostBusEntities>,
     mut border: ResMut<BorderTable>,
@@ -300,9 +312,17 @@ fn slack_emit_borders_system(
     mut q_ds: Query<(&DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
 ) {
+    if state.last_error.is_some() {
+        return;
+    }
     let n_active = grid.n_active();
     let npq = grid.npq;
     let iter = state.iter;
+    let cpf_active = cpf
+        .as_ref()
+        .is_some_and(|c| !matches!(c.mode, super::super::cpf_adapter::CpfPortMode::FixedLoading))
+        || inbound.as_ref().is_some_and(|ib| ib.track_dalpha);
+    let active_pass = iter >= 1 || cfg.purpose.is_frozen_branch() || cpf_active;
     let alpha_load = state.loading_alpha;
     let mut extra = 0.0_f64;
 
@@ -317,7 +337,10 @@ fn slack_emit_borders_system(
             react.border_handle = None;
             let p_gen = state.s_calc_total[p].re - grid.effective_s_inj(p, alpha_load).re;
             react.value = p_gen - act.base_pu;
-            if act.enforce_limits && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7) {
+            if cfg.purpose.allows_reclassify()
+                && act.enforce_limits
+                && (p_gen > act.max_pu + 1e-7 || p_gen < act.min_pu - 1e-7)
+            {
                 if iter >= 2 {
                     state.last_error = Some(format!(
                         "ActivePowerExhausted: sole bounded Slack on island {} exceeded P_lim ({p_gen:.4} not in [{:.4}, {:.4}])",
@@ -329,13 +352,14 @@ fn slack_emit_borders_system(
             }
             continue;
         }
-        if act.enforce_limits && iter == 0 {
+        if act.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = act.enforce_limits && iter >= 1;
+        let enforce = act.enforce_limits && active_pass;
         let m = react.value;
-        let gamma = (cfg.gamma_scale * diag_abs_b(&grid, p)).max(1.0);
-        let (regulating, m_lim) = eval_box_mcp_stateless(
+        let gamma = cfg.gamma(diag_abs_b(&grid, p));
+        let (regulating, m_lim) = cfg.select_box(
+            &mut react.branch,
             m,
             state.v_a[p],
             pin.target_va_rad,
@@ -372,13 +396,14 @@ fn slack_emit_borders_system(
             react.value = q_gen - act.base_pu;
             continue;
         }
-        if act.enforce_limits && iter == 0 {
+        if act.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = act.enforce_limits && iter >= 1;
+        let enforce = act.enforce_limits && active_pass;
         let m = react.value;
-        let gamma = (cfg.gamma_scale * diag_abs_b(&grid, p)).max(1.0);
-        let (regulating, m_lim) = eval_box_mcp_stateless(
+        let gamma = cfg.gamma(diag_abs_b(&grid, p));
+        let (regulating, m_lim) = cfg.select_box(
+            &mut react.branch,
             m,
             state.v_m[p],
             pin.target_vm_pu,
@@ -405,11 +430,14 @@ fn slack_emit_borders_system(
     // 3. External Augmented Node: DistributedSlack (On-Demand Schur)
     for (ds, mut val) in &mut q_ds {
         let r = ds.sensor_perm;
-        if ds.enforce_limits && iter == 0 {
+        if ds.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = ds.enforce_limits && iter >= 1;
+        let enforce = ds.enforce_limits && active_pass;
         let rho = val.value;
+        if cfg.purpose.allows_reclassify() {
+            val.branch_rho = enforce.then_some(rho);
+        }
 
         let handle = border.alloc_custom_port(val.custom_slot.unwrap_or(0));
         val.border_handle = Some(handle);
@@ -420,16 +448,7 @@ fn slack_emit_borders_system(
         let mut u_entries: Vec<(usize, f64)> = Vec::with_capacity(ds.members.len());
 
         for m in &ds.members {
-            let raw = m.base_pu + m.weight * rho;
-            let (p_val, clamped) = if !enforce {
-                (raw, false)
-            } else if raw > m.max_pu {
-                (m.max_pu, true)
-            } else if raw < m.min_pu {
-                (m.min_pu, true)
-            } else {
-                (raw, false)
-            };
+            let (p_val, clamped) = val.member(m, rho, enforce, cfg.purpose.is_frozen_branch());
             if m.perm == r {
                 p_act_r += p_val;
                 if !clamped {
@@ -450,8 +469,12 @@ fn slack_emit_borders_system(
             return;
         }
 
+        let (df_r0, db_r0) = ports
+            .get_by_host(r)
+            .map_or((0.0, 0.0), |e| (e.df[0], e.db[0]));
         let p_fixed_r = grid.effective_s_inj(r, alpha_load).re;
-        let phi_r = state.s_calc_total[r].re - p_fixed_r - p_act_r;
+        let phi_r = state.s_calc_total[r].re - p_fixed_r - p_act_r + df_r0;
+        let b_u_r = -grid.s_dir_pu[r].re + db_r0;
 
         let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
         port.u_col.extend(u_entries);
@@ -497,18 +520,23 @@ fn slack_emit_borders_system(
         if r_unsat_weight != 0.0 {
             port.c_row.push((handle.0, -r_unsat_weight));
         }
+        port.active_balance = Some(r);
         port.phi = phi_r;
+        port.b_u = b_u_r;
         extra = extra.max(phi_r.abs());
     }
 
     // 4. External Augmented Node: CoordinatedRvc (On-Demand Schur)
     for (rvc, mut val) in &mut q_rvc {
         let t = rvc.sensor_perm;
-        if rvc.enforce_limits && iter == 0 {
+        if rvc.enforce_limits && !active_pass {
             state.force_continue = true;
         }
-        let enforce = rvc.enforce_limits && iter >= 1;
+        let enforce = rvc.enforce_limits && active_pass;
         let rho_q = val.value;
+        if cfg.purpose.allows_reclassify() {
+            val.branch_rho = enforce.then_some(rho_q);
+        }
 
         let mut m_min = f64::INFINITY;
         let mut m_max = f64::NEG_INFINITY;
@@ -517,8 +545,7 @@ fn slack_emit_borders_system(
         for m in &rvc.members {
             m_min = m_min.min((m.min_pu - m.base_pu) / m.weight);
             m_max = m_max.max((m.max_pu - m.base_pu) / m.weight);
-            let raw = m.base_pu + m.weight * rho_q;
-            let clamped = enforce && (raw > m.max_pu || raw < m.min_pu);
+            let (_, clamped) = val.member(m, rho_q, enforce, cfg.purpose.is_frozen_branch());
             if !clamped {
                 any_unsat = true;
                 if m.perm < npq {
@@ -526,8 +553,9 @@ fn slack_emit_borders_system(
                 }
             }
         }
-        let gamma = (cfg.gamma_scale * diag_abs_b(&grid, t)).max(1.0);
-        let (regulating, m_lim) = eval_box_mcp_stateless(
+        let gamma = cfg.gamma(diag_abs_b(&grid, t));
+        let (regulating, m_lim) = cfg.select_box(
+            &mut val.branch,
             rho_q,
             state.v_m[t],
             rvc.target_vm_pu,
@@ -541,7 +569,7 @@ fn slack_emit_borders_system(
         val.border_handle = Some(handle);
 
         let (port, perm_to_vm) = border.port_mut_with_vm_map(handle);
-        if regulating && any_unsat {
+        if regulating && (any_unsat || cfg.purpose.is_frozen_branch()) {
             port.u_col.extend(u_entries);
             if t < npq {
                 port.w_row.push((n_active + t, 1.0));
@@ -560,12 +588,13 @@ fn slack_emit_borders_system(
 }
 
 fn slack_post_update_system(
+    grid: Res<HostGrid>,
     state: Res<HostState>,
     mut q_lp: Query<&mut LocalPReaction>,
     mut q_lq: Query<&mut LocalQReaction>,
-    mut q_cv: Query<&mut CoordValue>,
+    mut q_cv: Query<(Option<&PermIdx>, &mut CoordValue)>,
 ) {
-    if state.mode != SolveMode::Newton || state.last_error.is_some() {
+    if !state.is_step_apply_mode() {
         return;
     }
     let damp = state.damping;
@@ -579,9 +608,14 @@ fn slack_post_update_system(
             r.value += damp * state.du[h.0];
         }
     }
-    for mut c in &mut q_cv {
+    for (perm_idx, mut c) in &mut q_cv {
         if let Some(h) = c.border_handle {
             c.value += damp * state.du[h.0];
+        } else if let Some(p) = perm_idx
+            && grid.is_aux_perm(p.0)
+            && state.dz.len() == grid.n_aux
+        {
+            c.value += damp * state.dz[p.0 - grid.n_host];
         }
     }
 }
@@ -794,6 +828,7 @@ impl<S: crate::basic::solver::Solve + Default + Send + Sync + 'static> KronHost<
 // Pure Math Helpers (shared `pub(crate)` with `global_native` and `gates`)
 // ============================================================================
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn eval_box_mcp_stateless(
     m: f64,
@@ -807,24 +842,9 @@ pub(crate) fn eval_box_mcp_stateless(
     if !enforce_limits || (!m_min.is_finite() && !m_max.is_finite()) {
         return (true, 0.0);
     }
-    let b = gamma * (x - x_set);
-    let a = if m_max.is_finite() {
-        m - m_max
-    } else {
-        f64::NEG_INFINITY
-    };
-    let c = if m_min.is_finite() {
-        m - m_min
-    } else {
-        f64::INFINITY
-    };
-    if b <= a {
-        (false, m_max)
-    } else if b >= c {
-        (false, m_min)
-    } else {
-        (true, 0.0)
-    }
+    crate::qlim::kernels::evaluate_box_mcp(m, x, x_set, m_min, m_max, gamma)
+        .branch
+        .limit(m_min, m_max)
 }
 
 #[inline]

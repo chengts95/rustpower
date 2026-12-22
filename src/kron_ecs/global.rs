@@ -117,7 +117,7 @@ pub struct GlobalAssemblyWorkspace {
     c_maps: FlatSlotMap,
     diag_maps: Vec<usize>,
     border_positions: Vec<usize>,
-    active_to_fixed: Vec<usize>,
+    pub(super) active_to_fixed: Vec<usize>,
     fixed_active: Vec<bool>,
     rhs: Vec<f64>,
 }
@@ -583,6 +583,23 @@ impl<S: Solve + Default + Send + Sync + 'static> Plugin for GlobalAugmentedMatri
         );
         app.insert_resource(GlobalAssemblyWorkspace::default());
         app.insert_resource(NativeGlobalWorkspace::default());
+        #[derive(Resource, Default)]
+        struct NativeGlobalDalphaCkpt(f64);
+        app.insert_resource(NativeGlobalDalphaCkpt::default());
+        app.add_systems(
+            SolverSaveCheckpoint,
+            (|nat: Res<NativeGlobalWorkspace>, mut ck: ResMut<NativeGlobalDalphaCkpt>| {
+                ck.0 = nat.last_d_alpha;
+            })
+            .run_if(is_native_global),
+        );
+        app.add_systems(
+            SolverRollback,
+            (|ck: Res<NativeGlobalDalphaCkpt>, mut nat: ResMut<NativeGlobalWorkspace>| {
+                nat.last_d_alpha = ck.0;
+            })
+            .run_if(is_native_global),
+        );
         app.add_systems(
             SolverCompile,
             native_global_compile_system::<S>

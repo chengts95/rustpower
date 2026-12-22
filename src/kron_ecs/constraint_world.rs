@@ -1130,6 +1130,12 @@ fn compile_constraint_world_system<S: Solve + Default + Send + Sync + 'static>(w
         }
     }
     let n_dyn = perm_to_orig.len() - (n_active + n_static_slack);
+    {
+        let mut q = world.query_filtered::<Entity, With<super::flat_interchange::FlatControl>>();
+        let mut ents: Vec<_> = q.iter(world).collect();
+        ents.sort_unstable();
+        aux_entities.extend(ents);
+    }
     let n_aux = aux_entities.len();
     let any_gfm = island_has_gfm_vsc.iter().any(|&g| g);
     let any_external_angle_ref = world.get_resource::<DofOwnershipTable>().is_some_and(|d| {

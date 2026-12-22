@@ -106,21 +106,9 @@ pub(crate) fn classify_local_box_mcp(
     prev_mode: LocalPvMode,
     allow_release: bool,
 ) -> LocalPvMode {
-    let a = q_gen - q_max_pu;
-    let b = gamma * (v_mag - v_set_pu);
-    let c = q_gen - q_min_pu;
-    let candidate = if b <= a {
-        LocalPvMode::QMax
-    } else if b >= c {
-        LocalPvMode::QMin
-    } else {
-        LocalPvMode::Pv
-    };
-    if !allow_release && prev_mode != LocalPvMode::Pv && candidate == LocalPvMode::Pv {
-        prev_mode
-    } else {
-        candidate
-    }
+    crate::qlim::kernels::evaluate_box_mcp(q_gen, v_mag, v_set_pu, q_min_pu, q_max_pu, gamma)
+        .branch
+        .local(prev_mode, allow_release)
 }
 
 /// Semismooth Box-MCP classifier for a scalar remote/POI voltage controller (`lambda in [min, max]`).
@@ -140,27 +128,39 @@ pub(crate) fn classify_scalar_rvc(
     if lambda_min >= lambda_max {
         return (RemoteMode::AtMax, lam - lambda_max);
     }
-    let a = lam - lambda_max;
-    let b = gamma * (v_mag - v_set_pu);
-    let c = lam - lambda_min;
-    let (candidate, res) = if b <= a {
-        (RemoteMode::AtMax, a)
-    } else if b >= c {
-        (RemoteMode::AtMin, c)
-    } else {
-        (RemoteMode::Regulating, b)
+    use crate::qlim::kernels::{BoxBranch, evaluate_box_mcp};
+    let ev = evaluate_box_mcp(lam, v_mag, v_set_pu, lambda_min, lambda_max, gamma);
+    let mode = match ev.branch {
+        BoxBranch::Lower => RemoteMode::AtMin,
+        BoxBranch::Upper => RemoteMode::AtMax,
+        BoxBranch::Interior if !allow_release => {
+            return remote_branch(
+                prev_mode, lam, v_mag, v_set_pu, lambda_min, lambda_max, gamma,
+            );
+        }
+        BoxBranch::Interior => RemoteMode::Regulating,
     };
-    if !allow_release && prev_mode != RemoteMode::Regulating && candidate == RemoteMode::Regulating
-    {
-        let pinned_res = match prev_mode {
-            RemoteMode::AtMax => a,
-            RemoteMode::AtMin => c,
-            RemoteMode::Regulating => b,
-        };
-        (prev_mode, pinned_res)
-    } else {
-        (candidate, res)
-    }
+    (mode, ev.phi)
+}
+
+/// Residual on a prescribed smooth extension, even across a switching surface.
+pub(crate) fn remote_branch(
+    mode: RemoteMode,
+    m: f64,
+    x: f64,
+    target: f64,
+    lo: f64,
+    hi: f64,
+    gamma: f64,
+) -> (RemoteMode, f64) {
+    (
+        mode,
+        match mode {
+            RemoteMode::Regulating => gamma * (x - target),
+            RemoteMode::AtMin => m - lo,
+            RemoteMode::AtMax => m - hi,
+        },
+    )
 }
 
 /// Guard a bus voltage magnitude step `vm + damp * dvm >= min_vm` (with optional max step magnitude).

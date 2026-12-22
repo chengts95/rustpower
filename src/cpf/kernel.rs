@@ -25,13 +25,14 @@ pub enum BifurcationType {
 }
 
 /// Canonical fixed-dimension physical coordinates invariant under host partition changes
-/// (e.g., adaptive PV->PQ promotion or block augmentation).
+/// (e.g., adaptive PV->PQ promotion, Schur vs. NativeGlobal permutation, or leaf condensation).
 ///
 /// Layout:
-/// - `va`: bus voltage angles in base active order (`0..n_active_base`)
-/// - `vm`: bus voltage magnitudes in base active order (`0..n_active_base`; unregulated
-///   PV buses have `tangent.vm[i] == 0.0`, so their dot-product contribution vanishes)
-/// - `aux`: optional plugin scalar variables (e.g., RVC participation factors `lambda_m`)
+/// - `va`: bus voltage angles in canonical bus order (`0..n_orig_buses` in `KronCpfKernel`,
+///   or `0..n_active_base` in `StandardCpfKernel`; pinned angle DOFs have `tangent.va[i] == 0.0`)
+/// - `vm`: bus voltage magnitudes in canonical bus order (pinned voltage-magnitude DOFs have
+///   `tangent.vm[i] == 0.0`, so their dot-product contribution vanishes)
+/// - `aux`: optional plugin scalar variables (e.g., legacy RVC participation factors `lambda_m`)
 /// - `lambda`: continuation loading multiplier `lambda_cpf`
 #[derive(Clone, Debug)]
 pub struct ContinuationCoords {

@@ -12,14 +12,19 @@
 pub mod constraint_world;
 pub mod contract;
 pub mod cpf_adapter;
+pub mod nonsmooth_cpf;
+pub use nonsmooth_cpf::*;
 pub mod dc_init;
 pub mod extract;
+mod flat_interchange;
 pub mod global;
 pub mod global_native;
 pub mod host;
 pub mod kernel;
 pub mod math;
 pub mod plugins;
+mod spectral;
+pub use spectral::SpectralDiagnostics;
 pub mod study;
 pub mod subdomain;
 #[cfg(feature = "archive")]

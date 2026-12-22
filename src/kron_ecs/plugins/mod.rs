@@ -32,17 +32,42 @@ use bevy_ecs::prelude::*;
 use num_complex::Complex64;
 
 use crate::qlim::{
-    kernels::{LocalPvMode, RemoteMode},
+    kernels::{BoxBranch, LocalPvMode, RemoteMode, evaluate_box_mcp},
     model::{BusQStatus, RemoteGroupResult, RemoteGroupStatus},
 };
 
 use super::{
     contract::{
         BorderTable, HostGrid, HostState, PortStampEntry, PortStampTable, PostSet, PreSet,
-        SolveMode, SolverPost, SolverPre, SolverReset,
+        SolveMode, SolverPost, SolverPre, SolverReset, SolverRollback, SolverSaveCheckpoint,
     },
     math::tighten_vm_damping,
 };
+
+/// Probes, event location and directional solves use the branch supplied by the caller.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EvaluationPurpose {
+    #[default]
+    BaseSolve,
+    FrozenTangent,
+    EventScreen,
+    LocateEvent,
+    Directional,
+    FreeCorrector,
+    Commit,
+}
+
+impl EvaluationPurpose {
+    pub fn allows_reclassify(self) -> bool {
+        matches!(self, Self::BaseSolve | Self::FreeCorrector | Self::Commit)
+    }
+    pub fn allows_release(self) -> bool {
+        self.allows_reclassify()
+    }
+    pub fn is_frozen_branch(self) -> bool {
+        !self.allows_reclassify()
+    }
+}
 
 /// Shared Box-MCP & Q-limit control configuration (explicitly reset via `SolverReset`, zero `Changed<T>`).
 #[derive(Resource, Clone, Copy, Debug)]
@@ -52,27 +77,85 @@ pub struct QlimControlConfig {
     pub enable_local_qlim: bool,
     pub allow_pv_release: bool,
     pub qlim_active: bool,
-    /// When `true` (CPF tangent evaluation / LIB corner probing), freeze the Box-MCP active set.
-    pub freeze_active_set: bool,
+    pub purpose: EvaluationPurpose,
 }
 
 impl Default for QlimControlConfig {
     fn default() -> Self {
         Self {
-            gamma_scale: 0.05,
+            gamma_scale: 1.0,
             qlim_activation_tol: 1e-4,
             enable_local_qlim: true,
             allow_pv_release: true,
             qlim_active: false,
-            freeze_active_set: false,
+            purpose: EvaluationPurpose::BaseSolve,
         }
     }
 }
 
 impl QlimControlConfig {
+    pub fn allows_release(&self) -> bool {
+        self.allow_pv_release && self.purpose.allows_release()
+    }
+
+    /// v1 scaling: floor the natural susceptance before applying gamma_scale.
+    pub fn gamma(&self, b: f64) -> f64 {
+        self.gamma_scale * b.abs().max(1.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn remote(
+        &self,
+        m: f64,
+        x: f64,
+        target: f64,
+        lo: f64,
+        hi: f64,
+        gamma: f64,
+        mode: RemoteMode,
+    ) -> (RemoteMode, f64) {
+        if self.purpose.is_frozen_branch() {
+            super::math::remote_branch(mode, m, x, target, lo, hi, gamma)
+        } else {
+            super::math::classify_scalar_rvc(
+                m,
+                x,
+                target,
+                lo,
+                hi,
+                gamma,
+                mode,
+                self.allows_release(),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn select_box(
+        &self,
+        branch: &mut BoxBranch,
+        m: f64,
+        x: f64,
+        target: f64,
+        lo: f64,
+        hi: f64,
+        gamma: f64,
+        enforce: bool,
+    ) -> (bool, f64) {
+        if self.purpose.allows_reclassify() {
+            let next = evaluate_box_mcp(m, x, target, lo, hi, gamma).branch;
+            if !enforce {
+                *branch = BoxBranch::Interior;
+            } else if next != BoxBranch::Interior || self.allows_release() {
+                *branch = next;
+            }
+        }
+        branch.limit(lo, hi)
+    }
+
     pub fn reset_for_solve(&mut self) {
         self.qlim_active = false;
-        self.freeze_active_set = false;
+        self.purpose = EvaluationPurpose::BaseSolve;
     }
 }
 
@@ -112,6 +195,24 @@ impl Plugin for ConstraintSchedulePlugin {
     fn build(&self, app: &mut App) {
         if !app.world().contains_resource::<QlimControlConfig>() {
             app.insert_resource(QlimControlConfig::default());
+        }
+        #[derive(Resource, Default)]
+        struct QlimActiveCkpt(bool);
+        if !app.world().contains_resource::<QlimActiveCkpt>() {
+            app.insert_resource(QlimActiveCkpt::default());
+            app.add_systems(
+                SolverSaveCheckpoint,
+                |cfg: Res<QlimControlConfig>, mut ck: ResMut<QlimActiveCkpt>| {
+                    ck.0 = cfg.qlim_active;
+                },
+            );
+            app.add_systems(
+                SolverRollback,
+                |ck: Res<QlimActiveCkpt>, mut cfg: ResMut<QlimControlConfig>| {
+                    cfg.qlim_active = ck.0;
+                    cfg.purpose = EvaluationPurpose::BaseSolve;
+                },
+            );
         }
         app.add_systems(SolverReset, |mut cfg: ResMut<QlimControlConfig>| {
             cfg.reset_for_solve();
@@ -175,7 +276,7 @@ fn refresh_total_power_and_qlim_latch(
         state.s_calc_total[e.host_perm_s] += e.s_port;
     }
 
-    if !cfg.enable_local_qlim || cfg.qlim_active {
+    if !cfg.enable_local_qlim || cfg.qlim_active || cfg.purpose.is_frozen_branch() {
         return;
     }
 
