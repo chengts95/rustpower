@@ -728,7 +728,7 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
                 cmd.v_set_pu,
                 cmd.lambda_min,
                 cmd.lambda_max,
-                gamma_scale * cmd.b_scale,
+                (gamma_scale * cmd.b_scale).max(1.0),
                 cmd.mode,
                 true,
             );
@@ -1207,7 +1207,7 @@ impl<S: Solve + Default + Send + Sync + 'static> VirtualPowerPlantMesh<S> {
             }
             let t_bus = cmd.parent_target_perm_bus;
             let v_t = parent_state.v_m[t_bus];
-            let gamma = gamma_scale * cmd.b_scale;
+            let gamma = (gamma_scale * cmd.b_scale).max(1.0);
             let (mode, res) = classify_scalar_rvc(
                 cmd.lambda,
                 v_t,

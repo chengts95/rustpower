@@ -140,7 +140,7 @@ pub fn condense_terminal_unit(
             spec.v_set_pu,
             spec.q_min_pu,
             spec.q_max_pu,
-            gamma_scale * spec.b_scale,
+            (gamma_scale * spec.b_scale).max(1.0),
             st.mode,
             allow_release,
         );

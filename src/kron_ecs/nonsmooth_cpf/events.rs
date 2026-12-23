@@ -750,7 +750,7 @@ fn remote(
             .zip(remote_slopes(r, st.lambda))
             .map(|(m, v)| (g.n_active() + m.perm_bus, -v))
             .collect();
-        a.explicit(&mut t, j, vm(&g, &b, i), cfg.gamma_scale * r.b_scale, &u);
+        a.explicit(&mut t, j, vm(&g, &b, i), cfg.gamma(r.b_scale), &u);
         for (k, m) in r.members.iter().enumerate() {
             member(
                 &mut t,
@@ -1329,7 +1329,7 @@ fn cross(
             &mut t,
             j,
             vm(&g, &b, c.sensor_perm),
-            cfg.gamma_scale * c.b_scale,
+            cfg.gamma(c.b_scale),
             &vec![],
         );
     }

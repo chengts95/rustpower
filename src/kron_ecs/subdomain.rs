@@ -1197,7 +1197,7 @@ fn classify_and_push_cross_area_system<S: Solve + Default + Send + Sync + 'stati
                 ctrl.target_vm_pu,
                 ctrl.lambda_min,
                 ctrl.lambda_max,
-                cfg.gamma_scale * ctrl.b_scale,
+                cfg.gamma(ctrl.b_scale),
                 st.mode,
             );
             st.mode = mode;
@@ -1260,7 +1260,7 @@ fn emit_cross_area_borders_system<S: Solve + Default + Send + Sync + 'static>(
             continue;
         };
         let condensed = sub.child.world().resource::<SubdomainCondensedFrame>();
-        let gamma = cfg.gamma_scale * ctrl.b_scale;
+        let gamma = cfg.gamma(ctrl.b_scale);
         let v_t = state.v_m[ctrl.sensor_perm];
         let (_, res) = cfg.remote(
             st.lambda,

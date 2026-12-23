@@ -812,7 +812,9 @@ fn frozen_branch_preserves_residual_even_when_no_release_would_switch() {
     let mut cfg = QlimControlConfig::default();
     assert_eq!(cfg.gamma(0.5), 1.);
     cfg.gamma_scale = 0.25;
-    assert_eq!(cfg.gamma(0.5), 0.25);
+    assert_eq!(cfg.gamma(0.5), 1.);
+    assert_eq!(cfg.gamma(2.0), 1.);
+    assert_eq!(cfg.gamma(20.0), 5.);
     cfg.allow_pv_release = false;
     for purpose in [FrozenTangent, EventScreen, LocateEvent, Directional] {
         cfg.purpose = purpose;

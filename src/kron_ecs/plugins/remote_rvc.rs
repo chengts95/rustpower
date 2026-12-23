@@ -159,7 +159,7 @@ fn remote_rvc_emit_border_system(
         }
         let target_perm = spec.group.target_perm_bus;
         let v_t = state.v_m[target_perm];
-        let gamma = cfg.gamma_scale * spec.group.b_scale;
+        let gamma = cfg.gamma(spec.group.b_scale);
         let (mode, res) = cfg.remote(
             st.lambda,
             v_t,

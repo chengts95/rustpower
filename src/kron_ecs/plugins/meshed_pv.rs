@@ -196,7 +196,7 @@ fn meshed_pv_register_border_system(
                 q_gen,
                 state.v_m[s],
                 &spec.local,
-                cfg.gamma_scale * spec.local.b_scale,
+                cfg.gamma(spec.local.b_scale),
                 prev,
                 cfg.allows_release(),
             );

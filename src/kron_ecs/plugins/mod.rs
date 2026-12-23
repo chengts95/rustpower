@@ -98,9 +98,10 @@ impl QlimControlConfig {
         self.allow_pv_release && self.purpose.allows_release()
     }
 
-    /// v1 scaling: floor the natural susceptance before applying gamma_scale.
+    /// Scale natural susceptance by `gamma_scale`, enforcing a minimum floor of `1.0`.
+    #[inline]
     pub fn gamma(&self, b: f64) -> f64 {
-        self.gamma_scale * b.abs().max(1.0)
+        (self.gamma_scale * b.abs()).max(1.0)
     }
 
     #[allow(clippy::too_many_arguments)]

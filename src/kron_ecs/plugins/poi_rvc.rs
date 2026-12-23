@@ -202,7 +202,7 @@ fn poi_rvc_classify_snap_system(
             spec.v_set_pu,
             spec.lambda_min,
             spec.lambda_max,
-            cfg.gamma_scale * spec.b_scale,
+            cfg.gamma(spec.b_scale),
             prev,
             cfg.allows_release(),
         );
