@@ -90,6 +90,11 @@ pub enum VscActiveControl {
         k_droop_rad_per_pu: f64,
         delta_ref_rad: f64,
     },
+    /// Grid-Forming primary frequency droop coupled to the island's shared
+    /// `DistributedSlack` frequency scalar `rho`: `P_ac_cmd = p_ref_pu + weight * rho`,
+    /// enforced through the VSC's full nonlinear local KKT (current circle, modulation
+    /// ceiling, and DC/SoC energy window).
+    FrequencyDroop { p_ref_pu: f64, weight: f64 },
 }
 
 /// Reactive/voltage-channel control law on a [`VscControl`] component (`+Q` capacitive into AC grid).
@@ -278,9 +283,12 @@ pub struct VscState {
     pub(crate) pcc_mode: RemoteMode,
     pub border_handle: Option<BorderHandle>,
     pub u_lambda_port: [f64; 2],
+    /// Consistent port tangent `[dP_port/drho, dQ_port/drho]` for `FrequencyDroop`.
+    pub u_rho_port: [f64; 2],
     // Condensed PCC stationarity residual and [theta,Vm,lambda_q] row.
     pub(crate) pcc_row: [f64; 3],
     pub(crate) pcc_phi: f64,
+    pub(crate) pcc_d_rho: f64,
     pub local_iters: usize,
     /// Minimum pivot magnitude of `A_loc` (BD-regularity / weak-grid LOS diagnostic).
     pub min_pivot: f64,
@@ -290,6 +298,7 @@ pub struct VscState {
     pub(crate) ns_z_theta: [f64; MAX_LOC_DIM],
     pub(crate) ns_z_vm: [f64; MAX_LOC_DIM],
     pub(crate) ns_z_lam: [f64; MAX_LOC_DIM],
+    pub(crate) ns_z_rho: [f64; MAX_LOC_DIM],
     pub(crate) ns_dim: usize,
     pub(crate) custom_slot: Option<usize>,
 }
@@ -310,8 +319,10 @@ impl Default for VscState {
             pcc_mode: RemoteMode::Regulating,
             border_handle: None,
             u_lambda_port: [0.0, -1.0],
+            u_rho_port: [0.0, 0.0],
             pcc_row: [0., 1., 0.],
             pcc_phi: 0.,
+            pcc_d_rho: 0.,
             local_iters: 0,
             min_pivot: 1.0,
             limits: VscLimitFlags::default(),
@@ -320,6 +331,7 @@ impl Default for VscState {
             ns_z_theta: [0.0; MAX_LOC_DIM],
             ns_z_vm: [0.0; MAX_LOC_DIM],
             ns_z_lam: [0.0; MAX_LOC_DIM],
+            ns_z_rho: [0.0; MAX_LOC_DIM],
             ns_dim: 2,
             custom_slot: None,
         }
@@ -470,6 +482,7 @@ struct LocalAssembly {
     a: [[f64; MAX_LOC_DIM]; MAX_LOC_DIM],
     j_zs: [[f64; 2]; MAX_LOC_DIM],
     j_z_lam: [f64; MAX_LOC_DIM],
+    j_z_rho: [f64; MAX_LOC_DIM],
     flags: VscLimitFlags,
 }
 
@@ -479,6 +492,7 @@ fn assemble_local_kkt(
     conv: &VscConverter,
     active_ctrl: VscActiveControl,
     reactive_ctrl: VscReactiveControl,
+    freq_weight: f64,
     valve: Option<&VscValveLimits>,
     dc_env: Option<&VscDcEnvelope>,
     layout: LocalLayout,
@@ -508,6 +522,7 @@ fn assemble_local_kkt(
     let mut a = [[0.0; MAX_LOC_DIM]; MAX_LOC_DIM];
     let mut j_zs = [[0.0; 2]; MAX_LOC_DIM];
     let mut j_z_lam = [0.0; MAX_LOC_DIM];
+    let mut j_z_rho = [0.0; MAX_LOC_DIM];
     let mut flags = VscLimitFlags::default();
 
     // 1. Base active-channel equation `r_p(i_p, i_q, theta_s, vm_s)` in O(1) current units.
@@ -516,6 +531,10 @@ fn assemble_local_kkt(
             f[0] = ip - p_inj_pu * inv_vs;
             a[0][0] = 1.0;
             j_zs[0][1] = p_inj_pu * inv_vs * inv_vs;
+            j_z_rho[0] = -freq_weight * inv_vs;
+        }
+        VscActiveControl::FrequencyDroop { .. } => {
+            unreachable!("FrequencyDroop delegates inner evaluation to AcPower(p_ref + weight * rho)")
         }
         VscActiveControl::DcPower { p_dc_in_pu } => {
             let net_loss_term = r_tot * i2 + conv.p_loss_0_pu - p_dc_in_pu;
@@ -698,6 +717,7 @@ fn assemble_local_kkt(
         a,
         j_zs,
         j_z_lam,
+        j_z_rho,
         flags,
     }
 }
@@ -770,7 +790,8 @@ fn initial_guess_for(
     let mut ip0 = match active {
         VscActiveControl::AcPower { p_inj_pu } => p_inj_pu / vs,
         VscActiveControl::DcPower { p_dc_in_pu } => (p_dc_in_pu - conv.p_loss_0_pu) / vs,
-        VscActiveControl::GfmAngle { p_ref_pu, .. } => p_ref_pu / vs,
+        VscActiveControl::GfmAngle { p_ref_pu, .. }
+        | VscActiveControl::FrequencyDroop { p_ref_pu, .. } => p_ref_pu / vs,
     };
     if let Some(env) = dc_env {
         ip0 = ip0.clamp(env.p_dc_min_pu / vs, env.p_dc_max_pu / vs);
@@ -788,17 +809,19 @@ fn initial_guess_for(
 struct EvalOutcome {
     stamp: PortStamp,
     u_lambda: [f64; 2],
+    u_rho: [f64; 2],
     res_norm: f64,
     min_pivot: f64,
     iters: usize,
     assembly: LocalAssembly,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn evaluate_vsc_inner(
     conv: &VscConverter,
     active_ctrl: VscActiveControl,
     reactive_ctrl: VscReactiveControl,
+    freq_weight: f64,
     valve: Option<&VscValveLimits>,
     dc_env: Option<&VscDcEnvelope>,
     condense_mode: VscCondenseMode,
@@ -807,6 +830,7 @@ fn evaluate_vsc_inner(
     z: &mut [f64; MAX_LOC_DIM],
     frozen: Option<Frozen>,
     ns_cache: Option<(
+        &mut [f64; MAX_LOC_DIM],
         &mut [f64; MAX_LOC_DIM],
         &mut [f64; MAX_LOC_DIM],
         &mut [f64; MAX_LOC_DIM],
@@ -823,6 +847,7 @@ fn evaluate_vsc_inner(
         conv,
         active_ctrl,
         reactive_ctrl,
+        freq_weight,
         valve,
         dc_env,
         layout,
@@ -853,6 +878,7 @@ fn evaluate_vsc_inner(
                 conv,
                 active_ctrl,
                 reactive_ctrl,
+                freq_weight,
                 valve,
                 dc_env,
                 layout,
@@ -867,22 +893,24 @@ fn evaluate_vsc_inner(
     }
 
     let res_norm = asm.f[..dim].iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
-    let mut rhs = [[0.0; 4]; MAX_LOC_DIM];
+    let mut rhs = [[0.0; 5]; MAX_LOC_DIM];
     for r in 0..dim {
         rhs[r][0] = asm.f[r];
         rhs[r][1] = asm.j_zs[r][0];
         rhs[r][2] = asm.j_zs[r][1];
         rhs[r][3] = asm.j_z_lam[r];
+        rhs[r][4] = asm.j_z_rho[r];
     }
     let min_pivot = solve_stack_multi_rhs(dim, asm.a, &mut rhs);
 
-    if let Some((d0, z_th, z_vm, z_lam, ns_dim)) = ns_cache {
+    if let Some((d0, z_th, z_vm, z_lam, z_rho, ns_dim)) = ns_cache {
         *ns_dim = dim;
         for r in 0..dim {
             d0[r] = rhs[r][0];
             z_th[r] = rhs[r][1];
             z_vm[r] = rhs[r][2];
             z_lam[r] = rhs[r][3];
+            z_rho[r] = rhs[r][4];
         }
     }
 
@@ -903,6 +931,7 @@ fn evaluate_vsc_inner(
         VscCondenseMode::NewtonSchur => [vs * rhs[0][0], vs * rhs[1][0]],
     };
     let u_lambda = [vs * rhs[0][3], vs * rhs[1][3]];
+    let u_rho = [vs * rhs[0][4], vs * rhs[1][4]];
 
     EvalOutcome {
         stamp: PortStamp {
@@ -912,6 +941,7 @@ fn evaluate_vsc_inner(
             db: [0.0, 0.0],
         },
         u_lambda,
+        u_rho,
         res_norm,
         min_pivot,
         iters,
@@ -1138,9 +1168,11 @@ fn vsc_eval_system(
     condense_mode: Res<VscCondenseMode>,
     cfg: Option<Res<super::QlimControlConfig>>,
     grid: Option<Res<HostGrid>>,
+    buses: Option<Res<super::HostBusEntities>>,
     native: Option<Res<super::super::global_native::NativeGlobalWorkspace>>,
     mut host_state: ResMut<HostState>,
     mut events: Option<ResMut<EventTable>>,
+    q_ds: Query<(&PermIdx, &super::DistributedSlack)>,
     mut q: Query<(
         Entity,
         Option<&PermIdx>,
@@ -1158,10 +1190,34 @@ fn vsc_eval_system(
     let freeze = cfg.purpose.is_frozen_branch();
     let mut extra_mis = host_state.extra_mismatch;
 
+    let find_island_rho = |z_vec: &[f64], bus_perm: usize| -> f64 {
+        let (Some(g), Some(b)) = (grid.as_deref(), buses.as_deref()) else {
+            return 0.0;
+        };
+        if !is_native || bus_perm >= b.island_of_perm.len() {
+            return 0.0;
+        }
+        let isl = b.island_of_perm[bus_perm];
+        for (perm, ds) in &q_ds {
+            if g.is_aux_perm(perm.0)
+                && ds.sensor_perm < b.island_of_perm.len()
+                && b.island_of_perm[ds.sensor_perm] == isl
+            {
+                let a = perm.0 - g.n_host;
+                if a < z_vec.len() {
+                    return z_vec[a];
+                }
+            }
+        }
+        0.0
+    };
+
     for (entity, perm, port, conv, ctrl, valve, dc_env, mut st, mut stamp) in &mut q {
         st.border_handle = None;
         if !conv.in_service || port.bus >= host_state.v_m.len() {
             *stamp = PortStamp::ZERO;
+            st.u_rho_port = [0.0, 0.0];
+            st.pcc_d_rho = 0.0;
             continue;
         }
         let native_aux_slot = if is_native
@@ -1197,11 +1253,32 @@ fn vsc_eval_system(
             vm: at,
             flags: st.limits,
         });
+        let (effective_active, freq_weight, relax_cold_droop) = match ctrl.active {
+            VscActiveControl::FrequencyDroop { p_ref_pu, weight } => {
+                let rho = find_island_rho(&host_state.z, port.bus);
+                let relax = host_state.iter == 0
+                    && rho == 0.0
+                    && !freeze
+                    && table.is_none()
+                    && (valve.is_some() || dc_env.is_some());
+                if relax {
+                    host_state.force_continue = true;
+                }
+                (
+                    VscActiveControl::AcPower {
+                        p_inj_pu: p_ref_pu + weight * rho,
+                    },
+                    weight,
+                    relax,
+                )
+            }
+            other => (other, 0.0, false),
+        };
         let effective_reactive = match ctrl.reactive {
             VscReactiveControl::PccVoltage { .. } => {
                 // Unified MCP formulation: keep the command coordinate `lambda_q`
                 // active on both regulating and hardware-limited faces. The outer
-                // row `Phi_PCC = (V - V_set) + (lambda_q - Q_ac) / V = 0` eliminates
+                // row `Phi_PCC = (V - V_set) + (lambda_q - Q_ac) = 0` eliminates
                 // `lambda_q` into the inner KKT stationarity law without synthetic probes.
                 VscReactiveControl::ReactivePower {
                     q_inj_pu: st.lambda_q,
@@ -1209,14 +1286,17 @@ fn vsc_eval_system(
             }
             other => other,
         };
+        let eff_valve = if relax_cold_droop { None } else { valve };
+        let eff_dc_env = if relax_cold_droop { None } else { dc_env };
 
         let st_mut = st.as_mut();
         let out = evaluate_vsc_inner(
             conv,
-            ctrl.active,
+            effective_active,
             effective_reactive,
-            valve,
-            dc_env,
+            freq_weight,
+            eff_valve,
+            eff_dc_env,
             *condense_mode,
             theta_s,
             vm_s,
@@ -1227,12 +1307,15 @@ fn vsc_eval_system(
                 &mut st_mut.ns_z_theta,
                 &mut st_mut.ns_z_vm,
                 &mut st_mut.ns_z_lam,
+                &mut st_mut.ns_z_rho,
                 &mut st_mut.ns_dim,
             )),
         );
 
         sync_observable_state(conv, theta_s, vm_s, &z, &mut st);
         st.u_lambda_port = out.u_lambda;
+        st.u_rho_port = out.u_rho;
+        st.pcc_d_rho = vm_s * st.ns_z_rho[1];
         st.local_iters = out.iters;
         st.min_pivot = out.min_pivot;
         st.limits = out.assembly.flags;
@@ -1336,12 +1419,15 @@ fn vsc_emit_pcc_border_system(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn vsc_post_update_system(
     condense_mode: Res<VscCondenseMode>,
     grid: Res<HostGrid>,
+    buses: Option<Res<super::HostBusEntities>>,
     border: Res<BorderTable>,
     state: Res<HostState>,
     events: Option<Res<EventTable>>,
+    q_ds: Query<(&PermIdx, &super::DistributedSlack)>,
     mut q: Query<(
         Entity,
         Option<&PermIdx>,
@@ -1374,6 +1460,22 @@ fn vsc_post_update_system(
                 st.lambda_q += damp * d_lam;
             }
         }
+        let d_rho = if matches!(ctrl.active, VscActiveControl::FrequencyDroop { .. })
+            && state.dz.len() == grid.n_aux
+            && let Some(b) = buses.as_deref()
+            && port.bus < b.island_of_perm.len()
+        {
+            let isl = b.island_of_perm[port.bus];
+            q_ds.iter()
+                .find(|(p, ds)| {
+                    grid.is_aux_perm(p.0)
+                        && ds.sensor_perm < b.island_of_perm.len()
+                        && b.island_of_perm[ds.sensor_perm] == isl
+                })
+                .map_or(0.0, |(p, _)| state.dz[p.0 - grid.n_host])
+        } else {
+            0.0
+        };
 
         if *condense_mode == VscCondenseMode::NewtonSchur {
             let (dva_s, dvm_s) = host_bus_increment(&grid, &border, &state, port.bus);
@@ -1383,7 +1485,8 @@ fn vsc_post_update_system(
                 let mut dz = -(d0
                     + st.ns_z_theta[r] * dva_s
                     + st.ns_z_vm[r] * dvm_s
-                    + st.ns_z_lam[r] * d_lam);
+                    + st.ns_z_lam[r] * d_lam
+                    + st.ns_z_rho[r] * d_rho);
                 if is_tangent && let Some(t) = events.as_deref() {
                     for (id, u) in &t.recovery {
                         if id.entity == entity
@@ -2069,5 +2172,203 @@ mod tests {
             assert!((st4.q_ac_inj_pu - st2.q_ac_inj_pu).abs() < 1e-11);
             assert_eq!(r4.symbolic_builds, 1);
         }
+    }
+
+    #[test]
+    fn vsc_frequency_droop_pure_gfm_and_mixed_synchronous_island_with_soc_and_valve_limits() {
+        use crate::kron_ecs::{
+            CoordMemberCase, DistributedSlackCase, DynamicNode, KronHostBuilder,
+            LocalReactiveCtrl, PinVm, StaticNode, SubstructurePolicy,
+        };
+        use crate::prelude::ecs::elements::{
+            BusID, FromBus, KV, LineParams, PFCommonData, Pair, PiBranch, TargetBus, TargetPMW,
+            TargetQMVar, ToBus, VNominal,
+        };
+        use bevy_ecs::world::World;
+
+        let spawn_line = |w: &mut World, from: i64, to: i64, r_pu: f64, x_pu: f64| {
+            // Convert per-unit impedance on 100 MVA / 220 kV base (Z_base = 484 Ohm) into Ohm/km over 1 km.
+            let z_base = 220.0_f64.powi(2) / 100.0;
+            w.spawn((
+                FromBus(from),
+                ToBus(to),
+                LineParams {
+                    r_ohm_per_km: r_pu * z_base,
+                    x_ohm_per_km: x_pu * z_base,
+                    c_nf_per_km: 0.0,
+                    g_us_per_km: 0.0,
+                    length_km: 1.0,
+                    parallel: 1,
+                    df: 1.0,
+                    max_i_ka: 10.0,
+                },
+                PiBranch::default(),
+            ));
+        };
+        let v220 = || VNominal(Pair::<f64, KV>(220.0, std::marker::PhantomData));
+
+        // 1. Pure 0-synchronous-generator GFM island: 2 GFM BESS (weights 10 & 5) + 1 load bus.
+        let mut case = World::new();
+        case.insert_resource(PFCommonData {
+            sbase: 100.0,
+            f_hz: 50.0,
+            wbase: std::f64::consts::TAU * 50.0,
+        });
+        for id in [0_i64, 1, 2] {
+            case.spawn((BusID(id), v220(), StaticNode));
+        }
+        case.spawn((TargetBus(2), TargetPMW(-600.0), TargetQMVar(-150.0)));
+        spawn_line(&mut case, 0, 2, 0.005, 0.04);
+        spawn_line(&mut case, 1, 2, 0.005, 0.06);
+        case.spawn(DistributedSlackCase {
+            sensor_bus: 0,
+            target_va_rad: 0.0,
+            enforce_limits: true,
+            members: Vec::new(), // Zero synchronous generators!
+        });
+        let mut host = KronHostBuilder::<DefaultSolver>::from_v2_case(
+            &mut case,
+            SubstructurePolicy::DualKron,
+        )
+        .unwrap()
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .add_plugin(VscPlugin::default())
+        .build();
+
+        let gfm1 = host.spawn_vsc_on_bus(
+            0,
+            VscConverter::new(0.0, 0.05),
+            VscControl {
+                active: VscActiveControl::FrequencyDroop {
+                    p_ref_pu: 0.0,
+                    weight: 10.0,
+                },
+                reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.02 },
+            },
+            Some(VscValveLimits::new(11.2, f64::INFINITY, VscPriority::ActiveFirst)),
+            Some(VscDcEnvelope::battery_soc(
+                10.0, 10.0, 0.5, 0.15, 0.95, 4000.0, 100.0, 0.25, 0.938, 0.938,
+            )),
+        );
+        let gfm2 = host.spawn_vsc_on_bus(
+            1,
+            VscConverter::new(0.0, 0.05),
+            VscControl {
+                active: VscActiveControl::FrequencyDroop {
+                    p_ref_pu: 0.0,
+                    weight: 5.0,
+                },
+                reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.01 },
+            },
+            Some(VscValveLimits::new(6.0, f64::INFINITY, VscPriority::ActiveFirst)),
+            Some(VscDcEnvelope::battery_soc(
+                5.0, 5.0, 0.5, 0.15, 0.95, 2000.0, 100.0, 0.25, 0.938, 0.938,
+            )),
+        );
+
+        let opts = HostSolveOptions {
+            tol: 1e-11,
+            max_iter: 25,
+            reset_voltages_before_solve: false,
+            ..Default::default()
+        };
+        let r1 = host.solve(&opts);
+        assert!(r1.converged, "pure GFM island failed: {:?}", r1.error);
+        let st1 = *host.world().entity(gfm1).get::<VscState>().unwrap();
+        let st2 = *host.world().entity(gfm2).get::<VscState>().unwrap();
+        // Exact 2:1 active power sharing regardless of unequal line impedances (0.04 vs 0.06)!
+        assert!(
+            (st1.p_ac_inj_pu / st2.p_ac_inj_pu - 2.0).abs() < 1e-9,
+            "expected 2:1 sharing, got p1={} p2={}",
+            st1.p_ac_inj_pu,
+            st2.p_ac_inj_pu
+        );
+        assert!((r1.v_orig[0].norm() - 1.02).abs() < 1e-10);
+        assert!((r1.v_orig[1].norm() - 1.01).abs() < 1e-10);
+        let sym1 = r1.symbolic_builds;
+
+        // Warm SoC mutation: cap gfm1 at 2.0 pu discharge -> gfm2 automatically picks up remainder with 0 symbolic rebuilds!
+        host.world_mut()
+            .entity_mut(gfm1)
+            .insert(VscDcEnvelope {
+                p_dc_min_pu: -10.0,
+                p_dc_max_pu: 2.0,
+            });
+        let r2 = host.solve(&opts);
+        assert!(r2.converged, "warm SoC cap failed: {:?}", r2.error);
+        let st1b = *host.world().entity(gfm1).get::<VscState>().unwrap();
+        let st2b = *host.world().entity(gfm2).get::<VscState>().unwrap();
+        assert!((st1b.p_dc_in_pu - 2.0).abs() < 1e-10);
+        assert!(st2b.p_ac_inj_pu > 4.0);
+        assert_eq!(r2.symbolic_builds, sym1, "warm VscDcEnvelope edit must not rebuild KLU");
+
+        // 2. Mixed island: synchronous DistributedSlack generator + distant GFM behind a long high-angle line.
+        let mut mixed = World::new();
+        mixed.insert_resource(PFCommonData {
+            sbase: 100.0,
+            f_hz: 50.0,
+            wbase: std::f64::consts::TAU * 50.0,
+        });
+        mixed.spawn((
+            BusID(0),
+            v220(),
+            DynamicNode,
+            PinVm { target_vm_pu: 1.02 },
+            LocalReactiveCtrl {
+                base_pu: 0.0,
+                min_pu: -4.0,
+                max_pu: 4.0,
+                enforce_limits: true,
+            },
+        ));
+        mixed.spawn((BusID(1), v220(), StaticNode));
+        mixed.spawn((TargetBus(1), TargetPMW(-400.0), TargetQMVar(-100.0)));
+        spawn_line(&mut mixed, 0, 1, 0.01, 0.12);
+        mixed.spawn(DistributedSlackCase {
+            sensor_bus: 0,
+            target_va_rad: 0.0,
+            enforce_limits: true,
+            members: vec![CoordMemberCase {
+                bus: 0,
+                weight: 3.0,
+                base_pu: 0.0,
+                min_pu: 0.0,
+                max_pu: 5.0,
+            }],
+        });
+        let mut mhost = KronHostBuilder::<DefaultSolver>::from_v2_case(
+            &mut mixed,
+            SubstructurePolicy::DualKron,
+        )
+        .unwrap()
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .add_plugin(VscPlugin::default())
+        .build();
+        let mgfm = mhost.spawn_vsc_on_bus(
+            1,
+            VscConverter::new(0.0, 0.05),
+            VscControl {
+                active: VscActiveControl::FrequencyDroop {
+                    p_ref_pu: 1.0,
+                    weight: 6.0,
+                },
+                reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.0 },
+            },
+            Some(VscValveLimits::new(11.2, f64::INFINITY, VscPriority::ActiveFirst)),
+            Some(VscDcEnvelope {
+                p_dc_min_pu: -10.0,
+                p_dc_max_pu: 10.0,
+            }),
+        );
+        let rm = mhost.solve(&opts);
+        assert!(rm.converged, "mixed sync+GFM island failed: {:?}", rm.error);
+        let mst = *mhost.world().entity(mgfm).get::<VscState>().unwrap();
+        // Sync gets 3 * rho, GFM gets 1.0 + 6 * rho, total = 4.0 + loss -> rho ≈ 1/3 -> GFM ≈ 3.0 pu!
+        assert!(
+            (mst.p_ac_inj_pu - 3.0).abs() < 0.05,
+            "expected GFM ≈ 3.0 pu via unified frequency droop, got {}",
+            mst.p_ac_inj_pu
+        );
+        assert!((rm.v_orig[1].norm() - 1.0).abs() < 1e-10);
     }
 }

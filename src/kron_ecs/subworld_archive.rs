@@ -259,6 +259,11 @@ impl From<&VscControl> for VscControlWire {
                 w.k_droop_rad_per_pu = k_droop_rad_per_pu;
                 w.delta_ref_rad = delta_ref_rad;
             }
+            VscActiveControl::FrequencyDroop { p_ref_pu, weight } => {
+                w.active_kind = 3;
+                w.p_or_pref = p_ref_pu;
+                w.k_droop_rad_per_pu = weight;
+            }
         }
         match v.reactive {
             VscReactiveControl::ReactivePower { q_inj_pu } => {
@@ -303,6 +308,10 @@ impl From<VscControlWire> for VscControl {
                 p_ref_pu: w.p_or_pref,
                 k_droop_rad_per_pu: w.k_droop_rad_per_pu,
                 delta_ref_rad: w.delta_ref_rad,
+            },
+            3 => VscActiveControl::FrequencyDroop {
+                p_ref_pu: w.p_or_pref,
+                weight: w.k_droop_rad_per_pu,
             },
             _ => VscActiveControl::AcPower {
                 p_inj_pu: w.p_or_pref,

@@ -228,6 +228,7 @@ fn assemble_local_dc_system<S: Solve + Default + Send + Sync + 'static>(
             match ctrl.active {
                 VscActiveControl::AcPower { p_inj_pu } => rhs[u] += p_inj_pu,
                 VscActiveControl::DcPower { p_dc_in_pu } => rhs[u] += p_dc_in_pu,
+                VscActiveControl::FrequencyDroop { p_ref_pu, .. } => rhs[u] += p_ref_pu,
                 VscActiveControl::GfmAngle {
                     p_ref_pu,
                     k_droop_rad_per_pu,

@@ -59,6 +59,15 @@ struct DynEdgePos {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct VscFreqStencil {
+    entity: Entity,
+    ds_aux: usize,
+    p_pos: usize,
+    q_pos: usize,
+    pcc_pos: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
 struct AuxStencil {
     diag_pos: usize,
     sensor_pos: usize,
@@ -94,6 +103,7 @@ pub struct NativeGlobalWorkspace {
     dyn_edges: Vec<DynEdgePos>,
     aux_stencils: Vec<AuxStencil>,
     aux_member_pos: Vec<usize>,
+    vsc_freq_stencils: Vec<VscFreqStencil>,
     /// All CSC value indices outside `J_0` (cleared to `0.0` in one linear sweep per iteration).
     all_tail_positions: Vec<usize>,
     // Per-iteration mode & RHS arrays (zero alloc after compile).
@@ -108,6 +118,7 @@ pub struct NativeGlobalWorkspace {
     aux_member_weight: Vec<f64>,
     aux_vsc_u: Vec<[f64; 2]>,
     aux_pcc_row: Vec<[f64; 3]>,
+    vsc_freq_u: Vec<[f64; 3]>,
     rhs: Vec<f64>,
 }
 
@@ -148,17 +159,20 @@ impl NativeGlobalWorkspace {
         self.aux_vsc_u.fill([0.0; 2]);
         self.aux_pcc_row.resize(n_aux, [0., 1., 0.]);
         self.aux_pcc_row.fill([0., 1., 0.]);
+        self.vsc_freq_u.resize(self.vsc_freq_stencils.len(), [0.0; 3]);
+        self.vsc_freq_u.fill([0.0; 3]);
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn rebuild<S: Solve + Send + Sync + 'static>(
         &mut self,
         compile_gen: u64,
         grid: &HostGrid,
+        buses: &HostBusEntities,
         q_flat: &Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
         q_ds: &Query<(&PermIdx, &DistributedSlack)>,
         q_rvc: &Query<(&PermIdx, &CoordinatedRvc)>,
-        q_vsc: &Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+        q_vsc: &Query<(Entity, Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl)>,
         q_star: &Query<(&PermIdx, &PowerPort, &StarPlant)>,
         has_cpf: bool,
         ws: &mut MatrixWorkspace<S>,
@@ -253,11 +267,15 @@ impl NativeGlobalWorkspace {
                 }
             }
         }
+        let mut ds_aux_by_island = std::collections::HashMap::new();
         for (perm, ds) in q_ds {
             if !grid.is_aux_perm(perm.0) {
                 continue;
             }
             let a = perm.0 - grid.n_host;
+            if ds.sensor_perm < buses.island_of_perm.len() {
+                ds_aux_by_island.insert(buses.island_of_perm[ds.sensor_perm], a);
+            }
             let aux_col = n0 + 2 * n_dyn + a;
             let sensor_col = grid.global_va_idx(ds.sensor_perm);
             aux_raw[a].sensor_col = sensor_col;
@@ -291,33 +309,67 @@ impl NativeGlobalWorkspace {
                 }
             }
         }
-        for (perm, port, conv, ctrl) in q_vsc {
-            if !conv.in_service
-                || !matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. })
-                || !grid.is_aux_perm(perm.0)
-            {
+        struct VscFreqRaw {
+            entity: Entity,
+            ds_aux: usize,
+            p_row: usize,
+            q_row: usize,
+            pcc_row: usize,
+        }
+        let mut vsc_freq_raw = Vec::new();
+        for (entity, perm, port, conv, ctrl) in q_vsc {
+            if !conv.in_service {
                 continue;
             }
-            let a = perm.0 - grid.n_host;
-            let aux_col = n0 + 2 * n_dyn + a;
             let bus = port.bus;
-            let sensor_col = grid.global_vm_idx(bus);
             let p_row = grid.global_va_idx(bus);
-            if p_row != usize::MAX {
-                extra_rows[p_row].push(aux_col);
-            }
             let q_row = grid.global_vm_idx(bus);
-            aux_raw[a].sensor_col = sensor_col;
-            aux_raw[a].vsc_p_row = p_row;
-            aux_raw[a].vsc_q_row = q_row;
-            if sensor_col != usize::MAX {
-                extra_rows[sensor_col].push(aux_col);
+            let mut pcc_aux_row = usize::MAX;
+            if matches!(ctrl.reactive, VscReactiveControl::PccVoltage { .. })
+                && let Some(perm) = perm
+                && grid.is_aux_perm(perm.0)
+            {
+                let a = perm.0 - grid.n_host;
+                let aux_col = n0 + 2 * n_dyn + a;
+                pcc_aux_row = aux_col;
+                let sensor_col = grid.global_vm_idx(bus);
+                if p_row != usize::MAX {
+                    extra_rows[p_row].push(aux_col);
+                }
+                aux_raw[a].sensor_col = sensor_col;
+                aux_raw[a].vsc_p_row = p_row;
+                aux_raw[a].vsc_q_row = q_row;
+                if sensor_col != usize::MAX {
+                    extra_rows[sensor_col].push(aux_col);
+                }
+                if p_row != usize::MAX {
+                    extra_rows[aux_col].push(p_row);
+                }
+                if q_row != usize::MAX {
+                    extra_rows[aux_col].push(q_row);
+                }
             }
-            if p_row != usize::MAX {
-                extra_rows[aux_col].push(p_row);
-            }
-            if q_row != usize::MAX {
-                extra_rows[aux_col].push(q_row);
+            if matches!(ctrl.active, VscActiveControl::FrequencyDroop { .. })
+                && bus < buses.island_of_perm.len()
+                && let Some(&ds_aux) = ds_aux_by_island.get(&buses.island_of_perm[bus])
+            {
+                let ds_col = n0 + 2 * n_dyn + ds_aux;
+                if p_row != usize::MAX {
+                    extra_rows[ds_col].push(p_row);
+                }
+                if q_row != usize::MAX {
+                    extra_rows[ds_col].push(q_row);
+                }
+                if pcc_aux_row != usize::MAX {
+                    extra_rows[ds_col].push(pcc_aux_row);
+                }
+                vsc_freq_raw.push(VscFreqRaw {
+                    entity,
+                    ds_aux,
+                    p_row,
+                    q_row,
+                    pcc_row: pcc_aux_row,
+                });
             }
         }
         for (perm, port, plant) in q_star {
@@ -531,6 +583,33 @@ impl NativeGlobalWorkspace {
         }
         self.aux_member_weight
             .resize(self.aux_member_pos.len(), 0.0);
+        self.vsc_freq_stencils.clear();
+        for raw in vsc_freq_raw {
+            let ds_col = n0 + 2 * n_dyn + raw.ds_aux;
+            let p_pos = if raw.p_row != usize::MAX {
+                find_csc_pos(&ws.col_ptrs, &ws.row_indices, raw.p_row, ds_col)
+            } else {
+                usize::MAX
+            };
+            let q_pos = if raw.q_row != usize::MAX {
+                find_csc_pos(&ws.col_ptrs, &ws.row_indices, raw.q_row, ds_col)
+            } else {
+                usize::MAX
+            };
+            let pcc_pos = if raw.pcc_row != usize::MAX {
+                find_csc_pos(&ws.col_ptrs, &ws.row_indices, raw.pcc_row, ds_col)
+            } else {
+                usize::MAX
+            };
+            self.vsc_freq_stencils.push(VscFreqStencil {
+                entity: raw.entity,
+                ds_aux: raw.ds_aux,
+                p_pos,
+                q_pos,
+                pcc_pos,
+            });
+        }
+        self.vsc_freq_u.resize(self.vsc_freq_stencils.len(), [0.0; 3]);
 
         self.rhs.resize(total_dim, 0.0);
         ws.j_values.clear();
@@ -545,16 +624,17 @@ impl NativeGlobalWorkspace {
 /// `SolverCompile` (`CompileSet::ReserveBorders`, Native Global only): pre-build all CSC direct-fill
 /// stencils and pre-size `aux_member_weight` immediately after `BuildHostGrid` so `SolverPre` has
 /// zero heap allocations from iteration 0 onward.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
     topo: Res<ConstraintTopology>,
     grid: Res<HostGrid>,
+    buses: Res<HostBusEntities>,
     state: Res<HostState>,
     cpf: Option<Res<CpfBorderState>>,
     q_flat: Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
-    q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+    q_vsc: Query<(Entity, Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl)>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
     mut ws: ResMut<MatrixWorkspace<S>>,
     mut native: ResMut<NativeGlobalWorkspace>,
@@ -568,6 +648,7 @@ pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
         native.rebuild(
             compile_gen,
             &grid,
+            &buses,
             &q_flat,
             &q_ds,
             &q_rvc,
@@ -665,7 +746,7 @@ pub fn native_global_eval_system(
     mut state: ResMut<HostState>,
     mut q_ds: Query<(&PermIdx, &DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&PermIdx, &CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
-    q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl, &VscState)>,
+    q_vsc: Query<(Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl, &VscState)>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant, &StarPlantState)>,
     mut q_dyn: Query<(
         &PermIdx,
@@ -706,6 +787,19 @@ pub fn native_global_eval_system(
     native.ensure_iter_buffers(n_dyn, n_aux);
     let mut extra = 0.0_f64;
 
+    let mut ds_has_unsat_vsc = vec![false; n_aux];
+    for i in 0..native.vsc_freq_stencils.len() {
+        let link = native.vsc_freq_stencils[i];
+        if let Ok((_, _, conv, _, st)) = q_vsc.get(link.entity)
+            && conv.in_service
+        {
+            native.vsc_freq_u[i] = [st.u_rho_port[0], st.u_rho_port[1], st.pcc_d_rho];
+            if st.u_rho_port[0].abs() > 1e-12 && link.ds_aux < ds_has_unsat_vsc.len() {
+                ds_has_unsat_vsc[link.ds_aux] = true;
+            }
+        }
+    }
+
     // 1. Evaluate External Aux: DistributedSlack
     for (perm, ds, mut cv) in &mut q_ds {
         if !grid.is_aux_perm(perm.0) {
@@ -723,7 +817,7 @@ pub fn native_global_eval_system(
             cv.branch_rho = enforce.then_some(rho);
         }
 
-        let mut any_unsat = false;
+        let mut any_unsat = ds_has_unsat_vsc[a];
         let m_base = native.aux_stencils[a].member_start;
         for (m_idx, m) in ds.members.iter().enumerate() {
             let (p_val, clamped) = cv.member(m, rho, enforce, cfg.purpose.is_frozen_branch());
@@ -812,6 +906,9 @@ pub fn native_global_eval_system(
 
     // 3. Evaluate External Aux: VSC PccVoltage
     for (perm, _port, conv, ctrl, st) in &q_vsc {
+        let Some(perm) = perm else {
+            continue;
+        };
         if !conv.in_service || !grid.is_aux_perm(perm.0) {
             continue;
         }
@@ -1000,17 +1097,18 @@ pub fn native_global_eval_system(
 }
 
 /// `SolverUpdate` (Native Global for Constraint SubWorld): zero-lookup CSC direct-fill + sparse solve.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     topo: Res<ConstraintTopology>,
     grid: Res<HostGrid>,
+    buses: Res<HostBusEntities>,
     ports: Res<PortStampTable>,
     border: Res<BorderTable>,
     remote_q: Query<(&RemoteRvcSpec, &RemoteRvcState)>,
     q_flat: Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
-    q_vsc: Query<(&PermIdx, &PowerPort, &VscConverter, &VscControl)>,
+    q_vsc: Query<(Entity, Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl)>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
     cpf: Option<Res<CpfBorderState>>,
     mut state: ResMut<HostState>,
@@ -1036,6 +1134,7 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
         native.rebuild(
             compile_gen,
             &grid,
+            &buses,
             &q_flat,
             &q_ds,
             &q_rvc,
@@ -1244,6 +1343,17 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
                 }
             } else {
                 j_values[st.diag_pos] = 1.0;
+            }
+        }
+        for (link, u) in native.vsc_freq_stencils.iter().zip(&native.vsc_freq_u) {
+            if link.p_pos != usize::MAX {
+                j_values[link.p_pos] += u[0];
+            }
+            if link.q_pos != usize::MAX {
+                j_values[link.q_pos] += u[1];
+            }
+            if link.pcc_pos != usize::MAX {
+                j_values[link.pcc_pos] += u[2];
             }
         }
 

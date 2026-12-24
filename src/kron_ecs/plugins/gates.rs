@@ -14,6 +14,7 @@ use super::{
     },
     bus_components::*,
     slack_constraints::compute_host_islands,
+    vsc::{VscActiveControl, VscControl, VscConverter},
 };
 
 /// Installs `HostBusEntities` and modular conflict gatekeepers across [`ValidateSet`]:
@@ -232,7 +233,7 @@ fn gate_hard_fixed_local_conflicts(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn claim_slack_and_local_dofs_system(
     grid: Res<HostGrid>,
     mut dof: ResMut<DofOwnershipTable>,
@@ -243,6 +244,7 @@ fn claim_slack_and_local_dofs_system(
     q_hq: Query<(&HostBusIndex, &HostOrigBus), With<HardFixedQ>>,
     q_ds: Query<&DistributedSlack>,
     q_rvc: Query<&CoordinatedRvc>,
+    q_vsc: Query<(&PowerPort, Option<&HostOrigBus>, &VscConverter, &VscControl)>,
 ) {
     let subworld = dof.subworld_mode;
     let n_slots = dof.bits.len();
@@ -362,7 +364,24 @@ fn claim_slack_and_local_dofs_system(
                 ),
             );
         }
-        if ds.members.is_empty() {
+        let s_isl = dof.island_of_slot[s_slot];
+        let has_vsc_droop = q_vsc.iter().any(|(port, orig, conv, ctrl)| {
+            if !conv.in_service {
+                return false;
+            }
+            let slot = if subworld {
+                orig.map_or(port.bus, |o| o.0)
+            } else {
+                port.bus
+            };
+            slot < n_slots
+                && dof.island_of_slot[slot] == s_isl
+                && matches!(
+                    ctrl.active,
+                    VscActiveControl::FrequencyDroop { weight, .. } if weight.is_finite() && weight > 0.0
+                )
+        });
+        if ds.members.is_empty() && !has_vsc_droop {
             fail_validation(
                 &mut state,
                 format!(
@@ -383,7 +402,6 @@ fn claim_slack_and_local_dofs_system(
         }
         dof.set(s_slot, DofOwnershipTable::VA_ROW);
 
-        let s_isl = dof.island_of_slot[s_slot];
         for m in &ds.members {
             let m_slot = if subworld { m.orig } else { m.perm };
             if m_slot >= n_slots {
