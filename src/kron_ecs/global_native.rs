@@ -819,18 +819,12 @@ pub fn native_global_eval_system(
             continue;
         };
         let a = perm.0 - grid.n_host;
-        if st.pcc_mode == RemoteMode::Regulating {
-            let phi = st.pcc_phi;
-            native.aux_pcc_row[a] = st.pcc_row;
-            native.aux_active[a] = true;
-            native.aux_vsc_u[a] = st.u_lambda_port;
-            native.aux_rhs[a] = -phi;
-            extra = extra.max(phi.abs());
-        } else {
-            state.z[a] = st.lambda_q;
-            native.aux_active[a] = false;
-            native.aux_rhs[a] = 0.0;
-        }
+        let phi = st.pcc_phi;
+        native.aux_pcc_row[a] = st.pcc_row;
+        native.aux_active[a] = true;
+        native.aux_vsc_u[a] = st.u_lambda_port;
+        native.aux_rhs[a] = -phi;
+        extra = extra.max(phi.abs());
     }
 
     // 3b. Evaluate External Aux: StarPlant (self-contained 1-port multi-unit GSU plant)

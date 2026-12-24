@@ -30,7 +30,6 @@ use super::{
             register_checkpoint_component,
         },
         global_native::is_native_global,
-        math::classify_scalar_rvc,
     },
     HostOrigBus, PiecewiseDroop, host_bus_increment,
 };
@@ -39,7 +38,6 @@ const MAX_LOC_DIM: usize = 5;
 const LOCAL_SSN_TOL: f64 = 1e-13;
 const LOCAL_SSN_MAX_ITER: usize = 24;
 const MCP_GAMMA: f64 = 5.0;
-const PROBE_Q_PU: f64 = 50.0;
 
 /// Local state condensation strategy (sharing the identical [`PortStamp`] output contract).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -596,7 +594,11 @@ fn assemble_local_kkt(
         a[0][k] += layout.inv_wp * ip;
         a[1][k] += layout.inv_wq * iq;
 
-        if frozen.map_or(mu_i + MCP_GAMMA * g_i > 0.0, |f| f.flags.current_circle) {
+        let scale_i = layout.inv_wp.min(layout.inv_wq);
+        if frozen.map_or(
+            scale_i * mu_i + MCP_GAMMA * g_i > 0.0,
+            |f| f.flags.current_circle,
+        ) {
             flags.current_circle = true;
             f[k] = g_i;
             a[k][0] = ip;
@@ -624,7 +626,11 @@ fn assemble_local_kkt(
         j_zs[0][1] += layout.inv_wp * rf * mu_e;
         j_zs[1][1] += layout.inv_wq * xf * mu_e;
 
-        if frozen.map_or(mu_e + MCP_GAMMA * g_e > 0.0, |f| f.flags.modulation_ceiling) {
+        let scale_e = layout.inv_wp.min(layout.inv_wq);
+        if frozen.map_or(
+            scale_e * mu_e + MCP_GAMMA * g_e > 0.0,
+            |f| f.flags.modulation_ceiling,
+        ) {
             flags.modulation_ceiling = true;
             f[k] = g_e;
             a[k][0] = dg_dip;
@@ -786,7 +792,6 @@ struct EvalOutcome {
     min_pivot: f64,
     iters: usize,
     assembly: LocalAssembly,
-    q_ac_inj_pu: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -911,59 +916,7 @@ fn evaluate_vsc_inner(
         min_pivot,
         iters,
         assembly: asm,
-        q_ac_inj_pu: q_inj,
     }
-}
-
-/// Probe exact coupled reactive capability `[q_min_eff, q_max_eff]` at `(theta_s, vm_s)` when
-/// hardware/DC limits are present (solves two stack `<= 5 x 5` SSN problems, zero allocations).
-fn probe_reactive_capability(
-    conv: &VscConverter,
-    active_ctrl: VscActiveControl,
-    valve: Option<&VscValveLimits>,
-    dc_env: Option<&VscDcEnvelope>,
-    theta_s: f64,
-    vm_s: f64,
-    z_seed: &[f64; MAX_LOC_DIM],
-) -> (f64, f64) {
-    let has_q_cap =
-        valve.is_some_and(|v| v.i_max_pu.is_finite() || v.e_max_pu.is_finite()) || dc_env.is_some();
-    if !has_q_cap {
-        return (f64::NEG_INFINITY, f64::INFINITY);
-    }
-    let mut z_hi = *z_seed;
-    let hi = evaluate_vsc_inner(
-        conv,
-        active_ctrl,
-        VscReactiveControl::ReactivePower {
-            q_inj_pu: PROBE_Q_PU,
-        },
-        valve,
-        dc_env,
-        VscCondenseMode::LocalSsn,
-        theta_s,
-        vm_s,
-        &mut z_hi,
-        None,
-        None,
-    );
-    let mut z_lo = *z_seed;
-    let lo = evaluate_vsc_inner(
-        conv,
-        active_ctrl,
-        VscReactiveControl::ReactivePower {
-            q_inj_pu: -PROBE_Q_PU,
-        },
-        valve,
-        dc_env,
-        VscCondenseMode::LocalSsn,
-        theta_s,
-        vm_s,
-        &mut z_lo,
-        None,
-        None,
-    );
-    (lo.q_ac_inj_pu, hi.q_ac_inj_pu.max(lo.q_ac_inj_pu))
 }
 
 fn sync_observable_state(
@@ -1028,7 +981,7 @@ fn publish_kkt(
     }
     t.audit(fq);
     if let VscReactiveControl::PccVoltage { v_set_pu } = ctrl.reactive {
-        t.audit(v - v_set_pu + (st.lambda_q - st.q_ac_inj_pu) / v);
+        t.audit(v - v_set_pu + (st.lambda_q - st.q_ac_inj_pu));
     }
 
     // A face changes exactly one local equation. Use the four possible
@@ -1149,7 +1102,7 @@ fn publish_kkt(
         p.normal[1] -= dot(&st.ns_z_vm);
         if pcc {
             p.normal[2] -= dot(&st.ns_z_lam);
-            p.aux_power = -p.response[1];
+            p.aux_power = -v * p.response[1];
         }
         p.power = [-v * p.response[0], -v * p.response[1]];
         p.event.direct -= dot(&p.response);
@@ -1245,56 +1198,14 @@ fn vsc_eval_system(
             flags: st.limits,
         });
         let effective_reactive = match ctrl.reactive {
-            VscReactiveControl::PccVoltage { .. } if table.is_some() => {
-                // Keep the command coordinate on both faces. The outer row
-                // below eliminates it from the original Q stationarity law.
-                st.pcc_mode = RemoteMode::Regulating;
+            VscReactiveControl::PccVoltage { .. } => {
+                // Unified MCP formulation: keep the command coordinate `lambda_q`
+                // active on both regulating and hardware-limited faces. The outer
+                // row `Phi_PCC = (V - V_set) + (lambda_q - Q_ac) / V = 0` eliminates
+                // `lambda_q` into the inner KKT stationarity law without synthetic probes.
                 VscReactiveControl::ReactivePower {
                     q_inj_pu: st.lambda_q,
                 }
-            }
-            VscReactiveControl::PccVoltage { v_set_pu } => {
-                let (q_min_eff, q_max_eff) =
-                    probe_reactive_capability(conv, ctrl.active, valve, dc_env, theta_s, vm_s, &z);
-                if !freeze {
-                    let (new_mode, _) = classify_scalar_rvc(
-                        st.lambda_q,
-                        vm_s,
-                        v_set_pu,
-                        q_min_eff,
-                        q_max_eff,
-                        cfg.gamma(1.0 / conv.z_norm()),
-                        st.pcc_mode,
-                        cfg.allows_release(),
-                    );
-                    st.pcc_mode = new_mode;
-                }
-                let eff = match st.pcc_mode {
-                    RemoteMode::Regulating => {
-                        if !freeze {
-                            st.lambda_q = st.lambda_q.clamp(q_min_eff, q_max_eff);
-                        }
-                        VscReactiveControl::ReactivePower {
-                            q_inj_pu: st.lambda_q,
-                        }
-                    }
-                    RemoteMode::AtMax => {
-                        st.lambda_q = q_max_eff;
-                        VscReactiveControl::ReactivePower {
-                            q_inj_pu: PROBE_Q_PU,
-                        }
-                    }
-                    RemoteMode::AtMin => {
-                        st.lambda_q = q_min_eff;
-                        VscReactiveControl::ReactivePower {
-                            q_inj_pu: -PROBE_Q_PU,
-                        }
-                    }
-                };
-                if let Some(a) = native_aux_slot {
-                    host_state.z[a] = st.lambda_q;
-                }
-                eff
             }
             other => other,
         };
@@ -1327,16 +1238,28 @@ fn vsc_eval_system(
         st.limits = out.assembly.flags;
         *stamp = out.stamp;
         if let VscReactiveControl::PccVoltage { v_set_pu } = ctrl.reactive {
-            st.pcc_phi = vm_s - v_set_pu;
-            st.pcc_row = [0., 1., 0.];
-            if table.is_some() {
-                st.pcc_phi += (st.lambda_q - st.q_ac_inj_pu) / vm_s + st.ns_d0[1];
-                st.pcc_row = [
-                    st.ns_z_theta[1],
-                    1. - st.lambda_q / vm_s.powi(2) - conv.b_filter_pu + st.ns_z_vm[1],
-                    vm_s.recip() + st.ns_z_lam[1],
-                ];
-            }
+            // Linear-in-lambda_q unified PCC MCP law:
+            //   Phi_PCC = (V - V_set) + (lambda_q - Q_ac) = 0
+            // Eliminates the nonlinear `lambda_q / V` cross-term that can overshoot
+            // into a 2-cycle when entering saturation from a large unsaturated step.
+            st.pcc_phi = vm_s - v_set_pu + (st.lambda_q - st.q_ac_inj_pu) + vm_s * st.ns_d0[1];
+            st.pcc_row = [
+                vm_s * st.ns_z_theta[1],
+                1.0 - st.i_q_pu - 2.0 * conv.b_filter_pu * vm_s + vm_s * st.ns_z_vm[1],
+                1.0 + vm_s * st.ns_z_lam[1],
+            ];
+            let q_gap = st.lambda_q - st.q_ac_inj_pu;
+            st.pcc_mode = if (st.limits.current_circle || st.limits.modulation_ceiling)
+                && q_gap.abs() > 1e-10
+            {
+                if q_gap > 0.0 {
+                    RemoteMode::AtMax
+                } else {
+                    RemoteMode::AtMin
+                }
+            } else {
+                RemoteMode::Regulating
+            };
         }
         if out.min_pivot == 0. {
             host_state.last_error = Some("Singular VSC local KKT factor".into());
@@ -1362,7 +1285,8 @@ fn vsc_eval_system(
                 asm,
             );
         }
-        if *condense_mode == VscCondenseMode::NewtonSchur
+        if out.res_norm > LOCAL_SSN_TOL
+            || *condense_mode == VscCondenseMode::NewtonSchur
             || events.as_ref().is_some_and(|t| t.active)
         {
             extra_mis = extra_mis.max(out.res_norm);
@@ -1389,7 +1313,7 @@ fn vsc_emit_pcc_border_system(
         let VscReactiveControl::PccVoltage { .. } = ctrl.reactive else {
             continue;
         };
-        if st.pcc_mode != RemoteMode::Regulating || port.bus >= npq {
+        if port.bus >= npq {
             continue;
         }
 
@@ -2064,5 +1988,86 @@ mod tests {
                 second: vsc2,
             })
         );
+    }
+
+    #[test]
+    fn vsc_pcc_voltage_warm_releases_from_qmax_and_qmin_without_probes() {
+        for mode in [VscCondenseMode::LocalSsn, VscCondenseMode::NewtonSchur] {
+            let grid = build_small_grid(
+                2,
+                1,
+                &[(1, 0, Complex64::new(0.01, 0.08))],
+                vec![Complex64::new(-2.0, -2.2), Complex64::new(0.0, 0.0)],
+                vec![Complex64::new(1.0, 0.0), Complex64::new(1.0, 0.0)],
+            );
+            let mut b = KronHost::<DefaultSolver>::builder(grid, HostEntityCatalog::default())
+                .add_plugin(VscPlugin::new(mode));
+            let vsc_e = b
+                .world_mut()
+                .spawn((
+                    PowerPort::new(0),
+                    PortStamp::ZERO,
+                    VscConverter::new(0.0, 0.08),
+                    VscControl {
+                        active: VscActiveControl::DcPower { p_dc_in_pu: 0.0 },
+                        reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.0 },
+                    },
+                    VscValveLimits::new(1.0, f64::INFINITY, VscPriority::ReactiveFirst),
+                    VscDcEnvelope::statcom(),
+                    VscState::default(),
+                ))
+                .id();
+            let mut host = b.build();
+            let warm_opts = HostSolveOptions {
+                tol: 1e-12,
+                max_iter: 20,
+                reset_voltages_before_solve: false,
+                ..Default::default()
+            };
+
+            // 1. Saturate positively at QMax (V < 1.0, Q = +I_max * V).
+            let r1 = host.solve(&warm_opts);
+            assert!(r1.converged, "{mode:?} high-Q failed: {:?}", r1.error);
+            let st1 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
+            assert_eq!(st1.pcc_mode, RemoteMode::AtMax);
+            assert!(st1.limits.current_circle);
+            assert!(r1.v_host[0].norm() < 0.99);
+
+            // 2. Drop load Q in-place (warm solve) -> must release QMax back to Regulating (V == 1.0).
+            host.world_mut().resource_mut::<HostGrid>().s_base_pu[0] = Complex64::new(-2.0, -0.4);
+            let r2 = host.solve(&warm_opts);
+            assert!(r2.converged, "{mode:?} release-QMax failed: {:?}", r2.error);
+            let st2 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
+            assert_eq!(st2.pcc_mode, RemoteMode::Regulating);
+            assert!(!st2.limits.current_circle);
+            assert!((r2.v_host[0].norm() - 1.0).abs() < 1e-11);
+
+            // 3. Capacitive overvoltage saturates negatively at QMin (V > 1.0, Q = -I_max * V).
+            host.world_mut().resource_mut::<HostGrid>().s_base_pu[0] = Complex64::new(-0.2, 2.0);
+            let r3 = host.solve(&warm_opts);
+            assert!(r3.converged, "{mode:?} cap-QMin failed: {:?}", r3.error);
+            let st3 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
+            assert_eq!(st3.pcc_mode, RemoteMode::AtMin);
+            assert!(st3.limits.current_circle);
+            assert!(r3.v_host[0].norm() > 1.01);
+
+            // 4. Return to moderate load (warm solve) -> must release QMin back to Regulating (V == 1.0).
+            host.world_mut().resource_mut::<HostGrid>().s_base_pu[0] = Complex64::new(-2.0, -0.4);
+            let r4 = host.solve(&warm_opts);
+            assert!(
+                r4.converged,
+                "{mode:?} release-QMin failed: it={} mis={:.3e} v={:.4} st={:?}",
+                r4.iterations,
+                r4.max_mismatch,
+                r4.v_host[0].norm(),
+                host.world().entity(vsc_e).get::<VscState>().unwrap()
+            );
+            let st4 = *host.world().entity(vsc_e).get::<VscState>().unwrap();
+            assert_eq!(st4.pcc_mode, RemoteMode::Regulating);
+            assert!(!st4.limits.current_circle);
+            assert!((r4.v_host[0].norm() - 1.0).abs() < 1e-11);
+            assert!((st4.q_ac_inj_pu - st2.q_ac_inj_pu).abs() < 1e-11);
+            assert_eq!(r4.symbolic_builds, 1);
+        }
     }
 }
