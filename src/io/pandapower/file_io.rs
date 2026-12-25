@@ -39,13 +39,54 @@ pub struct Bus {
     pub vn_kv: f64,
     #[serde(default, deserialize_with = "from_str")]
     pub zone: Option<String>,
+    /// Optional pandapower 3.x GeoJSON point string (e.g. `{"coordinates":[x,y],"type":"Point"}`).
+    #[serde(default, deserialize_with = "from_str")]
+    pub geo: Option<String>,
+}
+
+impl Bus {
+    /// Parse `(x, y)` coordinates from a pandapower 3.x GeoJSON `geo` string if present.
+    pub fn geo_xy(&self) -> Option<(f64, f64)> {
+        let raw = self.geo.as_deref()?.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let val: Value = serde_json::from_str(raw).ok()?;
+        let coords = val
+            .get("coordinates")
+            .and_then(|c| c.as_array())
+            .or_else(|| val.as_array())?;
+        let x = coords.first()?.as_f64()?;
+        let y = coords.get(1)?.as_f64()?;
+        (x.is_finite() && y.is_finite()).then_some((x, y))
+    }
+}
+
+/// Optional 2D bus coordinates from pandapower `bus_geodata` tables.
+#[derive(Default, Debug, Serialize, Deserialize, Clone)]
+#[cfg_attr(feature = "python", pyclass(get_all, set_all))]
+pub struct BusGeodata {
+    #[serde(default)]
+    pub index: Option<i64>,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[cfg(feature = "python")]
+#[pymethods]
+impl BusGeodata {
+    #[new]
+    #[pyo3(signature = (x=0.0, y=0.0, index=None))]
+    fn new(x: f64, y: f64, index: Option<i64>) -> Self {
+        Self { index, x, y }
+    }
 }
 
 #[cfg(feature = "python")]
 #[pymethods]
 impl Bus {
     #[new]
-    #[pyo3(signature = (index=0, in_service=true, max_vm_pu=None, min_vm_pu=None, name=None, r#type=None, vn_kv=110.0, zone=None))]
+    #[pyo3(signature = (index=0, in_service=true, max_vm_pu=None, min_vm_pu=None, name=None, r#type=None, vn_kv=110.0, zone=None, geo=None))]
     fn new(
         index: i64,
         in_service: bool,
@@ -55,6 +96,7 @@ impl Bus {
         r#type: Option<String>,
         vn_kv: f64,
         zone: Option<String>,
+        geo: Option<String>,
     ) -> Self {
         Self {
             index,
@@ -65,6 +107,7 @@ impl Bus {
             r#type,
             vn_kv,
             zone,
+            geo,
         }
     }
 }
@@ -577,6 +620,8 @@ pub struct Network {
     pub ext_grid: Option<Vec<ExtGrid>>,
     pub sgen: Option<Vec<SGen>>,
     pub switch: Option<Vec<Switch>>,
+    #[serde(default)]
+    pub bus_geodata: Option<Vec<BusGeodata>>,
     pub f_hz: f64,
     pub sn_mva: f64,
 }
@@ -604,6 +649,7 @@ impl Default for Network {
             ext_grid: None,
             sgen: None,
             switch: None,
+            bus_geodata: None,
             f_hz: 60.0,
             sn_mva: 100.0,
         }
@@ -701,6 +747,7 @@ pub fn load_csv_folder(folder: &str) -> Network {
     let load = folder.to_owned() + "/load.csv";
     let sgen = folder.to_owned() + "/sgen.csv";
     let switch = folder.to_owned() + "/switch.csv";
+    let bus_geodata = folder.to_owned() + "/bus_geodata.csv";
     let mut net = Network::default();
     net.bus = load_pandapower_csv(&bus).unwrap();
     read_csv_network_folder!(net,  {
@@ -712,7 +759,8 @@ pub fn load_csv_folder(folder: &str) -> Network {
         ext_grid: &extgrid,
         load: &load,
         sgen:&sgen,
-        switch: &switch
+        switch: &switch,
+        bus_geodata: &bus_geodata
     });
     net
 }
@@ -743,7 +791,8 @@ pub fn load_csv_zip(name: &str) -> Result<Network, std::io::Error> {
         ext_grid: "ext_grid.csv",
         load: "load.csv",
         sgen:"sgen.csv",
-        switch:"switch.csv"
+        switch:"switch.csv",
+        bus_geodata:"bus_geodata.csv"
     });
     Ok(net)
 }
@@ -828,7 +877,8 @@ pub fn load_pandapower_json_obj(json: &Map<String, Value>) -> Network {
         ext_grid: "ext_grid",
         load: "load",
         sgen:"sgen",
-        switch:"switch"
+        switch:"switch",
+        bus_geodata:"bus_geodata"
     });
 
     return net;

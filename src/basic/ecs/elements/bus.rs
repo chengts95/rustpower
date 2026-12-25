@@ -68,6 +68,13 @@ impl Default for VNominal {
 
 #[derive(Component, Default, serde::Serialize, serde::Deserialize)]
 pub struct Zone(pub String);
+/// Optional 2D bus coordinates (e.g. geographic lon/lat or schematic x/y).
+/// Ignored by all power-flow/CPF solvers and preserved in Aurora/Arrow archives.
+#[derive(Component, Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BusGeo {
+    pub x: f64,
+    pub y: f64,
+}
 /// Bundle for initializing a bus entity.
 ///
 /// Groups core identity, naming, voltage limits and nominal levels into a single spawnable unit.
@@ -117,6 +124,7 @@ impl SnaptShotRegGroup for BusSnapShotReg {
     fn register_snap_shot(reg: &mut SnapshotRegistry) {
         reg.register::<BusID>();
         reg.register::<PPBusID>();
+        reg.register::<BusGeo>();
         reg.register::<VBusPu>();
         reg.register::<Zone>();
         reg.register_with::<Name, NameWrapper>();

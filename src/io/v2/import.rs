@@ -41,6 +41,12 @@ pub fn import_v2_case(case: &V2CaseFile) -> Result<World, String> {
         } else {
             em.insert(StaticNode);
         }
+        if let (Some(x), Some(y)) = (b.x_geo, b.y_geo)
+            && x.is_finite()
+            && y.is_finite()
+        {
+            em.insert(BusGeo { x, y });
+        }
         if let Some(va) = b.pin_va_rad {
             em.insert((PinVa { target_va_rad: va }, LocalActiveSlack::unlimited()));
         }

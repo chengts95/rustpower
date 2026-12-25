@@ -45,6 +45,9 @@ impl Network {
         if let Ok(df) = net.getattr("switch") {
             self.switch = Some(self.extract_switches(py, df)?);
         }
+        if let Ok(df) = net.getattr("bus_geodata") {
+            self.bus_geodata = Some(self.extract_bus_geodata(&df)?);
+        }
 
         if let Ok(f_hz) = net.getattr("f_hz") {
             self.f_hz = f_hz.extract()?;
@@ -197,6 +200,11 @@ impl Network {
         } else {
             vec![None; index.len()]
         };
+        let geos = if df.hasattr("geo")? {
+            Self::get_opt_str_vec(py, &df, "geo")?
+        } else {
+            vec![None; index.len()]
+        };
 
         Ok((0..index.len())
             .map(|i| Bus {
@@ -208,6 +216,26 @@ impl Network {
                 zone: zones[i].clone(),
                 min_vm_pu: min_vm[i],
                 max_vm_pu: max_vm[i],
+                geo: geos[i].clone(),
+            })
+            .collect())
+    }
+
+    fn extract_bus_geodata(&self, df: &Bound<'_, PyAny>) -> PyResult<Vec<BusGeodata>> {
+        if !df.hasattr("x")? || !df.hasattr("y")? {
+            return Ok(Vec::new());
+        }
+        let index = Self::get_int_vec(df, "index")?;
+        let xs = Self::get_float_vec(df, "x")?;
+        let ys = Self::get_float_vec(df, "y")?;
+        Ok((0..index.len())
+            .filter_map(|i| {
+                let (x, y) = (xs[i], ys[i]);
+                (x.is_finite() && y.is_finite()).then_some(BusGeodata {
+                    index: Some(index[i]),
+                    x,
+                    y,
+                })
             })
             .collect())
     }

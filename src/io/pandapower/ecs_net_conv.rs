@@ -91,12 +91,27 @@ impl LoadPandapowerNet for World {
         let world = self;
         let mut buffer = HarvardCommandBuffer::new();
 
+        let mut geo_by_pp_id: HashMap<i64, (f64, f64)> = HashMap::new();
+        if let Some(geodata) = &net.bus_geodata {
+            for (row, g) in geodata.iter().enumerate() {
+                if g.x.is_finite() && g.y.is_finite() {
+                    let key = g
+                        .index
+                        .unwrap_or_else(|| net.bus.get(row).map_or(row as i64, |b| b.index));
+                    geo_by_pp_id.insert(key, (g.x, g.y));
+                }
+            }
+        }
+
         for bus in &net.bus {
             let mut b: BusBundle = bus.into();
             b.bus_id = BusID(ids[&bus.index]);
             let e = world.spawn_empty().id();
             buffer.insert_bundle(world, e, b);
             buffer.insert(world, e, PPBusID(bus.index));
+            if let Some((x, y)) = bus.geo_xy().or_else(|| geo_by_pp_id.get(&bus.index).copied()) {
+                buffer.insert(world, e, BusGeo { x, y });
+            }
         }
 
         for (row, trafo) in net.trafo.iter().flatten().enumerate() {
@@ -342,5 +357,56 @@ mod tests {
         let world = pf_net.world_mut();
         println!("{}", net.bus.len());
         world.insert_resource(PPNetwork(net));
+    }
+
+    #[test]
+    fn pandapower_bus_geodata_and_geojson_populate_bus_geo() {
+        use crate::io::pandapower::{Bus, BusGeodata};
+
+        // 1. IEEE 39 embedded JSON carries 39 `bus_geodata` entries
+        let ieee39: Network =
+            serde_json::from_str(crate::testcases::case_ieee39::IEEE_39).unwrap();
+        assert_eq!(ieee39.bus_geodata.as_ref().map(Vec::len), Some(39));
+        let mut w39 = World::new();
+        w39.try_load_pandapower_net(&ieee39).unwrap();
+        let geos: Vec<_> = w39
+            .query::<(&BusID, &BusGeo)>()
+            .iter(&w39)
+            .map(|(id, g)| (id.0, *g))
+            .collect();
+        assert_eq!(geos.len(), 39);
+        let g0 = geos.iter().find(|(id, _)| *id == 0).unwrap().1;
+        assert!((g0.x - 3.8651896006).abs() < 1e-9);
+        assert!((g0.y - (-7.5205436056)).abs() < 1e-9);
+
+        // 2. Pandapower 3.x GeoJSON `bus.geo` overrides / coexists with `bus_geodata`
+        let mut net = Network::default();
+        net.bus = vec![
+            Bus {
+                index: 10,
+                vn_kv: 110.0,
+                geo: Some(r#"{"coordinates":[11.5,48.1],"type":"Point"}"#.into()),
+                ..Default::default()
+            },
+            Bus {
+                index: 20,
+                vn_kv: 110.0,
+                ..Default::default()
+            },
+        ];
+        net.bus_geodata = Some(vec![BusGeodata {
+            index: Some(20),
+            x: 12.25,
+            y: 49.75,
+        }]);
+        let mut w = World::new();
+        w.try_load_pandapower_net(&net).unwrap();
+        let mut out: Vec<_> = w
+            .query::<(&BusID, &PPBusID, &BusGeo)>()
+            .iter(&w)
+            .map(|(id, pp, g)| (id.0, pp.0, g.x, g.y))
+            .collect();
+        out.sort_by_key(|r| r.0);
+        assert_eq!(out, vec![(0, 10, 11.5, 48.1), (1, 20, 12.25, 49.75)]);
     }
 }
