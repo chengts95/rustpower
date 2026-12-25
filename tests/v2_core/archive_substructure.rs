@@ -477,6 +477,21 @@ fn v2_three_tier_archive_case_state_result_disk_roundtrip() {
         assert!(max_result_v_diff(&res_0, &loaded_res) < 1e-14);
     };
 
+    {
+        use bevy_archive::prelude::{Archive, AuroraWorldManifest};
+        for (path, expected_tier) in [
+            (&case_toml, "case"),
+            (&state_toml, "state"),
+            (&res_toml, "result"),
+        ] {
+            let m = AuroraWorldManifest::load_from(path).expect("load manifest metadata");
+            let meta = m.metadata.as_ref().expect("v2 TOML must carry [metadata]");
+            assert_eq!(meta.get("schema"), Some(&serde_json::json!("rustpower.v2")));
+            assert_eq!(meta.get("schema_version"), Some(&serde_json::json!(2)));
+            assert_eq!(meta.get("tier"), Some(&serde_json::json!(expected_tier)));
+        }
+    }
+
     check_tier_roundtrip(
         "TOML",
         load_v2_case_toml(&case_toml).unwrap(),

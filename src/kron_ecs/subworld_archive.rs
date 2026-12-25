@@ -639,7 +639,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronHost<S> {
 
     /// Save this Constraint SubWorld to disk as an [`AuroraWorldManifest`] (`.toml` or `.json`).
     pub fn save_subworld_manifest(&self, path: impl AsRef<Path>) -> Result<(), String> {
-        let archive: AuroraWorldManifest = self.to_subworld_archive()?;
+        let mut archive: AuroraWorldManifest = self.to_subworld_archive()?;
+        archive.metadata = Some(super::v2_archive::v2_aurora_metadata("subworld"));
         archive
             .save_to(path)
             .map_err(|e| format!("save_subworld_manifest failed: {e}"))

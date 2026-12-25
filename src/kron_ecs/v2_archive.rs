@@ -603,10 +603,39 @@ fn apply_archive_fresh<A: Archive>(archive: &A, reg: &SnapshotRegistry) -> Resul
     Ok(world)
 }
 
+/// Standard `[metadata]` header stamped onto RustPower v2 [`AuroraWorldManifest`] files.
+pub fn v2_aurora_metadata(tier: &str) -> HashMap<String, serde_json::Value> {
+    HashMap::from([
+        ("schema".to_string(), serde_json::json!("rustpower.v2")),
+        ("schema_version".to_string(), serde_json::json!(2)),
+        ("tier".to_string(), serde_json::json!(tier)),
+        (
+            "rustpower_version".to_string(),
+            serde_json::json!(env!("CARGO_PKG_VERSION")),
+        ),
+    ])
+}
+
+trait StampV2AuroraMeta {
+    fn stamp_v2_meta(&mut self, _tier: &str) {}
+}
+
+impl StampV2AuroraMeta for AuroraWorldManifest {
+    fn stamp_v2_meta(&mut self, tier: &str) {
+        self.metadata = Some(v2_aurora_metadata(tier));
+    }
+}
+
+impl StampV2AuroraMeta for MsgPackArchive {}
+
+#[cfg(feature = "arrow")]
+impl StampV2AuroraMeta for WorldArrowSnapshot {}
+
 pub fn save_v2_case_toml(case_world: &World, path: impl AsRef<Path>) -> Result<(), String> {
     let reg = build_v2_case_registry();
-    let archive = AuroraWorldManifest::create(case_world, &reg)
+    let mut archive = AuroraWorldManifest::create(case_world, &reg)
         .map_err(|e| format!("v2 case manifest create failed: {e}"))?;
+    archive.stamp_v2_meta("case");
     archive
         .save_to(path)
         .map_err(|e| format!("save_v2_case_toml failed: {e}"))
@@ -682,7 +711,7 @@ pub struct SubgridTieMeta {
     pub in_service: bool,
 }
 
-fn save_v2_composite_generic<A: Archive>(
+fn save_v2_composite_generic<A: Archive + StampV2AuroraMeta>(
     comp: &mut CompositeCase,
     open_ties: &[u64],
     root_path: &Path,
@@ -749,7 +778,8 @@ fn save_v2_composite_generic<A: Archive>(
     let reg = build_v2_case_registry();
     let save_res = A::create(&comp.case_world, &reg)
         .map_err(|e| format!("v2 composite archive create failed: {e}"))
-        .and_then(|arc| {
+        .and_then(|mut arc| {
+            arc.stamp_v2_meta("case");
             arc.save_to(root_path).map_err(|e| {
                 format!(
                     "v2 composite archive save({}) failed: {e}",
@@ -891,8 +921,9 @@ impl SimState {
     pub fn save_toml(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let world = self.to_world();
         let reg = build_v2_state_registry();
-        let archive = AuroraWorldManifest::create(&world, &reg)
+        let mut archive = AuroraWorldManifest::create(&world, &reg)
             .map_err(|e| format!("v2 state manifest create failed: {e}"))?;
+        archive.stamp_v2_meta("state");
         archive
             .save_to(path)
             .map_err(|e| format!("SimState::save_toml failed: {e}"))
@@ -949,8 +980,9 @@ impl SimResult {
     pub fn save_toml(&self, path: impl AsRef<Path>) -> Result<(), String> {
         let world = self.to_world();
         let reg = build_v2_result_registry();
-        let archive = AuroraWorldManifest::create(&world, &reg)
+        let mut archive = AuroraWorldManifest::create(&world, &reg)
             .map_err(|e| format!("v2 result manifest create failed: {e}"))?;
+        archive.stamp_v2_meta("result");
         archive
             .save_to(path)
             .map_err(|e| format!("SimResult::save_toml failed: {e}"))

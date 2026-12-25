@@ -98,6 +98,17 @@ pub trait RustPowerSnapshotTrait {
         Self: Sized;
 }
 
+fn stamp_v1_metadata(manifest: &mut AuroraWorldManifest, tier: &str) {
+    let meta = manifest.metadata.get_or_insert_with(Default::default);
+    meta.insert("schema".to_string(), serde_json::json!("rustpower.v1"));
+    meta.insert("schema_version".to_string(), serde_json::json!(1));
+    meta.insert("tier".to_string(), serde_json::json!(tier));
+    meta.insert(
+        "rustpower_version".to_string(),
+        serde_json::json!(env!("CARGO_PKG_VERSION")),
+    );
+}
+
 /// Provides snapshot interface on [`App`] for saving/loading full simulation state.
 impl RustPowerSnapshotTrait for App {
     fn to_case_file(&self) -> Result<AuroraWorldManifest, String> {
@@ -106,7 +117,9 @@ impl RustPowerSnapshotTrait for App {
             .get_resource::<ArchiveSnapshotRes>()
             .ok_or("Missing ArchiveSnapshotRes")?;
         let case_reg = &reg.0.case_file_reg;
-        save_world_manifest(self.world(), case_reg)
+        let mut manifest = save_world_manifest(self.world(), case_reg)?;
+        stamp_v1_metadata(&mut manifest, "case");
+        Ok(manifest)
     }
 
     fn to_sim_states(&self) -> Result<AuroraWorldManifest, String> {
@@ -115,7 +128,9 @@ impl RustPowerSnapshotTrait for App {
             .get_resource::<ArchiveSnapshotRes>()
             .ok_or("Missing ArchiveSnapshotRes")?;
         let sim_reg = &reg.0.pf_state_reg;
-        save_world_manifest(self.world(), sim_reg)
+        let mut manifest = save_world_manifest(self.world(), sim_reg)?;
+        stamp_v1_metadata(&mut manifest, "state");
+        Ok(manifest)
     }
 
     fn from_case_file(manifest: AuroraWorldManifest) -> Result<Self, String>
@@ -123,7 +138,9 @@ impl RustPowerSnapshotTrait for App {
         Self: Sized,
     {
         let mut app = default_app();
-        app.add_plugins(ArchivePlugin);
+        if !app.is_plugin_added::<ArchivePlugin>() {
+            app.add_plugins(ArchivePlugin);
+        }
 
         let archive = app
             .world()
