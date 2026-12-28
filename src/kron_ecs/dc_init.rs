@@ -40,14 +40,27 @@ fn wrap_pi(mut rad: f64) -> f64 {
 /// giving DC flow `P_{i->j} = b_ij * (theta_i - theta_j - phi_ij)`.
 #[inline]
 pub fn extract_dc_branch_b_phi(y_ij: Complex64, y_ji: Complex64) -> (f64, f64) {
+    extract_dc_branch_b_phi_signed(y_ij, y_ji, false)
+}
+
+/// Signed-susceptance variant of [`extract_dc_branch_b_phi`]: when `signed_b = true`, preserves
+/// negative DC susceptance on capacitive / negative-reactance symmetric branches (e.g., series
+/// capacitors and PSS/E 3-winding transformer negative-X star legs).
+#[inline]
+fn extract_dc_branch_b_phi_signed(y_ij: Complex64, y_ji: Complex64, signed_b: bool) -> (f64, f64) {
     let m_ij = y_ij.norm();
     let m_ji = y_ji.norm();
-    let b = 0.5 * (m_ij + m_ji);
-    if b <= 1e-15 {
+    let b_mag = 0.5 * (m_ij + m_ji);
+    if b_mag <= 1e-15 {
         return (0.0, 0.0);
     }
-    // Symmetric branches (standard lines, non-shifting trafos, negative-X series capacitors)
-    if (y_ij - y_ji).norm() <= 1e-11 * b {
+    // Symmetric branches (standard lines, non-shifting trafos, negative-X series capacitors / 3W legs)
+    if (y_ij - y_ji).norm() <= 1e-11 * b_mag {
+        let b = if signed_b && y_ij.im < 0.0 {
+            -b_mag
+        } else {
+            b_mag
+        };
         return (b, 0.0);
     }
     // Y_ij * conj(Y_ji) = |y_s / t|^2 * exp(+j * 2 * phi_ij)
@@ -59,7 +72,7 @@ pub fn extract_dc_branch_b_phi(y_ij: Complex64, y_ji: Complex64) -> (f64, f64) {
     if y_test.im > 0.0 {
         phi = wrap_pi(phi + PI);
     }
-    (b, phi)
+    (b_mag, phi)
 }
 
 /// Condensed DC Schur response returned from a child [`SubdomainHost`] to its parent.
@@ -88,9 +101,16 @@ struct ChildDcCondensed {
 
 /// Assemble `(n_unknown, perm_to_dc, pinned_theta, b_coo, rhs)` for a single host's internal network
 /// (pure `Y_host` + `mirror`, 0-Slack `GfmAngle` droop stiffness, and 1-port device scheduled `P`).
+///
+/// When `allow_loss_balance = true` (standalone top-level host with no attached subdomains),
+/// detects per-island lossless-DC slack overflow (`|P_net| > 0.35 * b_slack` when both non-slack
+/// generation and load exist) and proportionally distributes the net AC-loss surplus across
+/// non-slack injections so a single continental Slack bus is never twisted beyond its AC basin.
 fn assemble_local_dc_system<S: Solve + Default + Send + Sync + 'static>(
     host: &mut KronHost<S>,
     extra_tie_b_child: &[(usize, f64, f64)], // (child_perm, b_tie, phi_parent_to_child)
+    signed_b: bool,
+    allow_loss_balance: bool,
 ) -> (usize, Vec<usize>, Vec<f64>, CooMatrix<f64>, Vec<f64>) {
     let world = host.world_mut();
     let grid = world.resource::<HostGrid>().clone();
@@ -139,40 +159,10 @@ fn assemble_local_dc_system<S: Solve + Default + Send + Sync + 'static>(
         }
     }
 
-    // 2. Pure-matrix DC Laplacian + exact phase-shift RHS from `Y_host` + `mirror`!
-    let cp = grid.y_host.col_offsets();
-    let ri = grid.y_host.row_indices();
-    let vals = grid.y_host.values();
-    let mirror = &grid.mirror;
-
-    for j in 0..n_host {
-        for idx in cp[j]..cp[j + 1] {
-            let i = ri[idx];
-            if i == j {
-                continue;
-            }
-            let y_ij = vals[idx];
-            let y_ji = vals[mirror[idx]];
-            let (b, phi_ij) = extract_dc_branch_b_phi(y_ij, y_ji);
-            if b <= 0.0 {
-                continue;
-            }
-            let ui = perm_to_dc[i];
-            if ui == usize::MAX {
-                continue;
-            }
-            coo.push(ui, ui, b);
-            rhs[ui] += b * phi_ij;
-            let uj = perm_to_dc[j];
-            if uj != usize::MAX {
-                coo.push(ui, uj, -b);
-            } else {
-                rhs[ui] += b * pinned_theta[j];
-            }
-        }
-    }
-
-    // 3. Scheduled active power & 0-Slack `GfmAngle` droop stiffness from 1-port devices.
+    // 2. Scheduled active power & 0-Slack `GfmAngle` droop stiffness from 1-port devices.
+    //    Accumulate scheduled power BEFORE loss-balancing so the net island active-power
+    //    surplus reflects all active devices accurately.
+    let mut has_gfm_droop = false;
     {
         let mut q_tu = world.query::<&TerminalUnitSpec>();
         for spec in q_tu.iter(world) {
@@ -234,11 +224,115 @@ fn assemble_local_dc_system<S: Solve + Default + Send + Sync + 'static>(
                     k_droop_rad_per_pu,
                     delta_ref_rad,
                 } => {
+                    has_gfm_droop = true;
                     let denom = (conv.x_pu.abs() + k_droop_rad_per_pu.abs()).max(1e-6);
                     let g_droop = 1.0 / denom;
                     coo.push(u, u, g_droop);
                     rhs[u] += g_droop * delta_ref_rad + (k_droop_rad_per_pu / denom) * p_ref_pu;
                 }
+            }
+        }
+    }
+
+    // 2b. Optional per-island lossless-DC slack-overflow loss balancing.
+    //     Guards small/normal grids (`|P_net| <= 0.35 * b_slack` or radial Slack-only feeders)
+    //     while preventing continental grids (e.g. 70k with ~16.8 GW AC loss surplus into 1 Slack)
+    //     from wrapping the single Slack transformer by hundreds of degrees in lossless DC.
+    let cp = grid.y_host.col_offsets();
+    let ri = grid.y_host.row_indices();
+    let vals = grid.y_host.values();
+    let mirror = &grid.mirror;
+
+    if allow_loss_balance && extra_tie_b_child.is_empty() && !has_gfm_droop {
+        // Compute connected components on `y_host` in O(N + nnz).
+        let mut comp = vec![usize::MAX; n_host];
+        let mut n_comp = 0usize;
+        let mut stack = Vec::new();
+        for start in 0..n_host {
+            if comp[start] != usize::MAX {
+                continue;
+            }
+            let cid = n_comp;
+            n_comp += 1;
+            comp[start] = cid;
+            stack.push(start);
+            while let Some(u) = stack.pop() {
+                for idx in cp[u]..cp[u + 1] {
+                    let v = ri[idx];
+                    if comp[v] == usize::MAX && vals[idx].norm_sqr() > 1e-30 {
+                        comp[v] = cid;
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+
+        let mut p_net = vec![0.0_f64; n_comp];
+        let mut p_pos = vec![0.0_f64; n_comp];
+        let mut p_neg = vec![0.0_f64; n_comp];
+        let mut b_slack = vec![0.0_f64; n_comp];
+        for p in 0..n_host {
+            let cid = comp[p];
+            let u = perm_to_dc[p];
+            if u != usize::MAX {
+                let pi = rhs[u];
+                p_net[cid] += pi;
+                if pi > 0.0 {
+                    p_pos[cid] += pi;
+                } else {
+                    p_neg[cid] += -pi;
+                }
+            } else {
+                for idx in cp[p]..cp[p + 1] {
+                    if ri[idx] != p {
+                        b_slack[cid] += vals[idx].norm();
+                    }
+                }
+            }
+        }
+        for p in 0..n_host {
+            let u = perm_to_dc[p];
+            if u == usize::MAX {
+                continue;
+            }
+            let cid = comp[p];
+            let p_abs_sum = p_pos[cid] + p_neg[cid];
+            if b_slack[cid] > 1e-9
+                && p_pos[cid] > 1e-6
+                && p_neg[cid] > 1e-6
+                && p_net[cid].abs() > 0.35 * b_slack[cid]
+                && p_abs_sum > 1e-12
+            {
+                let pi = rhs[u];
+                rhs[u] -= p_net[cid] * (pi.abs() / p_abs_sum);
+            }
+        }
+    }
+
+    // 3. Pure-matrix DC Laplacian + exact phase-shift RHS from `Y_host` + `mirror`!
+    for j in 0..n_host {
+        for idx in cp[j]..cp[j + 1] {
+            let i = ri[idx];
+            if i == j {
+                continue;
+            }
+            let y_ij = vals[idx];
+            let y_ji = vals[mirror[idx]];
+            let (b, phi_ij) = extract_dc_branch_b_phi_signed(y_ij, y_ji, signed_b);
+            if b.abs() <= 1e-15 {
+                continue;
+            }
+            let ui = perm_to_dc[i];
+            if ui == usize::MAX {
+                continue;
+            }
+            coo.push(ui, ui, b);
+            rhs[ui] += b * phi_ij;
+            let uj = perm_to_dc[j];
+            if uj != usize::MAX {
+                coo.push(ui, uj, -b);
+            } else {
+                rhs[ui] += b * pinned_theta[j];
             }
         }
     }
@@ -258,16 +352,34 @@ fn assemble_local_dc_system<S: Solve + Default + Send + Sync + 'static>(
     (n_unknown, perm_to_dc, pinned_theta, coo, rhs)
 }
 
-/// Apply solved DC angles `theta_dc` to `HostState` (preserving `|V_m|` and warming 1-port angles).
+/// Apply solved DC angles `theta_dc` to `HostState`, set voltage-pinned magnitudes from `PinVm`,
+/// optionally execute a 1-step phase-aligned linearized `Q-V` warm-up on PQ buses (`B'' dV = dQ/V`),
+/// and warm-start 1-port device internal angles.
 fn apply_dc_angles_to_host<S: Solve + Default + Send + Sync + 'static>(
     host: &mut KronHost<S>,
     perm_to_dc: &[usize],
     pinned_theta: &[f64],
     theta_dc: &[f64],
+    run_qv_warmup: bool,
 ) {
     let world = host.world_mut();
+    let grid = world.resource::<HostGrid>().clone();
     let n_host = perm_to_dc.len();
+
+    // Collect explicit `PinVm` setpoints (covers DynamicNode PV / Slack buses whose `v_init`
+    // defaults to flat `1.0` when no external warm-start state is provided).
+    let mut pin_vm_map = vec![None; n_host];
+    {
+        let mut q_vm = world.query::<(&PermIdx, &PinVm)>();
+        for (perm, vm) in q_vm.iter(world) {
+            if perm.0 < n_host {
+                pin_vm_map[perm.0] = Some(vm.target_vm_pu);
+            }
+        }
+    }
+
     let mut full_theta = vec![0.0_f64; n_host];
+    let mut full_vm = vec![1.0_f64; n_host];
     {
         let mut state = world.resource_mut::<HostState>();
         for p in 0..n_host {
@@ -276,14 +388,121 @@ fn apply_dc_angles_to_host<S: Solve + Default + Send + Sync + 'static>(
             } else {
                 pinned_theta[p]
             };
+            let vm = pin_vm_map[p].unwrap_or_else(|| state.v_m[p]).max(1e-4);
             full_theta[p] = va;
-            let vm = state.v_m[p].max(1e-4);
+            full_vm[p] = vm;
             let (sin, cos) = va.sin_cos();
             state.v_a[p] = va;
+            state.v_m[p] = vm;
             state.v[p] = Complex64::new(vm * cos, vm * sin);
             state.inv_vmag[p] = 1.0 / vm;
         }
     }
+
+    // Optional 1-step phase-aligned linearized Q-V warm-up (`B'' dV = (Q_spec - Q_calc) / |V|`)
+    // on standalone flat hosts with both PQ and voltage-pinned buses. Pulls PQ voltage magnitudes
+    // into the AC Newton basin in one O(N) sparse solve (critical on large EHV / high-shunt grids).
+    let has_1port_reactive = {
+        let n_vsc = world.query::<&VscConverter>().iter(world).count();
+        let n_st = world.query::<&Storage>().iter(world).count();
+        let n_tu = world.query::<&TerminalUnitSpec>().iter(world).count();
+        let n_sp = world.query::<&StarPlant>().iter(world).count();
+        (n_vsc + n_st + n_tu + n_sp) > 0
+    };
+    if run_qv_warmup && !has_1port_reactive {
+        let mut perm_to_pq = vec![usize::MAX; n_host];
+        let mut n_pq = 0usize;
+        let n_static = grid.n_static_buses();
+        for p in 0..n_host {
+            let is_pq = if p < n_static {
+                p < grid.npq && pin_vm_map[p].is_none()
+            } else {
+                pin_vm_map[p].is_none()
+            };
+            if is_pq {
+                perm_to_pq[p] = n_pq;
+                n_pq += 1;
+            }
+        }
+        if n_pq > 0 && n_pq < n_host {
+            let cp = grid.y_host.col_offsets();
+            let ri = grid.y_host.row_indices();
+            let vals = grid.y_host.values();
+            let mirror = &grid.mirror;
+            let alpha = world.resource::<HostState>().loading_alpha;
+
+            // Phase-aligned B'' matrix: diagonal `-Im(Y_ii)`, off-diagonal `-Im(Y_ij * exp(-j phi_ij))`
+            // (reduces identically to `-Im(Y_ij)` for non-shifting branches, and stays exact on 150-deg Yd5).
+            let mut bpp_coo = CooMatrix::<f64>::new(n_pq, n_pq);
+            for j in 0..n_host {
+                let qj = perm_to_pq[j];
+                if qj == usize::MAX {
+                    continue;
+                }
+                for idx in cp[j]..cp[j + 1] {
+                    let i = ri[idx];
+                    let qi = perm_to_pq[i];
+                    if qi == usize::MAX {
+                        continue;
+                    }
+                    let b_val = if i == j {
+                        -vals[idx].im
+                    } else {
+                        let (_, phi_ij) = extract_dc_branch_b_phi_signed(vals[idx], vals[mirror[idx]], false);
+                        if phi_ij == 0.0 {
+                            -vals[idx].im
+                        } else {
+                            let (s, c) = phi_ij.sin_cos();
+                            -(vals[idx] * Complex64::new(c, -s)).im
+                        }
+                    };
+                    if b_val.abs() > 1e-15 {
+                        bpp_coo.push(qi, qj, b_val);
+                    }
+                }
+            }
+
+            // Compute Q_calc at (full_vm, full_theta)
+            let v_vec: Vec<Complex64> = (0..n_host)
+                .map(|p| Complex64::from_polar(full_vm[p], full_theta[p]))
+                .collect();
+            let mut iv = vec![Complex64::new(0.0, 0.0); n_host];
+            for j in 0..n_host {
+                let vj = v_vec[j];
+                for idx in cp[j]..cp[j + 1] {
+                    iv[ri[idx]] += vals[idx] * vj;
+                }
+            }
+            let mut dq = vec![0.0_f64; n_pq];
+            for p in 0..n_host {
+                let qp = perm_to_pq[p];
+                if qp != usize::MAX {
+                    let s_calc = v_vec[p] * iv[p].conj();
+                    let q_spec = grid.effective_s_inj(p, alpha).im;
+                    dq[qp] = (q_spec - s_calc.im) / full_vm[p].max(0.2);
+                }
+            }
+
+            let mut rhs_cols = vec![dq];
+            if solve_dc_multi_rhs::<S>(&bpp_coo, &mut rhs_cols).is_ok() {
+                let dv = &rhs_cols[0];
+                if dv.iter().all(|x| x.is_finite()) {
+                    let mut state = world.resource_mut::<HostState>();
+                    for p in 0..n_host {
+                        let qp = perm_to_pq[p];
+                        if qp != usize::MAX {
+                            let vm = (full_vm[p] + dv[qp]).clamp(0.75, 1.25);
+                            let (sin, cos) = full_theta[p].sin_cos();
+                            state.v_m[p] = vm;
+                            state.v[p] = Complex64::new(vm * cos, vm * sin);
+                            state.inv_vmag[p] = 1.0 / vm;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // Warm-start condensed 1-port internal voltages to match their host bus's DC angle.
     {
         let mut q = world.query::<(&TerminalUnitSpec, &mut TerminalUnitState)>();
@@ -452,52 +671,65 @@ fn dc_condense_recursive<S: Solve + Default + Send + Sync + 'static>(
     }
 
     // 2. Assemble local DC Laplacian + stamp condensed grandchild DC Schur complements.
-    let (n_unknown, perm_to_dc, pinned_theta, mut coo, mut rhs) =
-        assemble_local_dc_system(host, child_tie_perms);
+    //    Try signed susceptance first (exact on negative-X 3W legs / series capacitors);
+    //    if singular, automatically fall back to strictly positive `|Y|` SPD Laplacian.
+    let allow_loss_balance = grandchildren.is_empty() && child_tie_perms.is_empty();
+    let mut build_and_solve =
+        |signed_b: bool| -> Result<(usize, Vec<usize>, Vec<f64>, Vec<Vec<f64>>), String> {
+        let (n_unknown, perm_to_dc, pinned_theta, mut coo, mut rhs) =
+            assemble_local_dc_system(host, child_tie_perms, signed_b, allow_loss_balance);
 
-    for (_, gc) in &grandchildren {
-        if gc.solved_as_island || gc.active_ties.is_empty() {
-            continue;
-        }
-        let b_act = gc.active_ties.len();
-        for r in 0..b_act {
-            let p_r = gc.active_ties[r].1;
-            let ur = perm_to_dc[p_r];
-            if ur == usize::MAX {
+        for (_, gc) in &grandchildren {
+            if gc.solved_as_island || gc.active_ties.is_empty() {
                 continue;
             }
-            rhs[ur] += gc.p_schur_rhs[r];
-            for q in 0..b_act {
-                let val = gc.b_schur[r * b_act + q];
-                if val.abs() <= 1e-15 {
+            let b_act = gc.active_ties.len();
+            for r in 0..b_act {
+                let p_r = gc.active_ties[r].1;
+                let ur = perm_to_dc[p_r];
+                if ur == usize::MAX {
                     continue;
                 }
-                let p_q = gc.active_ties[q].1;
-                let uq = perm_to_dc[p_q];
-                if uq != usize::MAX {
-                    coo.push(ur, uq, val);
-                } else {
-                    rhs[ur] -= val * pinned_theta[p_q];
+                rhs[ur] += gc.p_schur_rhs[r];
+                for q in 0..b_act {
+                    let val = gc.b_schur[r * b_act + q];
+                    if val.abs() <= 1e-15 {
+                        continue;
+                    }
+                    let p_q = gc.active_ties[q].1;
+                    let uq = perm_to_dc[p_q];
+                    if uq != usize::MAX {
+                        coo.push(ur, uq, val);
+                    } else {
+                        rhs[ur] -= val * pinned_theta[p_q];
+                    }
                 }
             }
         }
-    }
 
-    // 3. Solve `(1 + b_parent_act)` RHS columns: column 0 = theta_0, columns 1.. = tie sensitivities.
-    let b_p = parent_active_ties.len();
-    let mut rhs_cols = Vec::with_capacity(1 + b_p);
-    rhs_cols.push(rhs);
-    for &(c_perm, b_tie, _) in child_tie_perms {
-        let mut col = vec![0.0_f64; n_unknown];
-        if c_perm < perm_to_dc.len() {
-            let u = perm_to_dc[c_perm];
-            if u != usize::MAX {
-                col[u] += b_tie;
+        // 3. Solve `(1 + b_parent_act)` RHS columns: column 0 = theta_0, columns 1.. = tie sensitivities.
+        let b_p = parent_active_ties.len();
+        let mut rhs_cols = Vec::with_capacity(1 + b_p);
+        rhs_cols.push(rhs);
+        for &(c_perm, b_tie, _) in child_tie_perms {
+            let mut col = vec![0.0_f64; n_unknown];
+            if c_perm < perm_to_dc.len() {
+                let u = perm_to_dc[c_perm];
+                if u != usize::MAX {
+                    col[u] += b_tie;
+                }
             }
+            rhs_cols.push(col);
         }
-        rhs_cols.push(col);
-    }
-    solve_dc_multi_rhs::<S>(&coo, &mut rhs_cols)?;
+        solve_dc_multi_rhs::<S>(&coo, &mut rhs_cols)?;
+        Ok((n_unknown, perm_to_dc, pinned_theta, rhs_cols))
+    };
+
+    let (n_unknown, perm_to_dc, pinned_theta, mut rhs_cols) = match build_and_solve(true) {
+        Ok(v) => v,
+        Err(_) => build_and_solve(false)?,
+    };
+    let b_p = parent_active_ties.len();
 
     let theta_0 = rhs_cols.remove(0);
     let psi_cols = rhs_cols;
@@ -567,6 +799,7 @@ fn dc_recover_recursive<S: Solve + Default + Send + Sync + 'static>(
         &node.child_perm_to_dc,
         &node.child_pinned_theta,
         &theta_dc,
+        node.grandchildren.is_empty() && parent_full_theta.is_none(),
     );
 
     if node.grandchildren.is_empty() {
