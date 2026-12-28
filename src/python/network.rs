@@ -1,5 +1,6 @@
 use crate::io::pandapower::{
-    Bus, ExtGrid, Gen, Line, Load, Network, SGen, Shunt, Switch, SwitchType, Transformer,
+    Bus, BusGeodata, ExtGrid, Gen, Impedance, Line, Load, Network, SGen, Shunt, Switch, SwitchType,
+    Transformer,
 };
 use pyo3::prelude::*;
 
@@ -23,6 +24,12 @@ impl Network {
 
         if let Ok(df) = net.getattr("line") {
             self.line = Some(self.extract_lines(py, df)?);
+        }
+        if let Ok(df) = net.getattr("impedance") {
+            let imps = self.extract_impedances(py, df)?;
+            if !imps.is_empty() {
+                self.impedance = Some(imps);
+            }
         }
         if let Ok(df) = net.getattr("trafo") {
             self.trafo = Some(self.extract_trafos(py, df)?);
@@ -520,6 +527,76 @@ impl Network {
                 sn_mva: None,
                 current_source: false,
                 controllable: None,
+            })
+            .collect())
+    }
+
+    fn extract_impedances(
+        &self,
+        py: Python<'_>,
+        df: Bound<'_, PyAny>,
+    ) -> PyResult<Vec<Impedance>> {
+        let from_bus = Self::get_int_vec(&df, "from_bus")?;
+        if from_bus.is_empty() {
+            return Ok(Vec::new());
+        }
+        let to_bus = Self::get_int_vec(&df, "to_bus")?;
+        let rft_pu = Self::get_float_vec(&df, "rft_pu")?;
+        let xft_pu = Self::get_float_vec(&df, "xft_pu")?;
+        let rtf_pu = if df.hasattr("rtf_pu")? {
+            Self::get_float_vec(&df, "rtf_pu")?
+        } else {
+            rft_pu.clone()
+        };
+        let xtf_pu = if df.hasattr("xtf_pu")? {
+            Self::get_float_vec(&df, "xtf_pu")?
+        } else {
+            xft_pu.clone()
+        };
+        let gf_pu = if df.hasattr("gf_pu")? {
+            Self::get_opt_float_vec(py, &df, "gf_pu")?
+        } else {
+            vec![None; from_bus.len()]
+        };
+        let bf_pu = if df.hasattr("bf_pu")? {
+            Self::get_opt_float_vec(py, &df, "bf_pu")?
+        } else {
+            vec![None; from_bus.len()]
+        };
+        let gt_pu = if df.hasattr("gt_pu")? {
+            Self::get_opt_float_vec(py, &df, "gt_pu")?
+        } else {
+            vec![None; from_bus.len()]
+        };
+        let bt_pu = if df.hasattr("bt_pu")? {
+            Self::get_opt_float_vec(py, &df, "bt_pu")?
+        } else {
+            vec![None; from_bus.len()]
+        };
+        let sn_mva = Self::get_float_vec(&df, "sn_mva")?;
+        let in_service = Self::get_bool_vec(&df, "in_service")?;
+        let names = if df.hasattr("name")? {
+            Self::get_opt_str_vec(py, &df, "name")?
+        } else {
+            vec![None; from_bus.len()]
+        };
+
+        Ok((0..from_bus.len())
+            .map(|i| Impedance {
+                index: Some(i as i64),
+                name: names[i].clone(),
+                from_bus: from_bus[i],
+                to_bus: to_bus[i],
+                rft_pu: rft_pu[i],
+                xft_pu: xft_pu[i],
+                rtf_pu: rtf_pu[i],
+                xtf_pu: xtf_pu[i],
+                gf_pu: gf_pu[i],
+                bf_pu: bf_pu[i],
+                gt_pu: gt_pu[i],
+                bt_pu: bt_pu[i],
+                sn_mva: sn_mva[i],
+                in_service: in_service[i],
             })
             .collect())
     }

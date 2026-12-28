@@ -842,3 +842,94 @@ fn v2_smib_zero_dof_slack_host_with_gsu_plant_pv_and_vsc() {
     assert!((r_vsc.vscs[0].p_ac_mw - 50.0).abs() < 1e-8);
     assert!((r_vsc.vscs[0].q_ac_mvar - 15.0).abs() < 1e-8);
 }
+
+#[cfg(feature = "archive")]
+#[test]
+fn v2_one_line_pandapower_editor_export_and_auto_dispatch() {
+    use bevy_archive::prelude::{Archive, AuroraWorldManifest};
+    use rustpower::io::pandapower::{BusGeodata, load_csv_zip};
+    use rustpower::prelude::ecs::elements::{BusGeo, OutOfService, Port4MatPatch, TransformerDevice};
+
+    let dir = env!("CARGO_MANIFEST_DIR");
+    let mut net = load_csv_zip(&format!("{dir}/cases/IEEE118/data.zip")).unwrap();
+    net.bus_geodata = Some(
+        net.bus
+            .iter()
+            .enumerate()
+            .map(|(i, b)| BusGeodata {
+                index: Some(b.index),
+                x: i as f64 * 0.5,
+                y: -(i as f64) * 0.25,
+            })
+            .collect(),
+    );
+
+    let tmp = std::env::temp_dir().join(format!("rustpower_v2_export_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let out_toml = tmp.join("ieee118_editor.toml");
+    let out_mp = tmp.join("ieee118_editor.msgpack");
+    let state_toml = tmp.join("ieee118_editor.state.toml");
+    let res_toml = tmp.join("ieee118_editor.result.toml");
+
+    let opts = V2CaseExportOptions::for_editor()
+        .with_name("IEEE 118 Editor")
+        .with_coord_crs("planar");
+    let report = export_pandapower_to_v2_case(&net, &out_toml, &opts).unwrap();
+    assert_eq!(report.promoted_slacks, 1);
+    assert!(report.promoted_gens > 0);
+    assert_eq!(report.lifted_gsu_plants, 0);
+
+    // Verify enriched [metadata] header on TOML
+    let manifest = AuroraWorldManifest::load_from(&out_toml).unwrap();
+    let meta = manifest.metadata.as_ref().expect("metadata present");
+    assert_eq!(meta.get("schema").unwrap(), "rustpower.v2");
+    assert_eq!(meta.get("tier").unwrap(), "case");
+    assert_eq!(meta.get("rustpower_version").unwrap(), "0.6.2");
+    assert_eq!(meta.get("name").unwrap(), "IEEE 118 Editor");
+    assert_eq!(meta.get("coord_crs").unwrap(), "planar");
+    assert_eq!(meta.get("n_buses").unwrap(), 118);
+
+    // Reload via extension-dispatched `load_v2_case`, verify zero cached patches / OOS / negative i0
+    let mut loaded = load_v2_case(&out_toml).unwrap();
+    assert_eq!(loaded.query::<&BusGeo>().iter(&loaded).count(), 118);
+    assert_eq!(loaded.query::<&Port4MatPatch>().iter(&loaded).count(), 0);
+    assert_eq!(loaded.query::<&OutOfService>().iter(&loaded).count(), 0);
+    for tr in loaded.query::<&TransformerDevice>().iter(&loaded) {
+        assert!(tr.i0_percent >= 0.0, "negative i0_percent was not sanitized");
+    }
+
+    // Save MsgPack via `save_v2_case_with_options`, solve from cold start with `init_with_dc = true`
+    save_v2_case_with_options(&mut loaded, &out_mp, &opts).unwrap();
+    let mut loaded_mp = load_v2_case(&out_mp).unwrap();
+    let mut host = KronHostBuilder::<DefaultSolver>::from_v2_case(
+        &mut loaded_mp,
+        SubstructurePolicy::DualKron,
+    )
+    .unwrap()
+    .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+    .build();
+    let (st_out, res_out) = host
+        .step(
+            &SimState::default(),
+            &HostSolveOptions {
+                tol: 1e-9,
+                max_iter: 30,
+                init_with_dc: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(res_out.diagnostics.converged);
+    assert_eq!(res_out.buses.len(), 118);
+
+    // Verify extension-dispatched Tier-2 State and Tier-3 Result save/load
+    st_out.save(&state_toml).unwrap();
+    res_out.save(&res_toml).unwrap();
+    let st_back = SimState::load(&state_toml).unwrap();
+    let res_back = SimResult::load(&res_toml).unwrap();
+    assert_eq!(st_back.bus_voltages.len(), 118);
+    assert_eq!(res_back.buses.len(), 118);
+    assert!(res_back.diagnostics.converged);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

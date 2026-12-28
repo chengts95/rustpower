@@ -10,6 +10,8 @@ pub mod n1;
 pub mod network;
 pub mod qlim;
 pub mod solver;
+#[cfg(feature = "archive")]
+pub mod v2;
 
 use pyo3::prelude::*;
 
@@ -107,6 +109,7 @@ pub fn rustpower(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<crate::io::pandapower::Network>()?;
     m.add_class::<crate::io::pandapower::Bus>()?;
     m.add_class::<crate::io::pandapower::Line>()?;
+    m.add_class::<crate::io::pandapower::Impedance>()?;
     m.add_class::<crate::io::pandapower::Transformer>()?;
     m.add_class::<crate::io::pandapower::Load>()?;
     m.add_class::<crate::io::pandapower::Gen>()?;
@@ -143,5 +146,9 @@ pub fn rustpower(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(features, m)?)?;
     m.add_function(wrap_pyfunction!(n1_cuda_status, m)?)?;
     m.add_function(wrap_pyfunction!(load_csv_zip, m)?)?;
+
+    #[cfg(feature = "archive")]
+    v2::register_v2_module(py, m)?;
+
     Ok(())
 }

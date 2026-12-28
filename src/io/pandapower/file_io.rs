@@ -315,6 +315,7 @@ pub struct Transformer {
     pub pfe_kw: f64,
     pub shift_degree: f64,
     pub sn_mva: f64,
+    #[serde(default)]
     pub tap_phase_shifter: bool,
     pub vn_hv_kv: f64,
     pub vn_lv_kv: f64,
@@ -833,6 +834,9 @@ fn load_pandapower_element_json<T: serde::de::DeserializeOwned>(
 
     let rows = map.get("data").and_then(|v| v.as_array()).unwrap();
 
+    const INT_COLS: &[&str] = &[
+        "step", "max_step", "parallel", "bus", "from_bus", "to_bus", "hv_bus", "lv_bus",
+    ];
     for (index, row) in rows.iter().enumerate() {
         let obj: Map<String, Value> = Map::new();
         let mut obj: Map<String, Value> =
@@ -841,7 +845,15 @@ fn load_pandapower_element_json<T: serde::de::DeserializeOwned>(
                 .zip(row.as_array().unwrap().iter())
                 .fold(obj, |mut acc, (k, v)| {
                     let key = k.as_str().unwrap();
-                    let value = v.to_owned();
+                    let value = if INT_COLS.contains(&key)
+                        && let Some(f) = v.as_f64()
+                        && f.is_finite()
+                        && f.fract() == 0.0
+                    {
+                        Value::Number(serde_json::Number::from(f as i64))
+                    } else {
+                        v.to_owned()
+                    };
                     acc.insert(key.to_string(), value);
                     acc
                 });

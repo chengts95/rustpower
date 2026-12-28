@@ -26,7 +26,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::basic::ecs::{elements::*, post_processing::*};
 
-use super::{constraint_world::*, plugins::*, subdomain::*, subworld_archive::*, v2_model::*};
+use super::{
+    constraint_world::*, plugins::*, subdomain::*, subworld_archive::*, v2_lifter::*, v2_model::*,
+};
 
 // ============================================================================
 // Arrow/JSON-Lossless Flat Wire DTOs (for ±f64::INFINITY & nested structs)
@@ -1033,4 +1035,414 @@ impl SimResult {
         let mut world = apply_archive_fresh(&archive, &reg)?;
         Ok(Self::from_world(&mut world))
     }
+
+    /// Save Tier-3 [`SimResult`] auto-dispatching container format by file extension
+    /// (`.toml`, `.msgpack`/`.mpk`, or `.zip` under feature `arrow`).
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        match detect_archive_format(path.as_ref())? {
+            V2ArchiveFormat::Toml => self.save_toml(path),
+            V2ArchiveFormat::MsgPack => self.save_msgpack(path),
+            #[cfg(feature = "arrow")]
+            V2ArchiveFormat::ArrowZip => self.save_arrow_zip(path),
+        }
+    }
+
+    /// Load Tier-3 [`SimResult`] auto-dispatching container format by file extension.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        match detect_archive_format(path.as_ref())? {
+            V2ArchiveFormat::Toml => Self::load_toml(path),
+            V2ArchiveFormat::MsgPack => Self::load_msgpack(path),
+            #[cfg(feature = "arrow")]
+            V2ArchiveFormat::ArrowZip => Self::load_arrow_zip(path),
+        }
+    }
+}
+
+impl SimState {
+    /// Save Tier-2 [`SimState`] auto-dispatching container format by file extension
+    /// (`.toml`, `.msgpack`/`.mpk`, or `.zip` under feature `arrow`).
+    pub fn save(&self, path: impl AsRef<Path>) -> Result<(), String> {
+        match detect_archive_format(path.as_ref())? {
+            V2ArchiveFormat::Toml => self.save_toml(path),
+            V2ArchiveFormat::MsgPack => self.save_msgpack(path),
+            #[cfg(feature = "arrow")]
+            V2ArchiveFormat::ArrowZip => self.save_arrow_zip(path),
+        }
+    }
+
+    /// Load Tier-2 [`SimState`] auto-dispatching container format by file extension.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, String> {
+        match detect_archive_format(path.as_ref())? {
+            V2ArchiveFormat::Toml => Self::load_toml(path),
+            V2ArchiveFormat::MsgPack => Self::load_msgpack(path),
+            #[cfg(feature = "arrow")]
+            V2ArchiveFormat::ArrowZip => Self::load_arrow_zip(path),
+        }
+    }
+}
+
+// ============================================================================
+// High-Level User-Facing v2 Case Sanitization, Metadata & One-Line Export API
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum V2ArchiveFormat {
+    Toml,
+    MsgPack,
+    #[cfg(feature = "arrow")]
+    ArrowZip,
+}
+
+fn detect_archive_format(path: &Path) -> Result<V2ArchiveFormat, String> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "toml" => Ok(V2ArchiveFormat::Toml),
+        "msgpack" | "mpk" => Ok(V2ArchiveFormat::MsgPack),
+        #[cfg(feature = "arrow")]
+        "zip" => Ok(V2ArchiveFormat::ArrowZip),
+        #[cfg(not(feature = "arrow"))]
+        "zip" => Err(
+            "Arrow .zip archive requires the `arrow` feature; use `.toml` or `.msgpack`".into(),
+        ),
+        other => Err(format!(
+            "unsupported v2 archive extension `.{other}` (expected `.toml`, `.msgpack`, or `.zip`)"
+        )),
+    }
+}
+
+/// Configuration for preparing and exporting a clean Tier-1 RustPower v2 `Case` archive.
+#[derive(Clone, Debug)]
+pub struct V2CaseExportOptions {
+    /// Import legacy generator `PQLim` bounds onto `LocalReactiveCtrl` (`enforce_limits = true`).
+    pub import_q_limits: bool,
+    /// Condense degree-1 GSU generator bars into 1-port [`GsuPlant`] substructures.
+    /// Defaults to `true` for solver/research workflows and `false` in [`Self::for_editor`].
+    pub lift_degree1_gsu_plants: bool,
+    /// Mark unbounded PV/Slack buses as `StaticNode` instead of `DynamicNode`.
+    pub mark_unbounded_static: bool,
+    /// Despawn `OutOfService` entities before export (default `false`; `true` in [`Self::for_editor`]).
+    pub drop_out_of_service: bool,
+    /// Convert any raw patch-only `(FromBus, ToBus, Port4MatPatch)` branches losslessly into
+    /// first-class [`PiBranch`] entities and strip cached `Port4MatPatch` from `Line`/`Trafo`
+    /// entities so Tier-1 `Case` files contain only pure physical parameters.
+    pub strip_cached_patches: bool,
+    /// Sanitize negative `TransformerDevice.i0_percent` via `.abs()` (bit-for-bit identical `Y_bus`).
+    pub sanitize_negative_i0: bool,
+    /// Optional human-readable case name stamped into `[metadata].name`.
+    pub name: Option<String>,
+    /// Optional coordinate reference system tag stamped into `[metadata].coord_crs`
+    /// (e.g. `"wgs84"`, `"planar"`, `"none"`).
+    pub coord_crs: Option<String>,
+}
+
+impl Default for V2CaseExportOptions {
+    fn default() -> Self {
+        Self {
+            import_q_limits: true,
+            lift_degree1_gsu_plants: true,
+            mark_unbounded_static: false,
+            drop_out_of_service: false,
+            strip_cached_patches: true,
+            sanitize_negative_i0: true,
+            name: None,
+            coord_crs: None,
+        }
+    }
+}
+
+impl V2CaseExportOptions {
+    /// Preset tailored for visual grid editors & simulators: preserves all explicit buses
+    /// (`lift_degree1_gsu_plants = false`), drops `OutOfService` rows, sanitizes negative
+    /// `trafo.i0_percent`, and strips internal `Port4MatPatch` caches (converting patch-only
+    /// branches losslessly into [`PiBranch`]).
+    pub fn for_editor() -> Self {
+        Self {
+            lift_degree1_gsu_plants: false,
+            drop_out_of_service: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    pub fn with_coord_crs(mut self, crs: impl Into<String>) -> Self {
+        self.coord_crs = Some(crs.into());
+        self
+    }
+}
+
+/// Convert any patch-only `(FromBus, ToBus, Port4MatPatch)` branch without a first-class
+/// `LineParams` / `TransformerDevice` / `PiBranch` component into an exact [`PiBranch`].
+fn convert_raw_patches_to_pi_branch(world: &mut World) {
+    let Some(common) = world.get_resource::<PFCommonData>() else {
+        return;
+    };
+    let inv_sbase = 1.0 / common.sbase;
+
+    let mut bus_vn: HashMap<i64, f64> = HashMap::new();
+    {
+        let mut q = world.query::<(&BusID, &VNominal)>();
+        for (bid, vn) in q.iter(world) {
+            bus_vn.insert(bid.0, vn.0.0);
+        }
+    }
+
+    let raw_branches: Vec<(Entity, i64, Port4MatPatch)> = {
+        let mut q = world.query_filtered::<(Entity, &FromBus, &Port4MatPatch), (
+            Without<LineParams>,
+            Without<TransformerDevice>,
+            Without<PiBranch>,
+            With<ToBus>,
+        )>();
+        q.iter(world).map(|(e, f, p)| (e, f.0, p.clone())).collect()
+    };
+
+    for (ent, f_bus, patch) in raw_branches {
+        let vn = bus_vn.get(&f_bus).copied().unwrap_or(100.0);
+        let z_base = (vn * vn) * inv_sbase;
+        let y_pu = patch.0.scale(z_base);
+        let y12 = y_pu[(0, 1)];
+        let y21 = y_pu[(1, 0)];
+        let pb = if (y12 - y21).norm() > 1e-11 * y12.norm().max(y21.norm()).max(1e-15)
+            && (y12.norm() - y21.norm()).abs() <= 1e-9 * y12.norm().max(1e-15)
+        {
+            let mut phi = 0.5 * (y12 * y21.conj()).arg();
+            let (s, c) = phi.sin_cos();
+            let mut y_s = (-y12) * Complex64::new(c, -s);
+            if y_s.im > 0.0 {
+                phi += std::f64::consts::PI;
+                if phi > std::f64::consts::PI {
+                    phi -= 2.0 * std::f64::consts::PI;
+                }
+                let (s2, c2) = phi.sin_cos();
+                y_s = (-y12) * Complex64::new(c2, -s2);
+            }
+            let z_s = Complex64::new(1.0, 0.0) / y_s;
+            let y_sh_f = y_pu[(0, 0)] - y_s;
+            let y_sh_t = y_pu[(1, 1)] - y_s;
+            PiBranch::symmetric(
+                z_s.re,
+                z_s.im,
+                y_sh_f.re,
+                y_sh_f.im,
+                y_sh_t.re,
+                y_sh_t.im,
+                1.0,
+                phi.to_degrees(),
+                1.0,
+                0.0,
+            )
+        } else {
+            PiBranch::from_admittance_matrix_pu(y_pu, 0.0)
+        };
+        world
+            .entity_mut(ent)
+            .remove::<Port4MatPatch>()
+            .insert(pb);
+    }
+}
+
+/// Remove cached `Port4MatPatch` components from first-class `LineParams`/`TransformerDevice`/`PiBranch`
+/// entities and clean up any transient `EShunt` helper entities.
+fn strip_cached_branch_patches(world: &mut World) {
+    let patch_ents: Vec<Entity> = {
+        let mut q = world.query_filtered::<Entity, (
+            With<Port4MatPatch>,
+            Or<(With<LineParams>, With<TransformerDevice>, With<PiBranch>)>,
+        )>();
+        q.iter(world).collect()
+    };
+    for e in patch_ents {
+        world.entity_mut(e).remove::<Port4MatPatch>();
+    }
+    let eshunt_ents: Vec<Entity> = {
+        let mut q = world.query_filtered::<Entity, With<EShunt>>();
+        q.iter(world).collect()
+    };
+    for e in eshunt_ents {
+        let _ = world.despawn(e);
+    }
+}
+
+/// Prepare any ECS `World` in-place into a sanitized, lifted Tier-1 RustPower v2 `Case` World.
+pub fn prepare_world_for_v2_case(
+    world: &mut World,
+    opts: &V2CaseExportOptions,
+) -> Result<V1ToV2LiftReport, String> {
+    if opts.sanitize_negative_i0 {
+        let mut q = world.query::<&mut TransformerDevice>();
+        for mut tr in q.iter_mut(world) {
+            if tr.i0_percent < 0.0 {
+                tr.i0_percent = tr.i0_percent.abs();
+            }
+        }
+    }
+    if opts.drop_out_of_service {
+        let oos_ents: Vec<Entity> = {
+            let mut q = world.query_filtered::<Entity, With<OutOfService>>();
+            q.iter(world).collect()
+        };
+        for e in oos_ents {
+            let _ = world.despawn(e);
+        }
+    }
+    if opts.strip_cached_patches {
+        convert_raw_patches_to_pi_branch(world);
+    }
+
+    let report = lift_v1_world_to_v2_case(
+        world,
+        V1ToV2LiftOptions {
+            import_q_limits: opts.import_q_limits,
+            lift_degree1_gsu_plants: opts.lift_degree1_gsu_plants,
+            mark_unbounded_static: opts.mark_unbounded_static,
+        },
+    )?;
+
+    if opts.strip_cached_patches {
+        strip_cached_branch_patches(world);
+    }
+    Ok(report)
+}
+
+fn build_v2_case_metadata(
+    case_world: &mut World,
+    opts: &V2CaseExportOptions,
+) -> HashMap<String, serde_json::Value> {
+    let mut meta = v2_aurora_metadata("case");
+    if let Some(name) = &opts.name {
+        meta.insert("name".to_string(), serde_json::json!(name));
+    }
+    let n_buses = case_world.query::<&BusID>().iter(case_world).count();
+    let n_geo = case_world.query::<&BusGeo>().iter(case_world).count();
+    let n_branches = case_world
+        .query_filtered::<Entity, Or<(
+            With<LineParams>,
+            With<TransformerDevice>,
+            With<PiBranch>,
+            With<Port4MatPatch>,
+            With<Trafo3W>,
+        )>>()
+        .iter(case_world)
+        .count();
+    meta.insert("n_buses".to_string(), serde_json::json!(n_buses));
+    meta.insert("n_branches".to_string(), serde_json::json!(n_branches));
+    if let Some(common) = case_world.get_resource::<PFCommonData>() {
+        meta.insert("sbase_mva".to_string(), serde_json::json!(common.sbase));
+    }
+    if let Some(crs) = &opts.coord_crs {
+        meta.insert("coord_crs".to_string(), serde_json::json!(crs));
+    } else if n_geo == 0 {
+        meta.insert("coord_crs".to_string(), serde_json::json!("none"));
+    }
+    meta
+}
+
+/// Save an already-prepared Tier-1 v2 `Case` World, auto-dispatching `.toml` / `.msgpack` / `.zip`
+/// by file extension and stamping enriched `[metadata]` on TOML archives.
+pub fn save_v2_case_with_options(
+    case_world: &mut World,
+    path: impl AsRef<Path>,
+    opts: &V2CaseExportOptions,
+) -> Result<(), String> {
+    let path = path.as_ref();
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create_dir_all({}) failed: {e}", parent.display()))?;
+    }
+    match detect_archive_format(path)? {
+        V2ArchiveFormat::Toml => {
+            let reg = build_v2_case_registry();
+            let mut archive = AuroraWorldManifest::create(case_world, &reg)
+                .map_err(|e| format!("v2 case manifest create failed: {e}"))?;
+            archive.metadata = Some(build_v2_case_metadata(case_world, opts));
+            archive
+                .save_to(path)
+                .map_err(|e| format!("save_v2_case_with_options({}) failed: {e}", path.display()))
+        }
+        V2ArchiveFormat::MsgPack => save_v2_case_msgpack(case_world, path),
+        #[cfg(feature = "arrow")]
+        V2ArchiveFormat::ArrowZip => save_v2_case_arrow_zip(case_world, path),
+    }
+}
+
+/// Load a Tier-1 v2 `Case` World, auto-dispatching `.toml` / `.msgpack` / `.zip` by file extension.
+pub fn load_v2_case(path: impl AsRef<Path>) -> Result<World, String> {
+    match detect_archive_format(path.as_ref())? {
+        V2ArchiveFormat::Toml => load_v2_case_toml(path),
+        V2ArchiveFormat::MsgPack => load_v2_case_msgpack(path),
+        #[cfg(feature = "arrow")]
+        V2ArchiveFormat::ArrowZip => load_v2_case_arrow_zip(path),
+    }
+}
+
+/// Sanitize, lift, and export any ECS `World` into a Tier-1 v2 `Case` archive
+/// (`.toml`, `.msgpack`, or `.zip`). Returns the [`V1ToV2LiftReport`] including extracted
+/// Tier-2 `initial_state` so callers may optionally save a companion `State` archive.
+pub fn export_v2_case_from_world(
+    world: &mut World,
+    path: impl AsRef<Path>,
+    opts: &V2CaseExportOptions,
+) -> Result<V1ToV2LiftReport, String> {
+    let report = prepare_world_for_v2_case(world, opts)?;
+    save_v2_case_with_options(world, path, opts)?;
+    Ok(report)
+}
+
+/// Build a clean, lifted Tier-1 v2 `Case` `World` directly from a [`crate::io::pandapower::Network`]
+/// without invoking legacy v1 power-flow initialization.
+pub fn build_v2_case_world_from_pandapower(
+    net: &crate::io::pandapower::Network,
+    opts: &V2CaseExportOptions,
+) -> Result<(World, V1ToV2LiftReport), String> {
+    use crate::io::pandapower::ecs_net_conv::LoadPandapowerNet;
+    let mut world = World::new();
+    world.try_load_pandapower_net(net)?;
+    let report = prepare_world_for_v2_case(&mut world, opts)?;
+    Ok((world, report))
+}
+
+/// One-line export from a [`crate::io::pandapower::Network`] directly to a Tier-1 v2 `Case`
+/// archive (`.toml`, `.msgpack`, or `.zip`).
+pub fn export_pandapower_to_v2_case(
+    net: &crate::io::pandapower::Network,
+    path: impl AsRef<Path>,
+    opts: &V2CaseExportOptions,
+) -> Result<V1ToV2LiftReport, String> {
+    let (mut world, report) = build_v2_case_world_from_pandapower(net, opts)?;
+    save_v2_case_with_options(&mut world, path, opts)?;
+    Ok(report)
+}
+
+/// Build a clean, lifted Tier-1 v2 `Case` `World` directly from a PSS/E v33 `.raw` file
+/// (preserving first-class `PiBranch` and `Trafo3W`, without invoking legacy v1 PF).
+pub fn build_v2_case_world_from_psse_raw(
+    raw_path: impl AsRef<Path>,
+    opts: &V2CaseExportOptions,
+) -> Result<(World, V1ToV2LiftReport), String> {
+    use crate::io::psse::{LoadPsseCase, PsseRawCase};
+    let psse = PsseRawCase::from_file(raw_path)?;
+    let mut world = World::new();
+    let _summary = world.try_load_psse_case(&psse)?;
+    let report = prepare_world_for_v2_case(&mut world, opts)?;
+    Ok((world, report))
+}
+
+/// One-line export from a PSS/E v33 `.raw` file directly to a Tier-1 v2 `Case` archive
+/// (`.toml`, `.msgpack`, or `.zip`).
+pub fn export_psse_raw_to_v2_case(
+    raw_path: impl AsRef<Path>,
+    path: impl AsRef<Path>,
+    opts: &V2CaseExportOptions,
+) -> Result<V1ToV2LiftReport, String> {
+    let (mut world, report) = build_v2_case_world_from_psse_raw(raw_path, opts)?;
+    save_v2_case_with_options(&mut world, path, opts)?;
+    Ok(report)
 }
