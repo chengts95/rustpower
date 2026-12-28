@@ -837,7 +837,8 @@ fn load_pandapower_element_json<T: serde::de::DeserializeOwned>(
     const INT_COLS: &[&str] = &[
         "step", "max_step", "parallel", "bus", "from_bus", "to_bus", "hv_bus", "lv_bus",
     ];
-    for (index, row) in rows.iter().enumerate() {
+    let row_indices = map.get("index").and_then(|v| v.as_array());
+    for (row_pos, row) in rows.iter().enumerate() {
         let obj: Map<String, Value> = Map::new();
         let mut obj: Map<String, Value> =
             headers
@@ -858,9 +859,21 @@ fn load_pandapower_element_json<T: serde::de::DeserializeOwned>(
                     acc
                 });
 
+        let df_index = row_indices
+            .and_then(|arr| arr.get(row_pos))
+            .and_then(|v| {
+                v.as_i64()
+                    .or_else(|| {
+                        v.as_f64()
+                            .filter(|f| f.is_finite() && f.fract() == 0.0)
+                            .map(|f| f as i64)
+                    })
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<i64>().ok()))
+            })
+            .unwrap_or(row_pos as i64);
         obj.insert(
             "index".to_string(),
-            Value::Number(serde_json::Number::from(index as i64)),
+            Value::Number(serde_json::Number::from(df_index)),
         );
 
         let elem: T = serde_json::from_value(obj.clone().into()).unwrap();
@@ -879,6 +892,18 @@ pub fn load_pandapower_json_obj(json: &Map<String, Value>) -> Network {
     let object: &Map<String, Value> = json.get("_object").and_then(|v| v.as_object()).unwrap();
 
     let mut net = Network::default();
+    if let Some(sn) = object.get("sn_mva").and_then(|v| v.as_f64())
+        && sn.is_finite()
+        && sn > 0.0
+    {
+        net.sn_mva = sn;
+    }
+    if let Some(f_hz) = object.get("f_hz").and_then(|v| v.as_f64())
+        && f_hz.is_finite()
+        && f_hz > 0.0
+    {
+        net.f_hz = f_hz;
+    }
     net.bus = load_pandapower_element_json(object, "bus").unwrap();
     read_json_network!(net, object, {
         r#gen: "gen",
@@ -973,5 +998,32 @@ mod tests {
         let folder = format!("{}/cases/IEEE118", dir);
         let name = folder.to_owned() + "/data.zip";
         let _net = load_csv_zip(&name).unwrap();
+    }
+
+    #[test]
+    fn test_pandapower_json_preserves_dataframe_index_sn_mva_and_f_hz() {
+        let bus_table = serde_json::json!({
+            "columns": ["name", "vn_kv", "type", "zone", "in_service"],
+            "index": [0, 1, 10, 100],
+            "data": [
+                ["B0", 110.0, "b", null, true],
+                ["B1", 110.0, "b", null, true],
+                ["B10", 110.0, "b", null, true],
+                ["B100", 110.0, "b", null, true]
+            ]
+        })
+        .to_string();
+        let json = serde_json::json!({
+            "_object": {
+                "sn_mva": 50.0,
+                "f_hz": 50.0,
+                "bus": { "_object": bus_table }
+            }
+        });
+        let net = load_pandapower_json_obj(json.as_object().unwrap());
+        assert_eq!(net.sn_mva, 50.0);
+        assert_eq!(net.f_hz, 50.0);
+        let ids: Vec<i64> = net.bus.iter().map(|b| b.index).collect();
+        assert_eq!(ids, vec![0, 1, 10, 100]);
     }
 }

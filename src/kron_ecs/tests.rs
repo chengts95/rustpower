@@ -895,3 +895,87 @@ fn bordered_batch_matches_columns_and_damped_fallback() {
         }
     }
 }
+
+#[test]
+fn box_mcp_adjacent_face_transition_prevents_lower_upper_leap() {
+    use super::math::{classify_local_box_mcp, classify_scalar_rvc};
+    use crate::qlim::kernels::{BoxBranch, LocalPvMode, RemoteMode, classify_local_pv};
+    use crate::qlim::model::LocalPvSpec;
+
+    let cfg = QlimControlConfig::default();
+
+    // High gamma (e.g. GSU leaf |B_ii| >> S_true) at Lower with V < V_set must step to Interior,
+    // never leap straight from Lower to Upper across a non-empty [lo, hi] interval.
+    let mut b = BoxBranch::Lower;
+    assert_eq!(
+        cfg.select_box(&mut b, -0.03, 1.00, 1.04, -0.03, 0.23, 900.0, true),
+        (true, 0.0)
+    );
+    assert_eq!(b, BoxBranch::Interior);
+
+    // Symmetric Upper -> Interior check when V > V_set.
+    let mut b = BoxBranch::Upper;
+    assert_eq!(
+        cfg.select_box(&mut b, 0.23, 1.07, 1.04, -0.03, 0.23, 900.0, true),
+        (true, 0.0)
+    );
+    assert_eq!(b, BoxBranch::Interior);
+
+    // Degenerate zero-width box (lo == hi): stays clamped without forcing Interior.
+    let mut b = BoxBranch::Lower;
+    assert_eq!(
+        cfg.select_box(&mut b, 0.0, 1.00, 1.04, 0.0, 0.0, 900.0, true),
+        (false, 0.0)
+    );
+    assert_eq!(b, BoxBranch::Upper);
+
+    // Matching behavior on local_box_mcp, classify_local_pv, and classify_scalar_rvc.
+    assert_eq!(
+        classify_local_box_mcp(
+            -0.03,
+            1.00,
+            1.04,
+            -0.03,
+            0.23,
+            900.0,
+            LocalPvMode::QMin,
+            true
+        ),
+        LocalPvMode::Pv
+    );
+    let spec = LocalPvSpec {
+        perm_bus: 0,
+        orig_bus: 0,
+        v_set_pu: 1.04,
+        q_fixed_pu: 0.0,
+        q_min_pu: -0.03,
+        q_max_pu: 0.23,
+        b_scale: 900.0,
+    };
+    assert_eq!(
+        classify_local_pv(0.23, 1.07, &spec, 900.0, LocalPvMode::QMax, true),
+        LocalPvMode::Pv
+    );
+    let (rm, rphi) = classify_scalar_rvc(
+        -0.03,
+        1.00,
+        1.04,
+        -0.03,
+        0.23,
+        900.0,
+        RemoteMode::AtMin,
+        true,
+    );
+    assert_eq!(rm, RemoteMode::Regulating);
+    assert!((rphi - 900.0 * (1.00 - 1.04)).abs() < 1e-12);
+
+    // One-way mode (allow_pv_release = false) preserves the bound instead of releasing.
+    let mut one_way = cfg;
+    one_way.allow_pv_release = false;
+    let mut b = BoxBranch::Lower;
+    assert_eq!(
+        one_way.select_box(&mut b, -0.03, 1.00, 1.04, -0.03, 0.23, 900.0, true),
+        (false, -0.03)
+    );
+    assert_eq!(b, BoxBranch::Lower);
+}

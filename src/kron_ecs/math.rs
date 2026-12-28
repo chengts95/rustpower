@@ -106,9 +106,19 @@ pub(crate) fn classify_local_box_mcp(
     prev_mode: LocalPvMode,
     allow_release: bool,
 ) -> LocalPvMode {
-    crate::qlim::kernels::evaluate_box_mcp(q_gen, v_mag, v_set_pu, q_min_pu, q_max_pu, gamma)
-        .branch
-        .local(prev_mode, allow_release)
+    let mut br =
+        crate::qlim::kernels::evaluate_box_mcp(q_gen, v_mag, v_set_pu, q_min_pu, q_max_pu, gamma)
+            .branch;
+    if q_max_pu > q_min_pu
+        && matches!(
+            (prev_mode, br),
+            (LocalPvMode::QMin, crate::qlim::kernels::BoxBranch::Upper)
+                | (LocalPvMode::QMax, crate::qlim::kernels::BoxBranch::Lower)
+        )
+    {
+        br = crate::qlim::kernels::BoxBranch::Interior;
+    }
+    br.local(prev_mode, allow_release)
 }
 
 /// Semismooth Box-MCP classifier for a scalar remote/POI voltage controller (`lambda in [min, max]`).
@@ -130,7 +140,14 @@ pub(crate) fn classify_scalar_rvc(
     }
     use crate::qlim::kernels::{BoxBranch, evaluate_box_mcp};
     let ev = evaluate_box_mcp(lam, v_mag, v_set_pu, lambda_min, lambda_max, gamma);
-    let mode = match ev.branch {
+    let mut br = ev.branch;
+    if matches!(
+        (prev_mode, br),
+        (RemoteMode::AtMin, BoxBranch::Upper) | (RemoteMode::AtMax, BoxBranch::Lower)
+    ) {
+        br = BoxBranch::Interior;
+    }
+    let mode = match br {
         BoxBranch::Lower => RemoteMode::AtMin,
         BoxBranch::Upper => RemoteMode::AtMax,
         BoxBranch::Interior if !allow_release => {
@@ -140,7 +157,12 @@ pub(crate) fn classify_scalar_rvc(
         }
         BoxBranch::Interior => RemoteMode::Regulating,
     };
-    (mode, ev.phi)
+    let phi = if br == ev.branch {
+        ev.phi
+    } else {
+        gamma * (v_mag - v_set_pu)
+    };
+    (mode, phi)
 }
 
 /// Residual on a prescribed smooth extension, even across a switching surface.

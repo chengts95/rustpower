@@ -144,11 +144,21 @@ impl QlimControlConfig {
         enforce: bool,
     ) -> (bool, f64) {
         if self.purpose.allows_reclassify() {
-            let next = evaluate_box_mcp(m, x, target, lo, hi, gamma).branch;
+            let mut next = evaluate_box_mcp(m, x, target, lo, hi, gamma).branch;
             if !enforce {
                 *branch = BoxBranch::Interior;
-            } else if next != BoxBranch::Interior || self.allows_release() {
-                *branch = next;
+            } else {
+                if hi > lo
+                    && matches!(
+                        (*branch, next),
+                        (BoxBranch::Lower, BoxBranch::Upper) | (BoxBranch::Upper, BoxBranch::Lower)
+                    )
+                {
+                    next = BoxBranch::Interior;
+                }
+                if next != BoxBranch::Interior || self.allows_release() {
+                    *branch = next;
+                }
             }
         }
         branch.limit(lo, hi)

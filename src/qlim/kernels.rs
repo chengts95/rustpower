@@ -89,7 +89,7 @@ pub(crate) fn classify_local_pv(
     prev_mode: LocalPvMode,
     allow_release: bool,
 ) -> LocalPvMode {
-    evaluate_box_mcp(
+    let mut br = evaluate_box_mcp(
         q_gen,
         v_mag,
         spec.v_set_pu,
@@ -97,8 +97,16 @@ pub(crate) fn classify_local_pv(
         spec.q_max_pu,
         gamma,
     )
-    .branch
-    .local(prev_mode, allow_release)
+    .branch;
+    if spec.q_max_pu > spec.q_min_pu
+        && matches!(
+            (prev_mode, br),
+            (LocalPvMode::QMin, BoxBranch::Upper) | (LocalPvMode::QMax, BoxBranch::Lower)
+        )
+    {
+        br = BoxBranch::Interior;
+    }
+    br.local(prev_mode, allow_release)
 }
 
 /// Use an inward derivative at a clamped endpoint only if no member is
