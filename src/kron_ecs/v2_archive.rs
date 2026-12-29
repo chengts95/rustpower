@@ -1194,17 +1194,19 @@ fn convert_raw_patches_to_pi_branch(world: &mut World) {
         }
     }
 
-    let raw_branches: Vec<(Entity, i64, Port4MatPatch)> = {
-        let mut q = world.query_filtered::<(Entity, &FromBus, &Port4MatPatch), (
+    let raw_branches: Vec<(Entity, i64, Port4MatPatch, f64)> = {
+        let mut q = world.query_filtered::<(Entity, &FromBus, &Port4MatPatch, Option<&SnMva>), (
             Without<LineParams>,
             Without<TransformerDevice>,
             Without<PiBranch>,
             With<ToBus>,
         )>();
-        q.iter(world).map(|(e, f, p)| (e, f.0, p.clone())).collect()
+        q.iter(world)
+            .map(|(e, f, p, sn)| (e, f.0, p.clone(), sn.map_or(0.0, |s| s.0.max(0.0))))
+            .collect()
     };
 
-    for (ent, f_bus, patch) in raw_branches {
+    for (ent, f_bus, patch, rate_a_mva) in raw_branches {
         let vn = bus_vn.get(&f_bus).copied().unwrap_or(100.0);
         let z_base = (vn * vn) * inv_sbase;
         let y_pu = patch.0.scale(z_base);
@@ -1237,10 +1239,10 @@ fn convert_raw_patches_to_pi_branch(world: &mut World) {
                 1.0,
                 phi.to_degrees(),
                 1.0,
-                0.0,
+                rate_a_mva,
             )
         } else {
-            PiBranch::from_admittance_matrix_pu(y_pu, 0.0)
+            PiBranch::from_admittance_matrix_pu(y_pu, rate_a_mva)
         };
         world
             .entity_mut(ent)

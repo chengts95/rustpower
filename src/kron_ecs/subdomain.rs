@@ -3830,10 +3830,12 @@ pub fn tear_v2_case_into_composite(
     }
 
     // 6. Partition 2-port branches into internal branches vs exact `TieBranchCase`s.
+    const SQRT3: f64 = 1.7320508075688772;
     let mut next_tie_id = 1u64;
     let push_tie = |from: i64,
                     to: i64,
                     y2: Matrix2<Complex64>,
+                    rate_a_mva: f64,
                     owner: &HashMap<i64, Option<usize>>,
                     key_to_slot: &HashMap<usize, usize>,
                     sub_ties: &mut [Vec<TieBranchCase>],
@@ -3848,7 +3850,7 @@ pub fn tear_v2_case_into_composite(
                     id,
                     parent_bus: from,
                     child_bus: to,
-                    branch: PiBranch::from_admittance_matrix_pu(y2, 0.0),
+                    branch: PiBranch::from_admittance_matrix_pu(y2, rate_a_mva.max(0.0)),
                 });
             }
             (Some(k), None) => {
@@ -3860,7 +3862,7 @@ pub fn tear_v2_case_into_composite(
                     id,
                     parent_bus: to,
                     child_bus: from,
-                    branch: PiBranch::from_admittance_matrix_pu(y_swapped, 0.0),
+                    branch: PiBranch::from_admittance_matrix_pu(y_swapped, rate_a_mva.max(0.0)),
                 });
             }
             _ => {}
@@ -3890,10 +3892,16 @@ pub fn tear_v2_case_into_composite(
             } else {
                 let vn = bus_vnom.get(&f.0).copied().unwrap_or(1.0);
                 let y2 = patch.0.scale((vn * vn) * inv_sbase);
+                let rate_a_mva = if lp.max_i_ka > 0.0 {
+                    SQRT3 * vn * lp.max_i_ka * (lp.parallel.max(1) as f64) * lp.df.max(0.0)
+                } else {
+                    0.0
+                };
                 push_tie(
                     f.0,
                     t.0,
                     y2,
+                    rate_a_mva,
                     &owner,
                     &key_to_slot,
                     &mut sub_ties,
@@ -3926,10 +3934,16 @@ pub fn tear_v2_case_into_composite(
             } else {
                 let vn = dev.vn_lv_kv;
                 let y2 = patch.0.scale((vn * vn) * inv_sbase);
+                let rate_a_mva = if dev.sn_mva > 0.0 {
+                    dev.sn_mva * (dev.parallel.max(1) as f64) * dev.df.max(0.0)
+                } else {
+                    0.0
+                };
                 push_tie(
                     f.0,
                     t.0,
                     y2,
+                    rate_a_mva,
                     &owner,
                     &key_to_slot,
                     &mut sub_ties,
@@ -3960,6 +3974,7 @@ pub fn tear_v2_case_into_composite(
                     f.0,
                     t.0,
                     br.admittance_matrix_pu(),
+                    br.rate_a_mva,
                     &owner,
                     &key_to_slot,
                     &mut sub_ties,

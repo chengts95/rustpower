@@ -106,6 +106,9 @@ pub struct PsseBranch {
     pub r_pu: f64,
     pub x_pu: f64,
     pub b_pu: f64,
+    pub rate_a_mva: f64,
+    pub rate_b_mva: f64,
+    pub rate_c_mva: f64,
     pub gi_pu: f64,
     pub bi_pu: f64,
     pub gj_pu: f64,
@@ -139,16 +142,25 @@ pub struct PsseTransformer {
     pub sbase31: f64,
     pub vmstar: f64,
     pub anstar: f64,
-    // Winding tap ratios & shifts
+    // Winding tap ratios, phase shifts, and thermal ratings (MVA)
     pub windv1: f64,
     pub nomv1: f64,
     pub ang1: f64,
+    pub rata1_mva: f64,
+    pub ratb1_mva: f64,
+    pub ratc1_mva: f64,
     pub windv2: f64,
     pub nomv2: f64,
     pub ang2: f64,
+    pub rata2_mva: f64,
+    pub ratb2_mva: f64,
+    pub ratc2_mva: f64,
     pub windv3: f64,
     pub nomv3: f64,
     pub ang3: f64,
+    pub rata3_mva: f64,
+    pub ratb3_mva: f64,
+    pub ratc3_mva: f64,
 }
 
 /// Complete strongly-typed PSS/E v33 power-flow dataset.
@@ -432,6 +444,9 @@ impl PsseRawCase {
                 r_pu: pf(&f, 3, 0.0),
                 x_pu: pf(&f, 4, 0.0),
                 b_pu: pf(&f, 5, 0.0),
+                rate_a_mva: pf(&f, 6, 0.0),
+                rate_b_mva: pf(&f, 7, 0.0),
+                rate_c_mva: pf(&f, 8, 0.0),
                 gi_pu: pf(&f, 9, 0.0),
                 bi_pu: pf(&f, 10, 0.0),
                 gj_pu: pf(&f, 11, 0.0),
@@ -505,12 +520,21 @@ impl PsseRawCase {
                 windv1: pf(&f3, 0, 1.0),
                 nomv1: pf(&f3, 1, 0.0),
                 ang1: pf(&f3, 2, 0.0),
+                rata1_mva: pf(&f3, 3, 0.0),
+                ratb1_mva: pf(&f3, 4, 0.0),
+                ratc1_mva: pf(&f3, 5, 0.0),
                 windv2: pf(&f4, 0, 1.0),
                 nomv2: pf(&f4, 1, 0.0),
                 ang2: if is_3w { pf(&f4, 2, 0.0) } else { 0.0 },
+                rata2_mva: if is_3w { pf(&f4, 3, 0.0) } else { 0.0 },
+                ratb2_mva: if is_3w { pf(&f4, 4, 0.0) } else { 0.0 },
+                ratc2_mva: if is_3w { pf(&f4, 5, 0.0) } else { 0.0 },
                 windv3: f5.as_ref().map_or(1.0, |v| pf(v, 0, 1.0)),
                 nomv3: f5.as_ref().map_or(0.0, |v| pf(v, 1, 0.0)),
                 ang3: f5.as_ref().map_or(0.0, |v| pf(v, 2, 0.0)),
+                rata3_mva: f5.as_ref().map_or(0.0, |v| pf(v, 3, 0.0)),
+                ratb3_mva: f5.as_ref().map_or(0.0, |v| pf(v, 4, 0.0)),
+                ratc3_mva: f5.as_ref().map_or(0.0, |v| pf(v, 5, 0.0)),
             });
         }
 
@@ -850,7 +874,14 @@ impl LoadPsseCase for World {
                 self,
                 e,
                 PiBranch::from_psse_branch(
-                    br.r_pu, br.x_pu, br.b_pu, br.gi_pu, br.bi_pu, br.gj_pu, br.bj_pu, 0.0,
+                    br.r_pu,
+                    br.x_pu,
+                    br.b_pu,
+                    br.gi_pu,
+                    br.bi_pu,
+                    br.gj_pu,
+                    br.bj_pu,
+                    br.rate_a_mva.max(0.0),
                 ),
             );
             if br.status != 1 {
@@ -883,7 +914,14 @@ impl LoadPsseCase for World {
                     self,
                     e,
                     PiBranch::from_psse_trafo2w(
-                        z12.re, z12.im, t1, tr.ang1, t2, y_mag.re, y_mag.im, 0.0,
+                        z12.re,
+                        z12.im,
+                        t1,
+                        tr.ang1,
+                        t2,
+                        y_mag.re,
+                        y_mag.im,
+                        tr.rata1_mva.max(0.0),
                     ),
                 );
                 if oos {
@@ -917,7 +955,11 @@ impl LoadPsseCase for World {
                         tr.status != 0 && tr.status != 2,
                         tr.status != 0 && tr.status != 3,
                     ],
-                    [0.0, 0.0, 0.0],
+                    [
+                        tr.rata1_mva.max(0.0),
+                        tr.rata2_mva.max(0.0),
+                        tr.rata3_mva.max(0.0),
+                    ],
                 );
                 let e = self.spawn_empty().id();
                 buffer.insert(self, e, ElementId(next_trafo3w_id));
@@ -967,5 +1009,125 @@ impl LoadPsseCase for World {
             v_init: DVector::from_vec(v_init_vec),
             remote_groups,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn psse_raw_preserves_branch_and_transformer_thermal_ratings() {
+        let raw = "\
+0, 100.0, 33, 0, 1, 60.0
+TEST RATINGS
+CASE
+1, 'BUS1', 230.0, 3, 1, 1, 1, 1.02, 0.0, 1.1, 0.9, 1.1, 0.9
+2, 'BUS2', 230.0, 1, 1, 1, 1, 1.00, 0.0, 1.1, 0.9, 1.1, 0.9
+3, 'BUS3', 115.0, 1, 1, 1, 1, 1.00, 0.0, 1.1, 0.9, 1.1, 0.9
+4, 'BUS4',  34.5, 1, 1, 1, 1, 1.00, 0.0, 1.1, 0.9, 1.1, 0.9
+0 / END OF BUS DATA, BEGIN LOAD DATA
+0 / END OF LOAD DATA, BEGIN FIXED SHUNT DATA
+0 / END OF FIXED SHUNT DATA, BEGIN GENERATOR DATA
+1, '1 ', 50.0, 0.0, 100.0, -100.0, 1.02, 0, 100.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1, 100.0, 200.0, 0.0
+0 / END OF GENERATOR DATA, BEGIN BRANCH DATA
+1, 2, '1 ', 0.01, 0.05, 0.02, 250.0, 280.0, 310.0, 0.0, 0.0, 0.0, 0.0, 1, 1, 10.0
+0 / END OF BRANCH DATA, BEGIN TRANSFORMER DATA
+2, 3, 0, '1 ', 1, 1, 1, 0.0, 0.0, 2, 'T2W', 1, 1, 1.0
+0.002, 0.04, 100.0
+1.02, 230.0, 5.0, 180.0, 200.0, 220.0, 0, 0, 1.1, 0.9, 1.1, 0.9, 33, 0, 0.0, 0.0, 0.0
+1.0, 115.0
+1, 3, 4, '1 ', 1, 1, 1, 0.0, 0.0, 2, 'T3W', 1, 1, 1.0
+0.001, 0.03, 100.0, 0.001, 0.04, 100.0, 0.001, 0.05, 100.0, 1.0, 0.0
+1.0, 230.0, 0.0, 300.0, 320.0, 340.0, 0, 0, 1.1, 0.9, 1.1, 0.9, 33, 0, 0.0, 0.0, 0.0
+1.0, 115.0, 0.0, 150.0, 165.0, 180.0, 0, 0, 1.1, 0.9, 1.1, 0.9, 33, 0, 0.0, 0.0, 0.0
+1.0,  34.5, 0.0,  75.0,  85.0,  95.0, 0, 0, 1.1, 0.9, 1.1, 0.9, 33, 0, 0.0, 0.0, 0.0
+0 / END OF TRANSFORMER DATA
+Q
+";
+        let case = PsseRawCase::parse_str(raw).expect("parse psse raw");
+        assert_eq!(case.branches.len(), 1);
+        assert_eq!(case.branches[0].rate_a_mva, 250.0);
+        assert_eq!(case.branches[0].rate_b_mva, 280.0);
+        assert_eq!(case.branches[0].rate_c_mva, 310.0);
+
+        assert_eq!(case.transformers.len(), 2);
+        assert_eq!(case.transformers[0].rata1_mva, 180.0);
+        assert_eq!(case.transformers[0].ratb1_mva, 200.0);
+        assert_eq!(case.transformers[0].ratc1_mva, 220.0);
+        assert_eq!(case.transformers[1].rata1_mva, 300.0);
+        assert_eq!(case.transformers[1].rata2_mva, 150.0);
+        assert_eq!(case.transformers[1].rata3_mva, 75.0);
+
+        let mut world = World::new();
+        world.try_load_psse_case(&case).expect("load psse case");
+
+        let mut rates: Vec<f64> = world
+            .query::<&PiBranch>()
+            .iter(&world)
+            .map(|b| b.rate_a_mva)
+            .collect();
+        rates.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(rates, vec![180.0, 250.0]);
+
+        let t3w: Vec<&Trafo3W> = world.query::<&Trafo3W>().iter(&world).collect();
+        assert_eq!(t3w.len(), 1);
+        assert_eq!(t3w[0].rate1_mva, 300.0);
+        assert_eq!(t3w[0].rate2_mva, 150.0);
+        assert_eq!(t3w[0].rate3_mva, 75.0);
+    }
+
+    #[test]
+    fn legacy_patch_conversion_and_subdomain_ties_preserve_ratings() {
+        use crate::basic::ecs::elements::Port4MatPatch;
+        use crate::kron_ecs::{
+            StaticNode, V2CaseExportOptions, prepare_world_for_v2_case,
+            tear_v2_case_into_composite,
+        };
+        use nalgebra::Matrix2;
+        use std::collections::HashMap;
+
+        let mut world = World::new();
+        world.insert_resource(PFCommonData {
+            sbase: 100.0,
+            f_hz: 60.0,
+            wbase: std::f64::consts::TAU * 60.0,
+        });
+        for id in [0_i64, 1, 2] {
+            world.spawn((
+                BusID(id),
+                VNominal(Pair::<f64, KV>(100.0, std::marker::PhantomData)),
+                StaticNode,
+            ));
+        }
+        // Raw patch-only branch with SnMva(420.0) (vn=100kV, sbase=100MVA -> z_base=100 Ohm)
+        let y_s = Complex64::new(0.0, -10.0) / 100.0;
+        let patch = Port4MatPatch(Matrix2::new(y_s, -y_s, -y_s, y_s));
+        world.spawn((FromBus(0), ToBus(1), patch, SnMva(420.0)));
+        // Rated PiBranch between bus 1 and bus 2
+        world.spawn((
+            FromBus(1),
+            ToBus(2),
+            PiBranch::symmetric(0.01, 0.05, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 330.0),
+        ));
+
+        prepare_world_for_v2_case(&mut world, &V2CaseExportOptions::for_editor())
+            .expect("prepare v2 case");
+
+        let mut rates: Vec<f64> = world
+            .query::<&PiBranch>()
+            .iter(&world)
+            .map(|b| b.rate_a_mva)
+            .collect();
+        rates.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(rates, vec![330.0, 420.0]);
+
+        // Partition bus 2 into subdomain 0 -> tie branch (1 <-> 2) must preserve 330.0 MVA!
+        let mut part = HashMap::new();
+        part.insert(2_i64, 0_usize);
+        let comp = tear_v2_case_into_composite(&mut world, &part).expect("partition");
+        assert_eq!(comp.subgrids.len(), 1);
+        assert_eq!(comp.subgrids[0].tie_branches.len(), 1);
+        assert_eq!(comp.subgrids[0].tie_branches[0].branch.rate_a_mva, 330.0);
     }
 }

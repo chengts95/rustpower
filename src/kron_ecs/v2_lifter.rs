@@ -291,22 +291,32 @@ pub fn lift_degree1_gsu_plants_pass(world: &mut World) -> Result<(usize, usize),
     let mut incident: HashMap<i64, Vec<usize>> = HashMap::new();
     let mut branches: Vec<BranchRec> = Vec::new();
     {
+        const SQRT3: f64 = 1.7320508075688772;
         let mut q = world.query_filtered::<(
             Entity,
             &Port4MatPatch,
             &FromBus,
             &ToBus,
             Option<&TransformerDevice>,
+            Option<&LineParams>,
+            Option<&SnMva>,
         ), Without<OutOfService>>();
-        for (ent, patch, from, to, trafo) in q.iter(world) {
+        for (ent, patch, from, to, trafo, line, sn) in q.iter(world) {
             let (z_base, sn_mva) = if let Some(dev) = trafo {
                 (
                     (dev.vn_lv_kv * dev.vn_lv_kv) * inv_sbase,
-                    dev.sn_mva * (dev.parallel as f64),
+                    dev.sn_mva * (dev.parallel.max(1) as f64) * dev.df.max(0.0),
                 )
             } else {
                 let vn = bus_info.get(&from.0).map_or(110.0, |x| x.1);
-                ((vn * vn) * inv_sbase, sbase)
+                let rated = if let Some(lp) = line.filter(|l| l.max_i_ka > 0.0) {
+                    SQRT3 * vn * lp.max_i_ka * (lp.parallel.max(1) as f64) * lp.df.max(0.0)
+                } else if let Some(s) = sn.filter(|s| s.0 > 0.0) {
+                    s.0
+                } else {
+                    sbase
+                };
+                ((vn * vn) * inv_sbase, rated)
             };
             let idx = branches.len();
             branches.push(BranchRec {
