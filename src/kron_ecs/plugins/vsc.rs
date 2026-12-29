@@ -661,22 +661,18 @@ fn assemble_local_kkt(
         }
     }
 
-    // 5. Optional DC Energy Window `P_dc_in in [p_dc_min, p_dc_max]` (unit-scaled O(1) multiplier).
+    // 5. Optional DC Energy Window `P_dc_in in [p_dc_min, p_dc_max]` (physical d-axis actuation).
+    // Real dq-decoupled VSC controllers enforce DC-side power limits strictly on the active-current
+    // channel (`f[0]`) rather than injecting `mu_d * dP_dc/di_q` into `f[1]`. Keeping the exact
+    // lossy balance `P_dc = v_s i_p + r_tot |I|^2 + P_0` in row `k` while actuating only `f[0]`
+    // avoids non-convex reactive loss-burning when `mu_d < 0` (`p_dc_min`) and makes the local
+    // Jacobian determinant `det(A) = -(v_s + 2 r_tot i_p)` strictly independent of `mu_d`.
     if let (Some(k), Some(env)) = (layout.idx_dc, dc_env) {
         let mu_d = z[k];
         let p_dc = vs * ip + r_tot * i2 + conv.p_loss_0_pu;
-        let dp_dip = (vs + 2.0 * r_tot * ip) * inv_vs;
-        let dp_diq = (2.0 * r_tot * iq) * inv_vs;
-        let d2p_di = (2.0 * r_tot) * inv_vs;
 
-        f[0] += dp_dip * mu_d;
-        f[1] += dp_diq * mu_d;
-        a[0][0] += d2p_di * mu_d;
-        a[1][1] += d2p_di * mu_d;
-        a[0][k] += dp_dip;
-        a[1][k] += dp_diq;
-        j_zs[0][1] -= (2.0 * r_tot * ip * inv_vs * inv_vs) * mu_d;
-        j_zs[1][1] -= (2.0 * r_tot * iq * inv_vs * inv_vs) * mu_d;
+        f[0] += mu_d;
+        a[0][k] += 1.0;
 
         let raw_dp_dip = vs + 2.0 * r_tot * ip;
         let raw_dp_diq = 2.0 * r_tot * iq;
@@ -2370,5 +2366,195 @@ mod tests {
             mst.p_ac_inj_pu
         );
         assert!((rm.v_orig[1].norm() - 1.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn lossy_gfm_vsc_island_four_regimes_and_priority_consistent_tangents() {
+        use crate::kron_ecs::{
+            DistributedSlackCase, HostGrid, HostSolveReport, KronHostBuilder, StaticNode,
+            SubstructurePolicy,
+        };
+        use crate::prelude::ecs::elements::{
+            BusID, FromBus, KV, LineParams, PFCommonData, Pair, PiBranch, TargetBus, TargetPMW,
+            TargetQMVar, ToBus, VNominal,
+        };
+        use bevy_ecs::world::World;
+
+        let v220 = || VNominal(Pair::<f64, KV>(220.0, std::marker::PhantomData));
+        let mut case = World::new();
+        case.insert_resource(PFCommonData {
+            sbase: 100.0,
+            f_hz: 50.0,
+            wbase: std::f64::consts::TAU * 50.0,
+        });
+        for id in [0_i64, 1, 2] {
+            case.spawn((BusID(id), v220(), StaticNode));
+        }
+        case.spawn((TargetBus(2), TargetPMW(-180.0), TargetQMVar(-60.0)));
+        for (from, to, len_km) in [(0, 2, 25.0), (1, 2, 35.0)] {
+            case.spawn((
+                FromBus(from),
+                ToBus(to),
+                LineParams {
+                    r_ohm_per_km: 0.04,
+                    x_ohm_per_km: 0.30,
+                    c_nf_per_km: 12.0,
+                    g_us_per_km: 0.0,
+                    length_km: len_km,
+                    parallel: 1,
+                    df: 1.0,
+                    max_i_ka: 10.0,
+                },
+                PiBranch::default(),
+            ));
+        }
+        case.spawn(DistributedSlackCase {
+            sensor_bus: 0,
+            target_va_rad: 0.0,
+            enforce_limits: true,
+            members: Vec::new(),
+        });
+
+        let mut host = KronHostBuilder::<DefaultSolver>::from_v2_case(
+            &mut case,
+            SubstructurePolicy::DualKron,
+        )
+        .unwrap()
+        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+        .add_plugin(VscPlugin::default())
+        .build();
+
+        let conv = || {
+            let mut c = VscConverter::new(0.005, 0.06);
+            c.b_filter_pu = 0.05;
+            c.r_loss_pu = 0.005;
+            c.p_loss_0_pu = 0.005;
+            c
+        };
+        let gfm1 = host.spawn_vsc_on_bus(
+            0,
+            conv(),
+            VscControl {
+                active: VscActiveControl::FrequencyDroop {
+                    p_ref_pu: 0.0,
+                    weight: 2.0,
+                },
+                reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.02 },
+            },
+            Some(VscValveLimits::new(3.0, 1.25, VscPriority::AnglePreserving)),
+            Some(VscDcEnvelope {
+                p_dc_min_pu: -3.0,
+                p_dc_max_pu: 3.0,
+            }),
+        );
+        let gfm2 = host.spawn_vsc_on_bus(
+            1,
+            conv(),
+            VscControl {
+                active: VscActiveControl::FrequencyDroop {
+                    p_ref_pu: 0.0,
+                    weight: 1.0,
+                },
+                reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.01 },
+            },
+            Some(VscValveLimits::new(3.0, 1.25, VscPriority::AnglePreserving)),
+            Some(VscDcEnvelope {
+                p_dc_min_pu: -3.0,
+                p_dc_max_pu: 3.0,
+            }),
+        );
+        let opts = HostSolveOptions {
+            tol: 1e-11,
+            max_iter: 30,
+            reset_voltages_before_solve: false,
+            ..Default::default()
+        };
+        let perm2 = host.bus_perm(2).unwrap();
+
+        let check = |label: &str, h: &KronHost<DefaultSolver>, r: &HostSolveReport| {
+            assert!(r.converged, "{label} failed: {:?}", r.error);
+            assert_eq!(r.symbolic_builds, 1, "{label} rebuilt symbolic structure");
+            let s1 = *h.world().entity(gfm1).get::<VscState>().unwrap();
+            let s2 = *h.world().entity(gfm2).get::<VscState>().unwrap();
+            eprintln!(
+                "{label:<26} | it={:2} sym={} | P1={:7.2} Q1={:6.2} Pdc1={:7.2} V1={:.4} | P2={:7.2} Q2={:6.2} V2={:.4} | w1={:6.4} dQ1={:+8.4}",
+                r.iterations,
+                r.symbolic_builds,
+                s1.p_ac_inj_pu * 100.0,
+                s1.q_ac_inj_pu * 100.0,
+                s1.p_dc_in_pu * 100.0,
+                r.v_orig[0].norm(),
+                s2.p_ac_inj_pu * 100.0,
+                s2.q_ac_inj_pu * 100.0,
+                r.v_orig[1].norm(),
+                -s1.u_rho_port[0],
+                -s1.u_rho_port[1],
+            );
+            (s1, s2)
+        };
+
+        // 1. Nominal interior 2:1 discharge
+        let r1 = host.solve(&opts);
+        let (s1, s2) = check("1. Nominal 180+j60", &host, &r1);
+        assert!((s1.p_ac_inj_pu / s2.p_ac_inj_pu - 2.0).abs() < 1e-9);
+        assert!((r1.v_orig[0].norm() - 1.02).abs() < 1e-10);
+
+        // 2. Discharge cap P_dc_max = 80 MW -> exact V1 = 1.02 preserved (no fake q-axis sag!)
+        host.world_mut().entity_mut(gfm1).insert(VscDcEnvelope {
+            p_dc_min_pu: -3.0,
+            p_dc_max_pu: 0.80,
+        });
+        let r2 = host.solve(&opts);
+        let (s1, s2) = check("2. Cap P_dc_max=80MW", &host, &r2);
+        assert!((s1.p_dc_in_pu - 0.80).abs() < 1e-10);
+        assert!((r2.v_orig[0].norm() - 1.02).abs() < 1e-10);
+        assert!(s1.u_rho_port[0].abs() < 1e-10 && s2.p_ac_inj_pu > 1.0);
+
+        // 3. Renewable surplus -120 MW -> interior 2:1 auto-charging
+        host.world_mut().entity_mut(gfm1).insert(VscDcEnvelope {
+            p_dc_min_pu: -3.0,
+            p_dc_max_pu: 3.0,
+        });
+        host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm2] = Complex64::new(1.20, 0.0);
+        let r3 = host.solve(&opts);
+        let (s1, s2) = check("3. Surplus -120MW", &host, &r3);
+        assert!((s1.p_ac_inj_pu / s2.p_ac_inj_pu - 2.0).abs() < 1e-9);
+
+        // 4. Lossy charge-inhibited GFM1 (P_dc_min = 0) -> warm convergence, V1 = 1.02 exact!
+        host.world_mut().entity_mut(gfm1).insert(VscDcEnvelope {
+            p_dc_min_pu: 0.0,
+            p_dc_max_pu: 3.0,
+        });
+        let r4 = host.solve(&opts);
+        let (s1, s2) = check("4. No-charge P_dc>=0", &host, &r4);
+        assert!(s1.p_dc_in_pu.abs() < 1e-10);
+        assert!(s1.p_ac_inj_pu < 0.0, "must draw loss power from AC grid");
+        assert!((r4.v_orig[0].norm() - 1.02).abs() < 1e-10);
+        assert!(s1.u_rho_port[0].abs() < 1e-10 && s2.p_ac_inj_pu < -1.1);
+
+        // 5a/5b/5c. Heavy load 240+j140 hitting valve current circle I_max = 1.60 under 3 priorities
+        host.world_mut().entity_mut(gfm1).insert(VscDcEnvelope {
+            p_dc_min_pu: -3.0,
+            p_dc_max_pu: 3.0,
+        });
+        host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm2] =
+            Complex64::new(-2.40, -1.40);
+        for (idx, (lbl, prio)) in [
+            ("5a. I_max=1.60 ActFirst", VscPriority::ActiveFirst),
+            ("5b. I_max=1.60 AngPres", VscPriority::AnglePreserving),
+            ("5c. I_max=1.60 ReactFirst", VscPriority::ReactiveFirst),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            host.world_mut()
+                .entity_mut(gfm1)
+                .insert(VscValveLimits::new(1.60, 1.25, prio));
+            let mut o = opts;
+            o.reset_voltages_before_solve = idx == 0;
+            let r = host.solve(&o);
+            let (s1, _) = check(lbl, &host, &r);
+            assert!(s1.limits.current_circle);
+        }
     }
 }
