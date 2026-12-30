@@ -34,3 +34,6 @@ mod bench_jacobian_fill;
 
 #[cfg(all(test, any(feature = "klu", feature = "klu_dyn")))]
 mod bench_symbolic_analysis;
+
+#[cfg(all(test, any(feature = "klu", feature = "klu_dyn")))]
+mod bench_tpwrs_r2;
