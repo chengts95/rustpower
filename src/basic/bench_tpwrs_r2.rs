@@ -158,7 +158,7 @@ struct Column<const D: usize> {
     bus: usize,
     both: std::ops::Range<usize>,
     p_only: std::ops::Range<usize>,
-    diag: [u32; D],
+    diag: [usize; D],
 }
 
 struct CachedMapJacobian {
@@ -166,10 +166,10 @@ struct CachedMapJacobian {
     j_row_indices: Vec<usize>,
     pq: Vec<Column<4>>,
     pv: Vec<Column<1>>,
-    pq_both: Vec<[u32; 5]>,
-    pq_p: Vec<[u32; 3]>,
-    pv_both: Vec<[u32; 3]>,
-    pv_p: Vec<[u32; 2]>,
+    pq_both: Vec<[usize; 5]>,
+    pq_p: Vec<[usize; 3]>,
+    pv_both: Vec<[usize; 3]>,
+    pv_p: Vec<[usize; 2]>,
 }
 
 impl CachedMapJacobian {
@@ -206,7 +206,6 @@ impl CachedMapJacobian {
             cp.push(cp.last().unwrap() + (cp[c + 1] - cp[c]));
         }
         let nnz = cp[a + q];
-        assert!(u32::try_from(nnz).is_ok() && u32::try_from(y.nnz()).is_ok());
         let mut ri = exact(nnz);
         for &k in active.iter().chain(pq) {
             ri.extend(rows[range(k)].iter().filter_map(|&i| theta[i]));
@@ -238,18 +237,17 @@ impl CachedMapJacobian {
                 (map.pv_both.len(), map.pv_p.len())
             };
             let mut diag = None;
-            for t in range(k) {
-                let i = rows[t];
+            for src in range(k) {
+                let i = rows[src];
                 if theta[i].is_none() {
                     continue;
                 }
-                let src = t as u32;
-                let j11 = p as u32;
-                let j21 = r as u32;
+                let j11 = p;
+                let j21 = r;
                 if let Some(delta) = mag {
-                    let j12 = (p + delta) as u32;
+                    let j12 = p + delta;
                     if vm[i].is_some() {
-                        let j22 = (r + delta) as u32;
+                        let j22 = r + delta;
                         map.pq_both.push([src, j11, j21, j12, j22]);
                         if i == k {
                             diag = Some([j11, j21, j12, j22]);
@@ -317,8 +315,7 @@ impl CachedMapJacobian {
             let qk = scalc[k].im;
             let inv_vmag = 1.0 / (ek * enk + fk * fnk);
 
-            for &[src, j11, j21, j12, j22] in &self.pq_both[col.both.clone()] {
-                let y_ptr = src as usize;
+            for &[y_ptr, j11, j21, j12, j22] in &self.pq_both[col.both.clone()] {
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -328,14 +325,13 @@ impl CachedMapJacobian {
                 let vm_re = y_ik.re * enk - y_ik.im * fnk;
                 let vm_im = y_ik.re * fnk + y_ik.im * enk;
 
-                j_values[j11 as usize] = fi * va_re - ei * va_im;
-                j_values[j21 as usize] = -(ei * va_re + fi * va_im);
-                j_values[j12 as usize] = ei * vm_re + fi * vm_im;
-                j_values[j22 as usize] = fi * vm_re - ei * vm_im;
+                j_values[j11] = fi * va_re - ei * va_im;
+                j_values[j21] = -(ei * va_re + fi * va_im);
+                j_values[j12] = ei * vm_re + fi * vm_im;
+                j_values[j22] = fi * vm_re - ei * vm_im;
             }
 
-            for &[src, j11, j12] in &self.pq_p[col.p_only.clone()] {
-                let y_ptr = src as usize;
+            for &[y_ptr, j11, j12] in &self.pq_p[col.p_only.clone()] {
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -345,15 +341,15 @@ impl CachedMapJacobian {
                 let vm_re = y_ik.re * enk - y_ik.im * fnk;
                 let vm_im = y_ik.re * fnk + y_ik.im * enk;
 
-                j_values[j11 as usize] = fi * va_re - ei * va_im;
-                j_values[j12 as usize] = ei * vm_re + fi * vm_im;
+                j_values[j11] = fi * va_re - ei * va_im;
+                j_values[j12] = ei * vm_re + fi * vm_im;
             }
 
             unsafe {
-                *j_values.get_unchecked_mut(col.diag[0] as usize) += -qk;
-                *j_values.get_unchecked_mut(col.diag[1] as usize) += pk;
-                *j_values.get_unchecked_mut(col.diag[2] as usize) += pk * inv_vmag;
-                *j_values.get_unchecked_mut(col.diag[3] as usize) += qk * inv_vmag;
+                *j_values.get_unchecked_mut(col.diag[0]) += -qk;
+                *j_values.get_unchecked_mut(col.diag[1]) += pk;
+                *j_values.get_unchecked_mut(col.diag[2]) += pk * inv_vmag;
+                *j_values.get_unchecked_mut(col.diag[3]) += qk * inv_vmag;
             }
         }
 
@@ -364,8 +360,7 @@ impl CachedMapJacobian {
             let fk = v[k].im;
             let qk = scalc[k].im;
 
-            for &[src, j11, j21] in &self.pv_both[col.both.clone()] {
-                let y_ptr = src as usize;
+            for &[y_ptr, j11, j21] in &self.pv_both[col.both.clone()] {
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -373,12 +368,11 @@ impl CachedMapJacobian {
                 let ei = v[i].re;
                 let fi = v[i].im;
 
-                j_values[j11 as usize] = fi * va_re - ei * va_im;
-                j_values[j21 as usize] = -(ei * va_re + fi * va_im);
+                j_values[j11] = fi * va_re - ei * va_im;
+                j_values[j21] = -(ei * va_re + fi * va_im);
             }
 
-            for &[src, j11] in &self.pv_p[col.p_only.clone()] {
-                let y_ptr = src as usize;
+            for &[y_ptr, j11] in &self.pv_p[col.p_only.clone()] {
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -386,29 +380,67 @@ impl CachedMapJacobian {
                 let ei = v[i].re;
                 let fi = v[i].im;
 
-                j_values[j11 as usize] = fi * va_re - ei * va_im;
+                j_values[j11] = fi * va_re - ei * va_im;
             }
 
             unsafe {
-                *j_values.get_unchecked_mut(col.diag[0] as usize) += -qk;
+                *j_values.get_unchecked_mut(col.diag[0]) += -qk;
             }
         }
     }
 }
 
-// Same-order Indirect V2. The V4 structure is unchanged. The map has one
-// absolute u32 destination for every stored Jacobian value, in sweep order
-// within each CSC quadrant. No per-source or per-column lookup tables.
+// Both mapped kernels read the same PQ-first Ybus. The destination array
+// follows the original PQ-first J sweep, even if the output CSC is natural.
 struct PermutedDestMapJacobian {
     pattern: V4JacobianCache,
-    dest: Vec<u32>,
+    dest: Vec<usize>,
 }
 
 impl PermutedDestMapJacobian {
-    fn build(pattern: V4JacobianCache) -> Self {
+    fn build(mut pattern: V4JacobianCache, output: Order) -> Self {
         let nnz = pattern.j_row_indices.len();
-        let mut dest = exact(nnz);
-        dest.extend(0..u32::try_from(nnz).expect("J offsets exceed u32"));
+        let Some((active, pq)) = output.natural else {
+            return Self {
+                pattern,
+                dest: (0..nnz).collect(),
+            };
+        };
+
+        // Each output variable identifies a bus in the permuted input.
+        // Invert that permutation on the reduced state (no slack, no PV Vm).
+        let n = output.a + output.q;
+        let mut rank = vec![usize::MAX; n];
+        let columns = active
+            .iter()
+            .copied()
+            .chain(pq.iter().map(|&k| output.a + k));
+        for (new, old) in columns.clone().enumerate() {
+            assert_eq!(rank[old], usize::MAX);
+            rank[old] = new;
+        }
+
+        // Emit sorted natural CSC columns. Carry the old slot through each
+        // row reorder so dest[old_slot] is the final, absolute write address.
+        let mut cp = exact(n + 1);
+        let mut rows = exact(nnz);
+        let mut dest = vec![0; nnz];
+        let mut column = Vec::new();
+        cp.push(0);
+        for old in columns {
+            column.clear();
+            let range = pattern.j_col_ptrs[old]..pattern.j_col_ptrs[old + 1];
+            column.extend(range.map(|t| (rank[pattern.j_row_indices[t]], t)));
+            column.sort_unstable_by_key(|&(row, _)| row);
+            for &(row, t) in &column {
+                dest[t] = rows.len();
+                rows.push(row);
+            }
+            cp.push(rows.len());
+        }
+        assert_eq!(rows.len(), nnz);
+        pattern.j_col_ptrs = cp;
+        pattern.j_row_indices = rows;
         Self { pattern, dest }
     }
 
@@ -444,6 +476,11 @@ impl PermutedDestMapJacobian {
         let y_vals = y.values();
         let n_active = npv + npq;
 
+        // The angle block length is invariant under reordering. In sweep
+        // order, the first npq angle columns and the magnitude columns have
+        // identical lengths. Stream both maps without retaining a second CSC.
+        let magnitude_start = j_col_ptrs[n_active];
+        let mut next_angle = 0;
         for k in 0..npq {
             let y_start = y_col_offsets[k];
             let pq_end = pq_ends[k];
@@ -462,7 +499,9 @@ impl PermutedDestMapJacobian {
             let diag_offset = diag_ptrs[k] - y_start;
             let j_ptr = j_values.as_mut_ptr();
 
-            let (j11_col, j12_col) = (j_col_ptrs[k], j_col_ptrs[n_active + k]);
+            let j11_col = next_angle;
+            let j12_col = magnitude_start + j11_col;
+            next_angle += active_end + pq_end;
             let j21_col = j11_col + active_end;
             let j22_col = j12_col + active_end;
 
@@ -485,10 +524,10 @@ impl PermutedDestMapJacobian {
                 let vm_im = y_ik.re * fnk + y_ik.im * enk;
 
                 unsafe {
-                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
-                    *j_ptr.add(out_j21[offset] as usize) = -(ei * va_re + fi * va_im);
-                    *j_ptr.add(out_j12[offset] as usize) = ei * vm_re + fi * vm_im;
-                    *j_ptr.add(out_j22[offset] as usize) = fi * vm_re - ei * vm_im;
+                    *j_ptr.add(out_j11[offset]) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j21[offset]) = -(ei * va_re + fi * va_im);
+                    *j_ptr.add(out_j12[offset]) = ei * vm_re + fi * vm_im;
+                    *j_ptr.add(out_j22[offset]) = fi * vm_re - ei * vm_im;
                 }
             }
 
@@ -507,16 +546,16 @@ impl PermutedDestMapJacobian {
                 let vm_im = y_ik.re * fnk + y_ik.im * enk;
 
                 unsafe {
-                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
-                    *j_ptr.add(out_j12[offset] as usize) = ei * vm_re + fi * vm_im;
+                    *j_ptr.add(out_j11[offset]) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j12[offset]) = ei * vm_re + fi * vm_im;
                 }
             }
 
             unsafe {
-                *j_ptr.add(*out_j11.get_unchecked(diag_offset) as usize) += -qk;
-                *j_ptr.add(*out_j21.get_unchecked(diag_offset) as usize) += pk;
-                *j_ptr.add(*out_j12.get_unchecked(diag_offset) as usize) += pk * inv_vmag;
-                *j_ptr.add(*out_j22.get_unchecked(diag_offset) as usize) += qk * inv_vmag;
+                *j_ptr.add(*out_j11.get_unchecked(diag_offset)) += -qk;
+                *j_ptr.add(*out_j21.get_unchecked(diag_offset)) += pk;
+                *j_ptr.add(*out_j12.get_unchecked(diag_offset)) += pk * inv_vmag;
+                *j_ptr.add(*out_j22.get_unchecked(diag_offset)) += qk * inv_vmag;
             }
         }
 
@@ -530,7 +569,8 @@ impl PermutedDestMapJacobian {
             let diag_offset = diag_ptrs[k] - y_start;
             let j_ptr = j_values.as_mut_ptr();
 
-            let j11_col = j_col_ptrs[k];
+            let j11_col = next_angle;
+            next_angle += active_end + pq_end;
             let j21_col = j11_col + active_end;
 
             let out_j11 = destinations!(j11_col, active_end);
@@ -547,8 +587,8 @@ impl PermutedDestMapJacobian {
                 let fi = v[i].im;
 
                 unsafe {
-                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
-                    *j_ptr.add(out_j21[offset] as usize) = -(ei * va_re + fi * va_im);
+                    *j_ptr.add(out_j11[offset]) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j21[offset]) = -(ei * va_re + fi * va_im);
                 }
             }
 
@@ -564,11 +604,11 @@ impl PermutedDestMapJacobian {
                 let fi = v[i].im;
 
                 unsafe {
-                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j11[offset]) = fi * va_re - ei * va_im;
                 }
             }
             unsafe {
-                *j_ptr.add(*out_j11.get_unchecked(diag_offset) as usize) += -qk;
+                *j_ptr.add(*out_j11.get_unchecked(diag_offset)) += -qk;
             }
         }
     }
@@ -603,14 +643,22 @@ impl<'a> Order<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Assembly {
+    Direct,
+    Mapped,
+    Elementwise,
+}
+
 enum Pattern {
     Natural(CachedMapJacobian),
     Indirect(PermutedDestMapJacobian),
     Direct(V4JacobianCache),
 }
 impl Pattern {
-    fn build(y: &Ybus, order: Order, indirect: bool) -> Self {
-        if let Some((active, pq)) = order.natural {
+    fn build(y: &Ybus, order: Order, assembly: Assembly) -> Self {
+        if matches!(assembly, Assembly::Elementwise) {
+            let (active, pq) = order.natural.unwrap();
             return Self::Natural(CachedMapJacobian::build(y, active, pq));
         }
         let cache = V4JacobianCache::build_from_permuted(
@@ -619,8 +667,8 @@ impl Pattern {
             order.a - order.q,
             order.q,
         );
-        if indirect {
-            Self::Indirect(PermutedDestMapJacobian::build(cache))
+        if matches!(assembly, Assembly::Mapped) {
+            Self::Indirect(PermutedDestMapJacobian::build(cache, order))
         } else {
             Self::Direct(cache)
         }
@@ -809,7 +857,7 @@ struct Diagnostics {
     max_bwd: f64,
 }
 
-// A single driver for all three kernels. Pattern owns the mutable CSC arrays.
+// A single driver for all kernels. Pattern owns the mutable CSC arrays.
 // Only untimed diagnostic runs copy a RHS or capture a Jacobian.
 #[allow(clippy::too_many_arguments)]
 fn newton<const PROFILE: bool>(
@@ -822,7 +870,7 @@ fn newton<const PROFILE: bool>(
     tol: f64,
     limit: usize,
     mut diag: Option<&mut Diagnostics>,
-    mut observe: impl FnMut(usize, &[f64]),
+    mut observe: impl FnMut(usize, &NewtonWorkspace),
 ) -> Option<Report> {
     w.v.copy_from(initial);
     for (i, z) in initial.iter().enumerate() {
@@ -867,8 +915,8 @@ fn newton<const PROFILE: bool>(
         if let Some(t) = start {
             fill_time += t.elapsed();
         }
+        observe(iterations, w);
         let j = &mut w.fill.j_values;
-        observe(iterations, j);
         if let Some(d) = diag.as_deref_mut() {
             d.rhs.copy_from_slice(&w.f);
             if iterations == 0 {
@@ -972,7 +1020,7 @@ struct Inputs<'a> {
     to: &'a [usize],
 }
 
-fn cold(nat: &NaturalSystem, input: &Inputs, indirect: bool) {
+fn cold(nat: &NaturalSystem, input: &Inputs, assembly: Assembly) {
     let unit = input.initial.map(|z| z / z.norm());
     let mut times = [Duration::ZERO; 4];
     for b in 0..BATCHES {
@@ -980,7 +1028,7 @@ fn cold(nat: &NaturalSystem, input: &Inputs, indirect: bool) {
             let t0 = Instant::now();
             let y = convert(&nat.y_csr, input.from, input.to);
             let t1 = Instant::now();
-            let p = Pattern::build(&y, input.order, indirect);
+            let p = Pattern::build(&y, input.order, assembly);
             let t2 = Instant::now();
             let mut w = FillWorkspace::new(y.ncols(), &p);
             let t3 = Instant::now();
@@ -1030,7 +1078,12 @@ fn measure(label: &str, nat: &NaturalSystem, input: &Inputs, mut p: Pattern, exp
         );
         black_box(&w.v);
     });
-    cold(nat, input, matches!(p, Pattern::Indirect(_)));
+    let assembly = match &p {
+        Pattern::Natural(_) => Assembly::Elementwise,
+        Pattern::Indirect(_) => Assembly::Mapped,
+        Pattern::Direct(_) => Assembly::Direct,
+    };
+    cold(nat, input, assembly);
     let mut isolated = Duration::ZERO;
     let mut power = Duration::ZERO;
     let mut combined = Duration::ZERO;
@@ -1174,6 +1227,41 @@ fn legacy(mat: &PowerFlowMat, reference: &Voltage, identity: &[usize], expected:
     }
 }
 
+// Isolate destination locality. All three sweeps share the same converged
+// state, power vector and output allocation. Rotate the batch order to
+// mitigate clock drift and report paired ratios separately from solve times.
+fn paired_fills(y: &Ybus, w: &mut NewtonWorkspace, kernels: [&Pattern; 3]) {
+    let mut samples = Vec::new();
+    for round in 0..(3 * BATCHES) {
+        let mut us = [0.; 3];
+        for offset in 0..3 {
+            let i = (round + offset) % 3;
+            let mut fill = || {
+                kernels[i].fill(y, w.v.as_slice(), w.unit.as_slice(), &mut w.fill);
+                black_box(&w.fill.j_values);
+            };
+            fill();
+            us[i] = batch(fill).as_secs_f64() * 1e6 / REPS as f64;
+        }
+        samples.push(us);
+    }
+    let median = |f: fn(&[f64; 3]) -> f64| {
+        let mut values: Vec<_> = samples.iter().map(f).collect();
+        values.sort_unstable_by(f64::total_cmp);
+        let n = values.len();
+        (values[(n - 1) / 2] + values[n / 2]) / 2.
+    };
+    println!(
+        "  Paired fills ({} rotating batches x {REPS}) median us/J: V2={:.4} identity={:.4} scatter={:.4}, median ratios scatter/identity={:.4} scatter/V2={:.4}",
+        samples.len(),
+        median(|x| x[0]),
+        median(|x| x[1]),
+        median(|x| x[2]),
+        median(|x| x[2] / x[1]),
+        median(|x| x[2] / x[0]),
+    );
+}
+
 #[test]
 #[ignore = "TPWRS R2 Exp 1"]
 fn bench_tpwrs_r2_exp1_indirect_v2() {
@@ -1205,10 +1293,30 @@ fn bench_tpwrs_r2_exp1_indirect_v2() {
             from: &id,
             to: &id,
         };
-        let mut direct = Pattern::build(perm.y, order, false);
-        let mut indirect = Pattern::build(perm.y, order, true);
-        let mut general = Pattern::build(natural.y, natural.order, true);
+        // Keep Y, V and S in PQ-first order. RHS gathering and Newton step
+        // updates follow the same natural reduced order as the output J.
+        let active: Vec<_> = nat.active_buses.iter().map(|&b| mat.to_perm[b]).collect();
+        let pq: Vec<_> = nat.pq_buses.iter().map(|&b| mat.to_perm[b]).collect();
+        let scatter = Inputs {
+            order: Order::natural(&active, &pq),
+            ..perm
+        };
+        let mut mapped = Pattern::build(perm.y, scatter.order, Assembly::Mapped);
+        let mut direct = Pattern::build(perm.y, order, Assembly::Direct);
+        let mut indirect = Pattern::build(perm.y, order, Assembly::Mapped);
+        let mut general = Pattern::build(natural.y, natural.order, Assembly::Elementwise);
         assert_eq!(direct.csc(), indirect.csc());
+        assert_eq!(mapped.csc(), general.csc());
+        let Pattern::Indirect(m) = &mapped else {
+            unreachable!()
+        };
+        let moved = m.dest.iter().enumerate().filter(|&(i, &d)| i != d).count();
+        let nnz = m.dest.len();
+        let adjacent = m.dest.windows(2).filter(|p| p[1] == p[0] + 1).count();
+        let mut slots = m.dest.clone();
+        slots.sort_unstable();
+        assert!(slots.into_iter().eq(0..nnz));
+        let mut ws = NewtonWorkspace::new(n, &mapped);
         let mut wd = NewtonWorkspace::new(n, &direct);
         let mut wi = NewtonWorkspace::new(n, &indirect);
         let mut wn = NewtonWorkspace::new(n, &general);
@@ -1223,7 +1331,8 @@ fn bench_tpwrs_r2_exp1_indirect_v2() {
             TOL,
             MAX_ITER,
             None,
-            |_, j| {
+            |_, state| {
+                let j = &state.fill.j_values;
                 assert!(j.iter().all(|x| x.is_finite()));
                 trace.push(j.to_vec());
             },
@@ -1241,7 +1350,8 @@ fn bench_tpwrs_r2_exp1_indirect_v2() {
             TOL,
             MAX_ITER,
             None,
-            |i, j| {
+            |i, state| {
+                let j = &state.fill.j_values;
                 assert_eq!(j.len(), trace[i].len());
                 for (&x, &y) in j.iter().zip(&trace[i]) {
                     assert!(x.is_finite());
@@ -1252,6 +1362,41 @@ fn bench_tpwrs_r2_exp1_indirect_v2() {
         .unwrap();
         assert_eq!(delta, 0.0, "{name} Jacobian mismatch");
         drop(trace);
+        let mut rel_j = 0.0_f64;
+        let mut check = FillWorkspace::new(n, &direct);
+        let rs = newton::<false>(
+            scatter.y,
+            scatter.s,
+            scatter.initial,
+            scatter.order,
+            &mut mapped,
+            &mut ws,
+            TOL,
+            MAX_ITER,
+            None,
+            |_, state| {
+                // Natural and permuted KLU solves can round differently.
+                // Refill V2 at exactly the same voltages and injections.
+                check.scalc.copy_from_slice(&state.fill.scalc);
+                direct.fill(
+                    perm.y,
+                    state.v.as_slice(),
+                    state.unit.as_slice(),
+                    &mut check,
+                );
+                rel_j = rel_j.max(relative_jacobian(
+                    &general,
+                    &direct,
+                    &state.fill.j_values,
+                    &check.j_values,
+                    natural.order,
+                    &mat.to_perm,
+                ));
+            },
+        )
+        .unwrap();
+        assert_eq!(rel_j, 0.0, "{name} inverse scatter Jacobian mismatch");
+        drop(check);
         let rn = solve(
             natural.y,
             natural.s,
@@ -1260,10 +1405,10 @@ fn bench_tpwrs_r2_exp1_indirect_v2() {
             &mut general,
             &mut wn,
         );
-        for r in [rd, ri, rn] {
+        for r in [rd, ri, rn, rs] {
             assert_eq!(r.iterations, iterations, "{name}");
         }
-        for v in [&wd.v, &wi.v] {
+        for v in [&wd.v, &wi.v, &ws.v] {
             check_residual(perm.y, perm.s, v, order, TOL);
         }
         check_residual(natural.y, natural.s, &wn.v, natural.order, TOL);
@@ -1273,7 +1418,23 @@ fn bench_tpwrs_r2_exp1_indirect_v2() {
         println!(
             "\n{name} | {iterations} iterations, same-order max entrywise Delta J={delta:.2} across all fills, max |dV|={dv:.3e}, natural max |dV|={dv_nat:.3e}"
         );
+        let dv_scatter = max_dv(&wd.v, &ws.v, &id);
+        assert!(
+            dv_scatter < 2e-11,
+            "{name} inverse scatter voltage error {dv_scatter:e}"
+        );
+        println!(
+            "  Inverse scatter moved {moved}/{nnz} slots, {adjacent} consecutive map pairs, max relative Delta J={rel_j:.3e} across all fills, max |dV|={dv_scatter:.3e}"
+        );
+        paired_fills(perm.y, &mut wd, [&direct, &indirect, &mapped]);
         measure("V2-ind (natural)", &nat, &natural, general, iterations);
+        measure(
+            "V2-ind (permuted Y -> natural J)",
+            &nat,
+            &scatter,
+            mapped,
+            iterations,
+        );
         measure("V2-ind (permuted)", &nat, &perm, indirect, iterations);
         measure("V2", &nat, &perm, direct, iterations);
         for v1 in [false, true] {
@@ -1530,7 +1691,7 @@ impl Stages {
         order: Order,
     ) -> Voltage {
         let t2 = Instant::now();
-        let mut p = Pattern::build(&y, order, false);
+        let mut p = Pattern::build(&y, order, Assembly::Direct);
         let t3 = Instant::now();
         let mut w = NewtonWorkspace::new(y.ncols(), &p);
         let t4 = Instant::now();
@@ -1582,7 +1743,7 @@ impl FixedPattern {
     fn get(&mut self, y: &Ybus, order: Order) -> &mut Pattern {
         self.pattern.get_or_insert_with(|| {
             self.builds += 1;
-            Pattern::build(y, order, false)
+            Pattern::build(y, order, Assembly::Direct)
         })
     }
 }
@@ -1928,7 +2089,7 @@ fn bench_tpwrs_r2_exp3_stressed_accuracy() {
         let nat = build_natural_system(&mat);
         let n = mat.y_bus.ncols();
         let order = Order::permuted(mat.npq + mat.npv, mat.npq);
-        let mut base_pattern = Pattern::build(&mat.y_bus, order, false);
+        let mut base_pattern = Pattern::build(&mat.y_bus, order, Assembly::Direct);
         let mut base = NewtonWorkspace::new(n, &base_pattern);
         newton::<false>(
             &mat.y_bus,
@@ -1960,7 +2121,7 @@ fn bench_tpwrs_r2_exp3_stressed_accuracy() {
             let permuted = Order::permuted(q_active.len(), q_pq.len());
             let y = convert(&nat.y_csr, &part.from, to_q);
             let initial = reorder(&nat.v_init, &part.from);
-            let mut p = Pattern::build(&y, permuted, false);
+            let mut p = Pattern::build(&y, permuted, Assembly::Direct);
             let mut trial = |lambda: f64| {
                 let s = reorder(&injections(&nat, lambda, clamps, 0.75), &part.from);
                 // Each flat-start trial has a fresh KLU pivot history.
@@ -2006,7 +2167,7 @@ fn bench_tpwrs_r2_exp3_stressed_accuracy() {
                 from: &part.from,
                 to: to_q,
             };
-            let mut orig = Pattern::build(&nat.y_csc, original, true);
+            let mut orig = Pattern::build(&nat.y_csc, original, Assembly::Elementwise);
             let (v, i, j) = diagnosed("unpermuted", &nat_input, &mut orig);
             let (vp, ip, jp) = diagnosed("permuted V2", &perm_input, &mut p);
             assert_eq!(i, ip, "{name} {scenario}");
