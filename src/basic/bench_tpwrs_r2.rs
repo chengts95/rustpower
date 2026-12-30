@@ -1,76 +1,76 @@
-//! TPWRS R2 targeted benchmark & numerical verification suite.
-//!
-//! Covers Reviewer 1's remaining comments on a single consistent RustPower build
-//! with zero Bevy ECS overhead in all solver kernels:
-//!   1. Comment 1 (Fairer V1 baseline): compares V0, V1 (3-step), V1-map-perm
-//!      (fused active-only kernel + S reuse + preallocated CSC + cached dest map
-//!      on permuted Ybus), V1-map-nat (same on natural unpermuted Ybus), and V2
-//!      (prefix direct addressing) across BOTH cold first-Jacobian and warm
-//!      iteration-loop timings.
-//!   2. Comment 3 (Dynamic sequences): pure solver-level N-1 pattern-preserving
-//!      line outages, structural topology edits (CSR->CSC rebuild), and pure
-//!      solver-level PV-to-PQ bus-type switching (zero ECS overhead).
-//!   3. Comment 5 (Stressed cases near Q-limits / voltage collapse): compares
-//!      unpermuted vs [PQ|PV|slack]-permuted Jacobian entries, Newton-step
-//!      relative backward error, KLU fill-in (lnz+unz, nzoff, nblocks), and
-//!      convergence outcomes.
-//!
-//! Run on the remote benchmark machine with:
-//!   cargo test --release --features klu bench_tpwrs_r2 -- --ignored --nocapture
-//! (or `--features klu_dyn` if using dynamic KLU).
+//! TPWRS R2. Run sequentially with static KLU (or with klu_dyn).
+//! cargo test --release --lib --features klu bench_tpwrs_r2 -- --ignored --nocapture --test-threads=1
+//! ECS case preparation and event selection are outside all solver timings.
 
-use std::hint::black_box;
-use std::time::Instant;
-
+use bevy_ecs::prelude::{Without, World};
 use nalgebra::DVector;
 use nalgebra_sparse::{CooMatrix, CscMatrix, CsrMatrix};
 use num_complex::Complex64;
+use std::collections::{HashMap, VecDeque};
+use std::hint::black_box;
+use std::mem::size_of_val;
+use std::time::{Duration, Instant};
 
 use crate::basic::dsbus_dv::{dSbus_dV, dSbus_dV_old};
-use crate::basic::ecs::elements::PPNetwork;
+use crate::basic::ecs::elements::{
+    BusMatrixIndex, FromBusMatrixIndex, LineID, LineParams, OutOfService, PFCommonData, PPNetwork,
+    Port4MatPatch, ToBusMatrixIndex, TransformerDevice, VNominal,
+    line::line_systems::closed_line_patch,
+};
 use crate::basic::ecs::network::{DataOps, PowerFlow, PowerGrid};
 use crate::basic::ecs::powerflow::systems::PowerFlowMat;
 use crate::basic::jacobian_cache::JacobianCache as V4JacobianCache;
 use crate::basic::new_dsdvbus4::fill_jacobian_v4;
 use crate::basic::newtonpf::{
     JacobianCache as V1Cache, build_jacobian, build_jacobian_cached, csc_matvec_and_scalc,
-    newton_pf, newton_pf_old, newton_pf_v0,
+    newton_pf_old, newton_pf_v0,
 };
 use crate::basic::solver::{KLUSolver, Solve};
 use crate::basic::sparse::utils::permute_csr_to_csc_sort_free;
 use crate::io::pandapower::Network;
 
-// ─── Helper: load benchmark cases ────────────────────────────────────────────
+type Ybus = CscMatrix<Complex64>;
+type Voltage = DVector<Complex64>;
+const TOL: f64 = 1e-6;
+const MAX_ITER: usize = 30;
+const BATCHES: usize = 10;
+const REPS: usize = 30;
 
-fn extract_mat(net: Network) -> PowerFlowMat {
-    let mut pf = PowerGrid::default();
-    pf.world_mut().insert_resource(PPNetwork(net));
-    pf.init_pf_net();
-    pf.world()
-        .get_resource::<PowerFlowMat>()
-        .expect("init_pf_net did not produce PowerFlowMat")
-        .clone()
+struct Case {
+    name: &'static str,
+    mat: PowerFlowMat,
+    lines: Vec<PhysicalLine>,
+    iterations: usize,
 }
 
-fn load_cases() -> Vec<(&'static str, PowerFlowMat, usize)> {
-    let mut cases = Vec::new();
-    let net39: Network = serde_json::from_str(crate::testcases::case_ieee39::IEEE_39).unwrap();
-    cases.push(("IEEE 39", extract_mat(net39), 300usize));
-
-    if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        for (name, rel, repeats) in [
-            ("IEEE 118", "cases/IEEE118/data.zip", 300usize),
-            ("PEGASE 9241", "cases/pegase9241/data.zip", 30usize),
-        ] {
-            let path = format!("{dir}/{rel}");
-            if let Ok(net) = crate::io::pandapower::load_csv_zip(&path) {
-                cases.push((name, extract_mat(net), repeats));
-            } else {
-                println!("[WARN] Case {name} not found at {path}; skipping.");
-            }
+fn load_cases() -> impl Iterator<Item = Case> {
+    [
+        ("IEEE 39", None, 4),
+        ("IEEE 118", Some("cases/IEEE118/data.zip"), 4),
+        ("PEGASE 9241", Some("cases/pegase9241/data.zip"), 6),
+    ]
+    .into_iter()
+    .map(|(name, path, iterations)| {
+        let net: Network = match path {
+            None => serde_json::from_str(crate::testcases::case_ieee39::IEEE_39).unwrap(),
+            Some(path) => crate::io::pandapower::load_csv_zip(&format!(
+                "{}/{path}",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap_or_else(|e| panic!("required {name} case unavailable: {e:?}")),
+        };
+        let mut pf = PowerGrid::default();
+        pf.world_mut().insert_resource(PPNetwork(net));
+        pf.init_pf_net();
+        let mat = pf.world().resource::<PowerFlowMat>().clone();
+        let lines = physical_lines(pf.world_mut(), &mat);
+        Case {
+            name,
+            mat,
+            lines,
+            iterations,
         }
-    }
-    cases
+    })
 }
 
 /// Recover natural-order CSR and CSC Ybus plus natural-order Sbus/Vinit/bus-type maps
@@ -86,10 +86,6 @@ struct NaturalSystem {
     pv_buses: Vec<usize>,
     /// Natural bus indices classified as slack (sorted ascending)
     slack_buses: Vec<usize>,
-    /// Natural -> active angle column index (Some(0..a) for PQ/PV, None for slack)
-    theta_pos: Vec<Option<usize>>,
-    /// Natural -> PQ magnitude offset (Some(0..q) for PQ, None for PV/slack)
-    vm_pos: Vec<Option<usize>>,
     /// Active buses in ascending natural order (len = a)
     active_buses: Vec<usize>,
 }
@@ -127,15 +123,6 @@ fn build_natural_system(mat: &PowerFlowMat) -> NaturalSystem {
     active_buses.extend_from_slice(&pv_buses);
     active_buses.sort_unstable();
 
-    let mut theta_pos = vec![None; n];
-    for (idx, &b) in active_buses.iter().enumerate() {
-        theta_pos[b] = Some(idx);
-    }
-    let mut vm_pos = vec![None; n];
-    for (idx, &b) in pq_buses.iter().enumerate() {
-        vm_pos[b] = Some(idx);
-    }
-
     NaturalSystem {
         y_csr,
         y_csc,
@@ -144,279 +131,171 @@ fn build_natural_system(mat: &PowerFlowMat) -> NaturalSystem {
         pq_buses,
         pv_buses,
         slack_buses,
-        theta_pos,
-        vm_pos,
         active_buses,
     }
 }
 
-// ─── Reviewer 1's Fairer V1 Baseline: Fused Active-Only + S Reuse + Cached Map ─
+fn convert(y: &CsrMatrix<Complex64>, from: &[usize], to: &[usize]) -> Ybus {
+    permute_csr_to_csc_sort_free(
+        y.ncols(),
+        y.row_offsets(),
+        y.col_indices(),
+        y.values(),
+        from,
+        to,
+    )
+}
 
-/// Precomputed per-entry destination map for Reviewer 1's stronger V1 baseline:
-/// uses the EXACT same fused active-only derivative kernel, nodal-power S reuse,
-/// and preallocated CSC output buffer as V2, replacing prefix addressing with
-/// precomputed cached destination offsets.
-#[derive(Clone)]
+fn exact<T>(len: usize) -> Vec<T> {
+    let mut v = Vec::new();
+    v.reserve_exact(len);
+    v
+}
+
+// Natural-order Indirect V2. Each packed record contains a source and its
+// destinations. The two row classes can be interleaved in the input CSC.
+struct Column<const D: usize> {
+    bus: usize,
+    both: std::ops::Range<usize>,
+    p_only: std::ops::Range<usize>,
+    diag: [u32; D],
+}
+
 struct CachedMapJacobian {
     j_col_ptrs: Vec<usize>,
     j_row_indices: Vec<usize>,
-    nnz_j: usize,
-    // PQ bus columns (length = n_pq):
-    pq_bus_id: Vec<usize>,
-    pq_both_range: Vec<(usize, usize)>,
-    pq_ponly_range: Vec<(usize, usize)>,
-    pq_both_y: Vec<u32>,
-    pq_both_j11: Vec<u32>,
-    pq_both_j21: Vec<u32>,
-    pq_both_j12: Vec<u32>,
-    pq_both_j22: Vec<u32>,
-    pq_ponly_y: Vec<u32>,
-    pq_ponly_j11: Vec<u32>,
-    pq_ponly_j12: Vec<u32>,
-    pq_diag_j11: Vec<u32>,
-    pq_diag_j21: Vec<u32>,
-    pq_diag_j12: Vec<u32>,
-    pq_diag_j22: Vec<u32>,
-    // PV bus columns (length = n_pv):
-    pv_bus_id: Vec<usize>,
-    pv_both_range: Vec<(usize, usize)>,
-    pv_ponly_range: Vec<(usize, usize)>,
-    pv_both_y: Vec<u32>,
-    pv_both_j11: Vec<u32>,
-    pv_both_j21: Vec<u32>,
-    pv_ponly_y: Vec<u32>,
-    pv_ponly_j11: Vec<u32>,
-    pv_diag_j11: Vec<u32>,
+    pq: Vec<Column<4>>,
+    pv: Vec<Column<1>>,
+    pq_both: Vec<[u32; 5]>,
+    pq_p: Vec<[u32; 3]>,
+    pv_both: Vec<[u32; 3]>,
+    pv_p: Vec<[u32; 2]>,
 }
 
 impl CachedMapJacobian {
-    /// Build CSC structure and per-entry destination maps for ANY bus ordering
-    /// specified by `(active_buses, pq_buses, theta_pos, vm_pos)`.
-    fn build(
-        y_col_offsets: &[usize],
-        y_row_indices: &[usize],
-        active_buses: &[usize],
-        pq_buses: &[usize],
-        theta_pos: &[Option<usize>],
-        vm_pos: &[Option<usize>],
-    ) -> Self {
-        let a = active_buses.len();
-        let q = pq_buses.len();
-        let n_cols = a + q;
-
-        // Pass 1: build sorted CSC j_col_ptrs and j_row_indices, recording for each
-        // active bus column the exact destination offset of every retained Ybus entry.
-        let mut j_col_ptrs = Vec::with_capacity(n_cols + 1);
-        let mut j_row_indices = Vec::new();
-
-        // Temporary per-Ybus-entry destination slots for P-row and Q-row in theta col.
-        let y_nnz = y_row_indices.len();
-        let mut y_to_theta_p = vec![u32::MAX; y_nnz];
-        let mut y_to_theta_q = vec![u32::MAX; y_nnz];
-        let mut y_to_vm_p = vec![u32::MAX; y_nnz];
-        let mut y_to_vm_q = vec![u32::MAX; y_nnz];
-
-        // Angle columns: l = 0..a (bus = active_buses[l])
-        let mut tmp_p: Vec<(usize, usize)> = Vec::new();
-        let mut tmp_q: Vec<(usize, usize)> = Vec::new();
-        for &k in active_buses {
-            j_col_ptrs.push(j_row_indices.len());
-            let start = y_col_offsets[k];
-            let end = y_col_offsets[k + 1];
-            tmp_p.clear();
-            tmp_q.clear();
-            for y_ptr in start..end {
-                let i = y_row_indices[y_ptr];
-                if let Some(rp) = theta_pos[i] {
-                    tmp_p.push((rp, y_ptr));
-                }
-                if let Some(rq) = vm_pos[i] {
-                    tmp_q.push((a + rq, y_ptr));
-                }
-            }
-            // Note: if Ybus rows are sorted and theta_pos/vm_pos are monotone on sorted
-            // bus subsets (true for both natural ascending order and [PQ|PV|slack] order),
-            // tmp_p and tmp_q are already sorted; sort defensively only if needed.
-            for &(row, y_ptr) in &tmp_p {
-                let dst = j_row_indices.len() as u32;
-                j_row_indices.push(row);
-                y_to_theta_p[y_ptr] = dst;
-            }
-            for &(row, y_ptr) in &tmp_q {
-                let dst = j_row_indices.len() as u32;
-                j_row_indices.push(row);
-                y_to_theta_q[y_ptr] = dst;
-            }
+    fn build(y: &Ybus, active: &[usize], pq: &[usize]) -> Self {
+        let a = active.len();
+        let q = pq.len();
+        let mut theta = vec![None; y.ncols()];
+        let mut vm = vec![None; y.ncols()];
+        for (idx, &b) in active.iter().enumerate() {
+            theta[b] = Some(idx);
         }
-
-        // Magnitude columns: l = a..a+q (bus = pq_buses[m])
-        for &k in pq_buses {
-            j_col_ptrs.push(j_row_indices.len());
-            let start = y_col_offsets[k];
-            let end = y_col_offsets[k + 1];
-            tmp_p.clear();
-            tmp_q.clear();
-            for y_ptr in start..end {
-                let i = y_row_indices[y_ptr];
-                if let Some(rp) = theta_pos[i] {
-                    tmp_p.push((rp, y_ptr));
-                }
-                if let Some(rq) = vm_pos[i] {
-                    tmp_q.push((a + rq, y_ptr));
-                }
-            }
-            for &(row, y_ptr) in &tmp_p {
-                let dst = j_row_indices.len() as u32;
-                j_row_indices.push(row);
-                y_to_vm_p[y_ptr] = dst;
-            }
-            for &(row, y_ptr) in &tmp_q {
-                let dst = j_row_indices.len() as u32;
-                j_row_indices.push(row);
-                y_to_vm_q[y_ptr] = dst;
-            }
+        for (idx, &b) in pq.iter().enumerate() {
+            vm[b] = Some(a + idx);
         }
-        j_col_ptrs.push(j_row_indices.len());
-        let nnz_j = j_row_indices.len();
-
-        // Pass 2: pack branch-free per-entry cached destination tables for PQ and PV columns.
-        let mut pq_bus_id = Vec::with_capacity(q);
-        let mut pq_both_range = Vec::with_capacity(q);
-        let mut pq_ponly_range = Vec::with_capacity(q);
-        let mut pq_both_y = Vec::new();
-        let mut pq_both_j11 = Vec::new();
-        let mut pq_both_j21 = Vec::new();
-        let mut pq_both_j12 = Vec::new();
-        let mut pq_both_j22 = Vec::new();
-        let mut pq_ponly_y = Vec::new();
-        let mut pq_ponly_j11 = Vec::new();
-        let mut pq_ponly_j12 = Vec::new();
-        let mut pq_diag_j11 = Vec::with_capacity(q);
-        let mut pq_diag_j21 = Vec::with_capacity(q);
-        let mut pq_diag_j12 = Vec::with_capacity(q);
-        let mut pq_diag_j22 = Vec::with_capacity(q);
-
-        let n_pv = a - q;
-        let mut pv_bus_id = Vec::with_capacity(n_pv);
-        let mut pv_both_range = Vec::with_capacity(n_pv);
-        let mut pv_ponly_range = Vec::with_capacity(n_pv);
-        let mut pv_both_y = Vec::new();
-        let mut pv_both_j11 = Vec::new();
-        let mut pv_both_j21 = Vec::new();
-        let mut pv_ponly_y = Vec::new();
-        let mut pv_ponly_j11 = Vec::new();
-        let mut pv_diag_j11 = Vec::with_capacity(n_pv);
-
-        for &k in active_buses {
-            let start = y_col_offsets[k];
-            let end = y_col_offsets[k + 1];
-            if vm_pos[k].is_some() {
-                pq_bus_id.push(k);
-                let b0 = pq_both_y.len();
-                let p0 = pq_ponly_y.len();
-                let mut d11 = u32::MAX;
-                let mut d21 = u32::MAX;
-                let mut d12 = u32::MAX;
-                let mut d22 = u32::MAX;
-                for y_ptr in start..end {
-                    let i = y_row_indices[y_ptr];
-                    if theta_pos[i].is_none() {
-                        continue;
-                    }
-                    let j11 = y_to_theta_p[y_ptr];
-                    let j12 = y_to_vm_p[y_ptr];
-                    if vm_pos[i].is_some() {
-                        let j21 = y_to_theta_q[y_ptr];
-                        let j22 = y_to_vm_q[y_ptr];
-                        pq_both_y.push(y_ptr as u32);
-                        pq_both_j11.push(j11);
-                        pq_both_j21.push(j21);
-                        pq_both_j12.push(j12);
-                        pq_both_j22.push(j22);
+        let range = |k: usize| y.col_offsets()[k]..y.col_offsets()[k + 1];
+        let rows = y.row_indices();
+        let mut counts = [[0usize; 2]; 2];
+        let mut cp = exact(a + q + 1);
+        cp.push(0);
+        for &k in active {
+            let count = &mut counts[usize::from(vm[k].is_some())];
+            let mut len = 0;
+            for &i in &rows[range(k)] {
+                if theta[i].is_some() {
+                    let both = usize::from(vm[i].is_some());
+                    count[both] += 1;
+                    len += 1 + both;
+                }
+            }
+            cp.push(cp.last().unwrap() + len);
+        }
+        for &k in pq {
+            let c = theta[k].unwrap();
+            cp.push(cp.last().unwrap() + (cp[c + 1] - cp[c]));
+        }
+        let nnz = cp[a + q];
+        assert!(u32::try_from(nnz).is_ok() && u32::try_from(y.nnz()).is_ok());
+        let mut ri = exact(nnz);
+        for &k in active.iter().chain(pq) {
+            ri.extend(rows[range(k)].iter().filter_map(|&i| theta[i]));
+            ri.extend(rows[range(k)].iter().filter_map(|&i| vm[i]));
+        }
+        assert_eq!(ri.len(), nnz);
+        let [[vp, vb], [qp, qb]] = counts;
+        let mut map = Self {
+            j_col_ptrs: cp,
+            j_row_indices: ri,
+            pq: exact(q),
+            pv: exact(a - q),
+            pq_both: exact(qb),
+            pq_p: exact(qp),
+            pv_both: exact(vb),
+            pv_p: exact(vp),
+        };
+        // Cursor pairs advance in sorted P and Q segments. The corresponding
+        // magnitude column has exactly the same relative offsets.
+        for (c, &k) in active.iter().enumerate() {
+            let start = map.j_col_ptrs[c];
+            let end = map.j_col_ptrs[c + 1];
+            let mut p = start;
+            let mut r = start + map.j_row_indices[start..end].partition_point(|&row| row < a);
+            let mag = vm[k].map(|m| map.j_col_ptrs[m] - start);
+            let (b0, p0) = if mag.is_some() {
+                (map.pq_both.len(), map.pq_p.len())
+            } else {
+                (map.pv_both.len(), map.pv_p.len())
+            };
+            let mut diag = None;
+            for t in range(k) {
+                let i = rows[t];
+                if theta[i].is_none() {
+                    continue;
+                }
+                let src = t as u32;
+                let j11 = p as u32;
+                let j21 = r as u32;
+                if let Some(delta) = mag {
+                    let j12 = (p + delta) as u32;
+                    if vm[i].is_some() {
+                        let j22 = (r + delta) as u32;
+                        map.pq_both.push([src, j11, j21, j12, j22]);
                         if i == k {
-                            d11 = j11;
-                            d21 = j21;
-                            d12 = j12;
-                            d22 = j22;
+                            diag = Some([j11, j21, j12, j22]);
                         }
                     } else {
-                        pq_ponly_y.push(y_ptr as u32);
-                        pq_ponly_j11.push(j11);
-                        pq_ponly_j12.push(j12);
+                        map.pq_p.push([src, j11, j12]);
                     }
-                }
-                pq_both_range.push((b0, pq_both_y.len()));
-                pq_ponly_range.push((p0, pq_ponly_y.len()));
-                assert_ne!(d11, u32::MAX, "Missing PQ diagonal");
-                pq_diag_j11.push(d11);
-                pq_diag_j21.push(d21);
-                pq_diag_j12.push(d12);
-                pq_diag_j22.push(d22);
-            } else {
-                pv_bus_id.push(k);
-                let b0 = pv_both_y.len();
-                let p0 = pv_ponly_y.len();
-                let mut d11 = u32::MAX;
-                for y_ptr in start..end {
-                    let i = y_row_indices[y_ptr];
-                    if theta_pos[i].is_none() {
-                        continue;
-                    }
-                    let j11 = y_to_theta_p[y_ptr];
-                    if vm_pos[i].is_some() {
-                        let j21 = y_to_theta_q[y_ptr];
-                        pv_both_y.push(y_ptr as u32);
-                        pv_both_j11.push(j11);
-                        pv_both_j21.push(j21);
-                    } else {
-                        pv_ponly_y.push(y_ptr as u32);
-                        pv_ponly_j11.push(j11);
-                    }
+                } else if vm[i].is_some() {
+                    map.pv_both.push([src, j11, j21]);
+                } else {
+                    map.pv_p.push([src, j11]);
                     if i == k {
-                        d11 = j11;
+                        diag = Some([j11, 0, 0, 0]);
                     }
                 }
-                pv_both_range.push((b0, pv_both_y.len()));
-                pv_ponly_range.push((p0, pv_ponly_y.len()));
-                assert_ne!(d11, u32::MAX, "Missing PV diagonal");
-                pv_diag_j11.push(d11);
+                p += 1;
+                r += usize::from(vm[i].is_some());
+            }
+            let diag = diag.expect("missing Y diagonal");
+            if mag.is_some() {
+                map.pq.push(Column {
+                    bus: k,
+                    both: b0..map.pq_both.len(),
+                    p_only: p0..map.pq_p.len(),
+                    diag,
+                });
+            } else {
+                map.pv.push(Column {
+                    bus: k,
+                    both: b0..map.pv_both.len(),
+                    p_only: p0..map.pv_p.len(),
+                    diag: [diag[0]],
+                });
             }
         }
-
-        Self {
-            j_col_ptrs,
-            j_row_indices,
-            nnz_j,
-            pq_bus_id,
-            pq_both_range,
-            pq_ponly_range,
-            pq_both_y,
-            pq_both_j11,
-            pq_both_j21,
-            pq_both_j12,
-            pq_both_j22,
-            pq_ponly_y,
-            pq_ponly_j11,
-            pq_ponly_j12,
-            pq_diag_j11,
-            pq_diag_j21,
-            pq_diag_j12,
-            pq_diag_j22,
-            pv_bus_id,
-            pv_both_range,
-            pv_ponly_range,
-            pv_both_y,
-            pv_both_j11,
-            pv_both_j21,
-            pv_ponly_y,
-            pv_ponly_j11,
-            pv_diag_j11,
-        }
+        map
     }
 
-    /// Numeric fill with the EXACT same fused active-only derivative arithmetic
-    /// and nodal-power S reuse as `fill_jacobian_v4`, using cached destination
-    /// index arrays instead of contiguous prefix addressing.
+    fn metadata_bytes(&self) -> usize {
+        size_of_val(&self.pq[..])
+            + size_of_val(&self.pv[..])
+            + size_of_val(&self.pq_both[..])
+            + size_of_val(&self.pq_p[..])
+            + size_of_val(&self.pv_both[..])
+            + size_of_val(&self.pv_p[..])
+    }
     #[inline(always)]
     fn fill(
         &self,
@@ -428,8 +307,8 @@ impl CachedMapJacobian {
         j_values: &mut [f64],
     ) {
         // PQ columns
-        for idx in 0..self.pq_bus_id.len() {
-            let k = self.pq_bus_id[idx];
+        for col in &self.pq {
+            let k = col.bus;
             let ek = v[k].re;
             let fk = v[k].im;
             let enk = v_norm[k].re;
@@ -438,9 +317,8 @@ impl CachedMapJacobian {
             let qk = scalc[k].im;
             let inv_vmag = 1.0 / (ek * enk + fk * fnk);
 
-            let (b0, b1) = self.pq_both_range[idx];
-            for t in b0..b1 {
-                let y_ptr = self.pq_both_y[t] as usize;
+            for &[src, j11, j21, j12, j22] in &self.pq_both[col.both.clone()] {
+                let y_ptr = src as usize;
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -450,15 +328,14 @@ impl CachedMapJacobian {
                 let vm_re = y_ik.re * enk - y_ik.im * fnk;
                 let vm_im = y_ik.re * fnk + y_ik.im * enk;
 
-                j_values[self.pq_both_j11[t] as usize] = fi * va_re - ei * va_im;
-                j_values[self.pq_both_j21[t] as usize] = -(ei * va_re + fi * va_im);
-                j_values[self.pq_both_j12[t] as usize] = ei * vm_re + fi * vm_im;
-                j_values[self.pq_both_j22[t] as usize] = fi * vm_re - ei * vm_im;
+                j_values[j11 as usize] = fi * va_re - ei * va_im;
+                j_values[j21 as usize] = -(ei * va_re + fi * va_im);
+                j_values[j12 as usize] = ei * vm_re + fi * vm_im;
+                j_values[j22 as usize] = fi * vm_re - ei * vm_im;
             }
 
-            let (p0, p1) = self.pq_ponly_range[idx];
-            for t in p0..p1 {
-                let y_ptr = self.pq_ponly_y[t] as usize;
+            for &[src, j11, j12] in &self.pq_p[col.p_only.clone()] {
+                let y_ptr = src as usize;
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -468,30 +345,27 @@ impl CachedMapJacobian {
                 let vm_re = y_ik.re * enk - y_ik.im * fnk;
                 let vm_im = y_ik.re * fnk + y_ik.im * enk;
 
-                j_values[self.pq_ponly_j11[t] as usize] = fi * va_re - ei * va_im;
-                j_values[self.pq_ponly_j12[t] as usize] = ei * vm_re + fi * vm_im;
+                j_values[j11 as usize] = fi * va_re - ei * va_im;
+                j_values[j12 as usize] = ei * vm_re + fi * vm_im;
             }
 
             unsafe {
-                *j_values.get_unchecked_mut(*self.pq_diag_j11.get_unchecked(idx) as usize) += -qk;
-                *j_values.get_unchecked_mut(*self.pq_diag_j21.get_unchecked(idx) as usize) += pk;
-                *j_values.get_unchecked_mut(*self.pq_diag_j12.get_unchecked(idx) as usize) +=
-                    pk * inv_vmag;
-                *j_values.get_unchecked_mut(*self.pq_diag_j22.get_unchecked(idx) as usize) +=
-                    qk * inv_vmag;
+                *j_values.get_unchecked_mut(col.diag[0] as usize) += -qk;
+                *j_values.get_unchecked_mut(col.diag[1] as usize) += pk;
+                *j_values.get_unchecked_mut(col.diag[2] as usize) += pk * inv_vmag;
+                *j_values.get_unchecked_mut(col.diag[3] as usize) += qk * inv_vmag;
             }
         }
 
         // PV columns
-        for idx in 0..self.pv_bus_id.len() {
-            let k = self.pv_bus_id[idx];
+        for col in &self.pv {
+            let k = col.bus;
             let ek = v[k].re;
             let fk = v[k].im;
             let qk = scalc[k].im;
 
-            let (b0, b1) = self.pv_both_range[idx];
-            for t in b0..b1 {
-                let y_ptr = self.pv_both_y[t] as usize;
+            for &[src, j11, j21] in &self.pv_both[col.both.clone()] {
+                let y_ptr = src as usize;
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -499,13 +373,12 @@ impl CachedMapJacobian {
                 let ei = v[i].re;
                 let fi = v[i].im;
 
-                j_values[self.pv_both_j11[t] as usize] = fi * va_re - ei * va_im;
-                j_values[self.pv_both_j21[t] as usize] = -(ei * va_re + fi * va_im);
+                j_values[j11 as usize] = fi * va_re - ei * va_im;
+                j_values[j21 as usize] = -(ei * va_re + fi * va_im);
             }
 
-            let (p0, p1) = self.pv_ponly_range[idx];
-            for t in p0..p1 {
-                let y_ptr = self.pv_ponly_y[t] as usize;
+            for &[src, j11] in &self.pv_p[col.p_only.clone()] {
+                let y_ptr = src as usize;
                 let i = y_row_indices[y_ptr];
                 let y_ik = y_vals[y_ptr];
                 let va_re = y_ik.re * ek - y_ik.im * fk;
@@ -513,972 +386,1377 @@ impl CachedMapJacobian {
                 let ei = v[i].re;
                 let fi = v[i].im;
 
-                j_values[self.pv_ponly_j11[t] as usize] = fi * va_re - ei * va_im;
+                j_values[j11 as usize] = fi * va_re - ei * va_im;
             }
 
             unsafe {
-                *j_values.get_unchecked_mut(*self.pv_diag_j11.get_unchecked(idx) as usize) += -qk;
+                *j_values.get_unchecked_mut(col.diag[0] as usize) += -qk;
             }
         }
     }
 }
 
-/// Complete Newton-Raphson solver using `CachedMapJacobian` and KLU (works on ANY bus ordering).
-#[allow(clippy::too_many_arguments)]
-fn solve_cached_map(
-    y_csc: &CscMatrix<Complex64>,
-    s_bus: &DVector<Complex64>,
-    v_init: &DVector<Complex64>,
-    active_buses: &[usize],
-    pq_buses: &[usize],
-    pattern: &CachedMapJacobian,
-    solver: &mut KLUSolver,
-    tol: f64,
-    max_iter: usize,
-) -> Result<(DVector<Complex64>, usize), (String, usize)> {
-    let n = v_init.len();
-    let a = active_buses.len();
-    let q = pq_buses.len();
-    let n_state = a + q;
+// Same-order Indirect V2. The V4 structure is unchanged. The map has one
+// absolute u32 destination for every stored Jacobian value, in sweep order
+// within each CSC quadrant. No per-source or per-column lookup tables.
+struct PermutedDestMapJacobian {
+    pattern: V4JacobianCache,
+    dest: Vec<u32>,
+}
 
-    let mut v = v_init.clone();
-    let mut v_m: Vec<f64> = v.iter().map(|z| z.norm()).collect();
-    let mut v_a: Vec<f64> = v.iter().map(|z| z.arg()).collect();
-    let mut v_norm: Vec<Complex64> = v
-        .iter()
-        .zip(&v_m)
-        .map(|(z, &m)| if m > 0.0 { z / m } else { Complex64::new(1.0, 0.0) })
-        .collect();
+impl PermutedDestMapJacobian {
+    fn build(pattern: V4JacobianCache) -> Self {
+        let nnz = pattern.j_row_indices.len();
+        let mut dest = exact(nnz);
+        dest.extend(0..u32::try_from(nnz).expect("J offsets exceed u32"));
+        Self { pattern, dest }
+    }
 
-    let mut ibus = vec![Complex64::new(0.0, 0.0); n];
-    let mut scalc = vec![Complex64::new(0.0, 0.0); n];
-    let mut f_vec = vec![0.0_f64; n_state];
-    let mut j_values = vec![0.0_f64; pattern.nnz_j];
-    let mut col_ptrs = pattern.j_col_ptrs.clone();
-    let mut row_idx = pattern.j_row_indices.clone();
-
-    let mut iter = 0usize;
-    loop {
-        csc_matvec_and_scalc(
-            y_csc.col_offsets(),
-            y_csc.row_indices(),
-            y_csc.values(),
-            v.as_slice(),
-            &mut ibus,
-            &mut scalc,
-        );
-        let mut norm = 0.0_f64;
-        for (idx, &b) in active_buses.iter().enumerate() {
-            let val = scalc[b].re - s_bus[b].re;
-            f_vec[idx] = val;
-            if !val.is_finite() {
-                norm = f64::NAN;
-                break;
-            }
-            norm = norm.max(val.abs());
+    // Keep both column loops, the prefix cuts, arithmetic and source indexing
+    // in sync with fill_jacobian_v4::<false>. As in V4 each slice is indexed
+    // by offset, with unchecked diagonal access. Its element is now the final
+    // write address. The builder guarantees all destinations are in 0..nnz,
+    // the slices partition the map and the output has exactly nnz elements.
+    #[inline(always)]
+    fn fill(
+        &self,
+        y: &Ybus,
+        v: &[Complex64],
+        v_norm: &[Complex64],
+        scalc: &[Complex64],
+        j_values: &mut [f64],
+    ) {
+        let V4JacobianCache {
+            j_col_ptrs,
+            pq_ends,
+            active_ends,
+            diag_ptrs,
+            ..
+        } = &self.pattern;
+        let npq = j_col_ptrs.len() - 1 - pq_ends.len();
+        let npv = pq_ends.len() - npq;
+        debug_assert_eq!(self.dest.len(), j_values.len());
+        macro_rules! destinations {
+            ($start:expr, $len:expr) => {{ unsafe { std::slice::from_raw_parts(self.dest.as_ptr().add($start), $len) } }};
         }
-        if norm.is_finite() {
-            for (idx, &b) in pq_buses.iter().enumerate() {
-                let val = scalc[b].im - s_bus[b].im;
-                f_vec[a + idx] = val;
-                if !val.is_finite() {
-                    norm = f64::NAN;
-                    break;
+        let y_col_offsets = y.col_offsets();
+        let y_row_indices = y.row_indices();
+        let y_vals = y.values();
+        let n_active = npv + npq;
+
+        for k in 0..npq {
+            let y_start = y_col_offsets[k];
+            let pq_end = pq_ends[k];
+            let active_end = active_ends[k];
+
+            let ek = v[k].re;
+            let fk = v[k].im;
+            let enk = v_norm[k].re;
+            let fnk = v_norm[k].im;
+
+            let pk = scalc[k].re;
+            let qk = scalc[k].im;
+
+            let vmag = ek * enk + fk * fnk;
+            let inv_vmag = 1.0 / vmag;
+            let diag_offset = diag_ptrs[k] - y_start;
+            let j_ptr = j_values.as_mut_ptr();
+
+            let (j11_col, j12_col) = (j_col_ptrs[k], j_col_ptrs[n_active + k]);
+            let j21_col = j11_col + active_end;
+            let j22_col = j12_col + active_end;
+
+            let out_j11 = destinations!(j11_col, active_end);
+            let out_j21 = destinations!(j21_col, pq_end);
+            let out_j12 = destinations!(j12_col, active_end);
+            let out_j22 = destinations!(j22_col, pq_end);
+            for offset in 0..pq_end {
+                let y_ptr = y_start + offset;
+                let i = y_row_indices[y_ptr];
+                let y_ik = y_vals[y_ptr];
+
+                let va_re = y_ik.re * ek - y_ik.im * fk;
+                let va_im = y_ik.re * fk + y_ik.im * ek;
+
+                let ei = v[i].re;
+                let fi = v[i].im;
+
+                let vm_re = y_ik.re * enk - y_ik.im * fnk;
+                let vm_im = y_ik.re * fnk + y_ik.im * enk;
+
+                unsafe {
+                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j21[offset] as usize) = -(ei * va_re + fi * va_im);
+                    *j_ptr.add(out_j12[offset] as usize) = ei * vm_re + fi * vm_im;
+                    *j_ptr.add(out_j22[offset] as usize) = fi * vm_re - ei * vm_im;
                 }
-                norm = norm.max(val.abs());
+            }
+
+            for offset in pq_end..active_end {
+                let y_ptr = y_start + offset;
+                let i = y_row_indices[y_ptr];
+                let y_ik = y_vals[y_ptr];
+
+                let va_re = y_ik.re * ek - y_ik.im * fk;
+                let va_im = y_ik.re * fk + y_ik.im * ek;
+
+                let ei = v[i].re;
+                let fi = v[i].im;
+
+                let vm_re = y_ik.re * enk - y_ik.im * fnk;
+                let vm_im = y_ik.re * fnk + y_ik.im * enk;
+
+                unsafe {
+                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j12[offset] as usize) = ei * vm_re + fi * vm_im;
+                }
+            }
+
+            unsafe {
+                *j_ptr.add(*out_j11.get_unchecked(diag_offset) as usize) += -qk;
+                *j_ptr.add(*out_j21.get_unchecked(diag_offset) as usize) += pk;
+                *j_ptr.add(*out_j12.get_unchecked(diag_offset) as usize) += pk * inv_vmag;
+                *j_ptr.add(*out_j22.get_unchecked(diag_offset) as usize) += qk * inv_vmag;
             }
         }
-        if !norm.is_finite() {
-            return Err(("NaN/Inf residual".into(), iter));
-        }
-        if norm < tol {
-            return Ok((v, iter));
-        }
-        if iter >= max_iter {
-            return Err((format!("did not converge (norm={norm:.2e})"), iter));
-        }
 
-        pattern.fill(
-            y_csc.row_indices(),
-            y_csc.values(),
-            v.as_slice(),
-            &v_norm,
-            &scalc,
-            &mut j_values,
+        for k in npq..n_active {
+            let y_start = y_col_offsets[k];
+            let pq_end = pq_ends[k];
+            let active_end = active_ends[k];
+            let ek = v[k].re;
+            let fk = v[k].im;
+            let qk = scalc[k].im;
+            let diag_offset = diag_ptrs[k] - y_start;
+            let j_ptr = j_values.as_mut_ptr();
+
+            let j11_col = j_col_ptrs[k];
+            let j21_col = j11_col + active_end;
+
+            let out_j11 = destinations!(j11_col, active_end);
+            let out_j21 = destinations!(j21_col, pq_end);
+            for offset in 0..pq_end {
+                let y_ptr = y_start + offset;
+                let i = y_row_indices[y_ptr];
+                let y_ik = y_vals[y_ptr];
+
+                let va_re = y_ik.re * ek - y_ik.im * fk;
+                let va_im = y_ik.re * fk + y_ik.im * ek;
+
+                let ei = v[i].re;
+                let fi = v[i].im;
+
+                unsafe {
+                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
+                    *j_ptr.add(out_j21[offset] as usize) = -(ei * va_re + fi * va_im);
+                }
+            }
+
+            for offset in pq_end..active_end {
+                let y_ptr = y_start + offset;
+                let i = y_row_indices[y_ptr];
+                let y_ik = y_vals[y_ptr];
+
+                let va_re = y_ik.re * ek - y_ik.im * fk;
+                let va_im = y_ik.re * fk + y_ik.im * ek;
+
+                let ei = v[i].re;
+                let fi = v[i].im;
+
+                unsafe {
+                    *j_ptr.add(out_j11[offset] as usize) = fi * va_re - ei * va_im;
+                }
+            }
+            unsafe {
+                *j_ptr.add(*out_j11.get_unchecked(diag_offset) as usize) += -qk;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Order<'a> {
+    a: usize,
+    q: usize,
+    natural: Option<(&'a [usize], &'a [usize])>,
+}
+impl<'a> Order<'a> {
+    fn permuted(a: usize, q: usize) -> Self {
+        Self {
+            a,
+            q,
+            natural: None,
+        }
+    }
+    fn natural(active: &'a [usize], pq: &'a [usize]) -> Self {
+        Self {
+            a: active.len(),
+            q: pq.len(),
+            natural: Some((active, pq)),
+        }
+    }
+    fn angle(self, i: usize) -> usize {
+        self.natural.map_or(i, |(active, _)| active[i])
+    }
+    fn magnitude(self, i: usize) -> usize {
+        self.natural.map_or(i, |(_, pq)| pq[i])
+    }
+}
+
+enum Pattern {
+    Natural(CachedMapJacobian),
+    Indirect(PermutedDestMapJacobian),
+    Direct(V4JacobianCache),
+}
+impl Pattern {
+    fn build(y: &Ybus, order: Order, indirect: bool) -> Self {
+        if let Some((active, pq)) = order.natural {
+            return Self::Natural(CachedMapJacobian::build(y, active, pq));
+        }
+        let cache = V4JacobianCache::build_from_permuted(
+            y.col_offsets(),
+            y.row_indices(),
+            order.a - order.q,
+            order.q,
         );
-        solver
-            .solve(&mut col_ptrs, &mut row_idx, &mut j_values, &mut f_vec, n_state)
-            .map_err(|e| (e.to_string(), iter))?;
+        if indirect {
+            Self::Indirect(PermutedDestMapJacobian::build(cache))
+        } else {
+            Self::Direct(cache)
+        }
+    }
 
-        for (idx, &b) in active_buses.iter().enumerate() {
-            v_a[b] -= f_vec[idx];
+    fn csc(&self) -> (&[usize], &[usize]) {
+        match self {
+            Self::Natural(p) => (&p.j_col_ptrs, &p.j_row_indices),
+            Self::Indirect(PermutedDestMapJacobian { pattern: p, .. }) | Self::Direct(p) => {
+                (&p.j_col_ptrs, &p.j_row_indices)
+            }
         }
-        for (idx, &b) in pq_buses.iter().enumerate() {
-            v_m[b] -= f_vec[a + idx];
+    }
+    fn csc_mut(&mut self) -> (&mut [usize], &mut [usize]) {
+        match self {
+            Self::Natural(p) => (&mut p.j_col_ptrs, &mut p.j_row_indices),
+            Self::Indirect(PermutedDestMapJacobian { pattern: p, .. }) | Self::Direct(p) => {
+                (&mut p.j_col_ptrs, &mut p.j_row_indices)
+            }
         }
-        for &b in active_buses {
-            let (s, c) = v_a[b].sin_cos();
-            v_norm[b] = Complex64::new(c, s);
-            v[b] = Complex64::new(v_m[b] * c, v_m[b] * s);
+    }
+    fn metadata_bytes(&self) -> usize {
+        let prefix = |p: &V4JacobianCache| {
+            size_of_val(&p.pq_ends[..])
+                + size_of_val(&p.active_ends[..])
+                + size_of_val(&p.diag_ptrs[..])
+        };
+        match self {
+            Self::Natural(p) => p.metadata_bytes(),
+            Self::Indirect(p) => prefix(&p.pattern) + size_of_val(&p.dest[..]),
+            Self::Direct(p) => prefix(p),
         }
-        iter += 1;
+    }
+    #[inline]
+    fn fill(&self, y: &Ybus, v: &[Complex64], unit: &[Complex64], w: &mut FillWorkspace) {
+        match self {
+            Self::Natural(p) => p.fill(
+                y.row_indices(),
+                y.values(),
+                v,
+                unit,
+                &w.scalc,
+                &mut w.j_values,
+            ),
+            Self::Indirect(p) => p.fill(y, v, unit, &w.scalc, &mut w.j_values),
+            Self::Direct(p) => {
+                let a = p.pq_ends.len();
+                let q = p.j_col_ptrs.len() - 1 - a;
+                fill_jacobian_v4::<false>(
+                    y,
+                    v,
+                    unit,
+                    &w.scalc,
+                    &p.j_col_ptrs,
+                    &p.pq_ends,
+                    &p.active_ends,
+                    &p.diag_ptrs,
+                    a - q,
+                    q,
+                    &mut w.j_values,
+                );
+            }
+        }
     }
 }
 
-/// Measure `batches` batches of `repeats` iterations after warm-up; returns (mean_us, min_batch_us, max_batch_us).
-fn bench_batches(batches: usize, repeats: usize, mut f: impl FnMut()) -> (f64, f64, f64) {
-    for _ in 0..repeats.min(10).max(2) {
-        f();
-    }
-    let mut sum = 0.0;
-    let mut mn = f64::INFINITY;
-    let mut mx = 0.0_f64;
-    for _ in 0..batches {
-        let t0 = Instant::now();
-        for _ in 0..repeats {
-            f();
+// Use the same zero-copy 64-bit CSC ABI as the production wrapper. Fail
+// immediately even for the historical drivers which discard Solve::solve's Result.
+#[derive(Default)]
+struct CheckedKlu {
+    solver: KLUSolver,
+    analyses: usize,
+    factors: usize,
+    fallbacks: usize,
+}
+impl Solve for CheckedKlu {
+    fn solve(
+        &mut self,
+        cp: &mut [usize],
+        ri: &mut [usize],
+        values: &mut [f64],
+        rhs: &mut [f64],
+        n: usize,
+    ) -> Result<(), &'static str> {
+        const {
+            assert!(size_of::<usize>() == size_of::<i64>());
         }
-        let us = t0.elapsed().as_secs_f64() * 1e6 / repeats as f64;
-        sum += us;
-        mn = mn.min(us);
-        mx = mx.max(us);
+        assert_eq!(cp.len(), n + 1);
+        assert_eq!(cp[n], ri.len());
+        assert_eq!(ri.len(), values.len());
+        assert_eq!(n, rhs.len());
+        let ap = cp.as_mut_ptr().cast::<i64>();
+        let ai = ri.as_mut_ptr().cast::<i64>();
+        let ax = values.as_mut_ptr();
+        let n = n as i64;
+        let k = &mut self.solver.0;
+        // SAFETY: all callers supply valid CSC with a fixed pattern for this
+        // solver's lifetime. Slices remain live and exclusive during each call.
+        unsafe {
+            if k.symbolic.is_null() {
+                self.analyses += 1;
+                assert_eq!(k.solve_sym(ap, ai, n), 0, "KLU analyze");
+                assert!(!k.symbolic.is_null());
+            }
+            let mut factor = k.numeric.is_null();
+            if !factor {
+                let status = k.refactor(ap, ai, ax, n);
+                assert!(status >= 0, "KLU refactor error {status}");
+                if status != 0 {
+                    self.fallbacks += 1;
+                    factor = true;
+                }
+            }
+            if factor {
+                self.factors += 1;
+                assert_eq!(k.factor(ap, ai, ax), 0, "KLU factor");
+                assert!(!k.numeric.is_null());
+            }
+            assert_eq!(k.solve(rhs.as_mut_ptr(), n, 1), 0, "KLU solve");
+        }
+        Ok(())
     }
-    (sum / batches as f64, mn, mx)
+    fn reset(&mut self) {
+        self.solver.reset();
+    }
 }
 
-// ─── EXPERIMENT 1: Comment 1 (Fairer V1 / Cached-Map vs Prefix Direct) ───────
+// Exactly the three fresh buffers included in Fig. 3(a).
+struct FillWorkspace {
+    ibus: Vec<Complex64>,
+    scalc: Vec<Complex64>,
+    j_values: Vec<f64>,
+}
+impl FillWorkspace {
+    fn new(n: usize, pattern: &Pattern) -> Self {
+        Self {
+            ibus: vec![Complex64::default(); n],
+            scalc: vec![Complex64::default(); n],
+            j_values: vec![0.; pattern.csc().1.len()],
+        }
+    }
+    fn power(&mut self, y: &Ybus, v: &[Complex64]) {
+        csc_matvec_and_scalc(
+            y.col_offsets(),
+            y.row_indices(),
+            y.values(),
+            v,
+            &mut self.ibus,
+            &mut self.scalc,
+        );
+    }
+}
 
-#[test]
-#[ignore = "TPWRS R2 Exp 1; run with --release --features klu (or klu_dyn) -- --ignored --nocapture"]
-fn bench_tpwrs_r2_exp1_fair_v1() {
-    println!("\n======================================================================");
-    println!("TPWRS R2 — EXP 1 (Comment 1): Fairer V1 (Fused + Cached Map) vs V2");
-    println!("======================================================================\n");
-    const BATCHES: usize = 10;
+struct NewtonWorkspace {
+    fill: FillWorkspace,
+    v: Voltage,
+    unit: Voltage,
+    vm: Vec<f64>,
+    va: Vec<f64>,
+    f: Vec<f64>,
+    klu: CheckedKlu,
+}
+impl NewtonWorkspace {
+    fn new(n: usize, p: &Pattern) -> Self {
+        Self {
+            fill: FillWorkspace::new(n, p),
+            v: Voltage::zeros(n),
+            unit: Voltage::zeros(n),
+            vm: vec![0.; n],
+            va: vec![0.; n],
+            f: vec![0.; p.csc().0.len() - 1],
+            klu: CheckedKlu::default(),
+        }
+    }
+}
 
-    for (name, mat, repeats) in load_cases() {
-        let n = mat.y_bus.ncols();
-        let npq = mat.npq;
-        let npv = mat.npv;
-        let n_active = npq + npv;
-        let n_ext = n - n_active;
-        let nat = build_natural_system(&mat);
+#[derive(Default)]
+struct Report {
+    iterations: usize,
+    mismatch: f64,
+    fill_time: Duration,
+}
+struct Diagnostics {
+    j0: Vec<f64>,
+    rhs: Vec<f64>,
+    max_bwd: f64,
+}
 
-        // Build permuted identity maps for V1-map-perm (exact same Ybus & J pattern as V2)
-        let perm_active: Vec<usize> = (0..n_active).collect();
-        let perm_pq: Vec<usize> = (0..npq).collect();
-        let perm_theta: Vec<Option<usize>> =
-            (0..n).map(|i| if i < n_active { Some(i) } else { None }).collect();
-        let perm_vm: Vec<Option<usize>> =
-            (0..n).map(|i| if i < npq { Some(i) } else { None }).collect();
+// A single driver for all three kernels. Pattern owns the mutable CSC arrays.
+// Only untimed diagnostic runs copy a RHS or capture a Jacobian.
+#[allow(clippy::too_many_arguments)]
+fn newton<const PROFILE: bool>(
+    y: &Ybus,
+    s: &Voltage,
+    initial: &Voltage,
+    order: Order,
+    p: &mut Pattern,
+    w: &mut NewtonWorkspace,
+    tol: f64,
+    limit: usize,
+    mut diag: Option<&mut Diagnostics>,
+    mut observe: impl FnMut(usize, &[f64]),
+) -> Option<Report> {
+    w.v.copy_from(initial);
+    for (i, z) in initial.iter().enumerate() {
+        w.vm[i] = z.norm();
+        w.va[i] = z.arg();
+        w.unit[i] = z / w.vm[i];
+    }
+    let mut fill_time = Duration::ZERO;
+    for iterations in 0..=limit {
+        w.fill.power(y, w.v.as_slice());
+        let mut mismatch = 0.0_f64;
+        for i in 0..order.a {
+            let b = order.angle(i);
+            let x = w.fill.scalc[b].re - s[b].re;
+            if !x.is_finite() {
+                return None;
+            }
+            w.f[i] = x;
+            mismatch = mismatch.max(x.abs());
+        }
+        for i in 0..order.q {
+            let b = order.magnitude(i);
+            let x = w.fill.scalc[b].im - s[b].im;
+            if !x.is_finite() {
+                return None;
+            }
+            w.f[order.a + i] = x;
+            mismatch = mismatch.max(x.abs());
+        }
+        if mismatch < tol {
+            return Some(Report {
+                iterations,
+                mismatch,
+                fill_time,
+            });
+        }
+        if iterations == limit {
+            return None;
+        }
+        let start = PROFILE.then(Instant::now);
+        p.fill(y, w.v.as_slice(), w.unit.as_slice(), &mut w.fill);
+        if let Some(t) = start {
+            fill_time += t.elapsed();
+        }
+        let j = &mut w.fill.j_values;
+        observe(iterations, j);
+        if let Some(d) = diag.as_deref_mut() {
+            d.rhs.copy_from_slice(&w.f);
+            if iterations == 0 {
+                d.j0.copy_from_slice(j);
+            }
+        }
+        let (cp, ri) = p.csc_mut();
+        w.klu.solve(cp, ri, j, &mut w.f, order.a + order.q).unwrap();
+        if let Some(d) = diag.as_deref_mut() {
+            let bwd = backward_error_inf(w.f.len(), cp, ri, j, &w.f, &d.rhs);
+            assert!(bwd.is_finite());
+            d.max_bwd = d.max_bwd.max(bwd);
+        }
+        for i in 0..order.a {
+            w.va[order.angle(i)] -= w.f[i];
+        }
+        for i in 0..order.q {
+            w.vm[order.magnitude(i)] -= w.f[order.a + i];
+        }
+        for i in 0..order.a {
+            let b = order.angle(i);
+            let (sin, cos) = w.va[b].sin_cos();
+            w.unit[b] = Complex64::new(cos, sin);
+            w.v[b] = w.unit[b] * w.vm[b];
+        }
+    }
+    unreachable!()
+}
 
-        // Warm-up solve to get iteration count & converged voltage
-        let mut s_check = KLUSolver::default();
-        let (v_conv, n_iter) = newton_pf(
+fn solve(
+    y: &Ybus,
+    s: &Voltage,
+    initial: &Voltage,
+    order: Order,
+    p: &mut Pattern,
+    w: &mut NewtonWorkspace,
+) -> Report {
+    newton::<false>(y, s, initial, order, p, w, TOL, MAX_ITER, None, |_, _| {})
+        .expect("Newton failed")
+}
+
+fn max_dv(v: &Voltage, reference: &Voltage, from: &[usize]) -> f64 {
+    assert_eq!(v.len(), reference.len());
+    assert_eq!(from.len(), v.len());
+    from.iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            let delta = (v[i] - reference[b]).norm();
+            assert!(delta.is_finite());
+            delta
+        })
+        .fold(0., f64::max)
+}
+
+fn check_residual(y: &Ybus, s: &Voltage, v: &Voltage, order: Order, tol: f64) {
+    assert!(v.iter().all(|z| z.is_finite()));
+    let mis = v.component_mul(&(y * v).conjugate()) - s;
+    for i in 0..order.a {
+        assert!(mis[order.angle(i)].re.abs() < tol);
+    }
+    for i in 0..order.q {
+        assert!(mis[order.magnitude(i)].im.abs() < tol);
+    }
+}
+
+// Experiment 1. All measurements use 10 batch means of 30 repetitions.
+// Each implementation is preheated by complete solves for two seconds.
+fn warm_up(mut run: impl FnMut()) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(2) {
+        run();
+    }
+}
+fn batch(mut run: impl FnMut()) -> Duration {
+    let t = Instant::now();
+    for _ in 0..REPS {
+        run();
+    }
+    t.elapsed()
+}
+fn mean_us(total: Duration) -> f64 {
+    total.as_secs_f64() * 1e6 / (BATCHES * REPS) as f64
+}
+
+fn print_solve(batches: [Duration; BATCHES]) {
+    let ms = batches.map(|t| t.as_secs_f64() * 1e3 / REPS as f64);
+    println!(
+        "  Complete Newton solve with KLU (ms) mean={:.6} batch min={:.6} max={:.6}",
+        ms.iter().sum::<f64>() / BATCHES as f64,
+        ms.iter().copied().fold(f64::INFINITY, f64::min),
+        ms.iter().copied().fold(0., f64::max)
+    );
+}
+
+struct Inputs<'a> {
+    y: &'a Ybus,
+    s: &'a Voltage,
+    initial: &'a Voltage,
+    order: Order<'a>,
+    from: &'a [usize],
+    to: &'a [usize],
+}
+
+fn cold(nat: &NaturalSystem, input: &Inputs, indirect: bool) {
+    let unit = input.initial.map(|z| z / z.norm());
+    let mut times = [Duration::ZERO; 4];
+    for b in 0..BATCHES {
+        for r in 0..REPS {
+            let t0 = Instant::now();
+            let y = convert(&nat.y_csr, input.from, input.to);
+            let t1 = Instant::now();
+            let p = Pattern::build(&y, input.order, indirect);
+            let t2 = Instant::now();
+            let mut w = FillWorkspace::new(y.ncols(), &p);
+            let t3 = Instant::now();
+            w.power(&y, input.initial.as_slice());
+            p.fill(&y, input.initial.as_slice(), unit.as_slice(), &mut w);
+            let t4 = Instant::now();
+            black_box((&y, &p, &w));
+            if b == 0 && r == 0 {
+                assert_eq!(&y, input.y);
+                assert!(w.j_values.iter().all(|x| x.is_finite()));
+            }
+            times[0] += t1 - t0;
+            times[1] += t2 - t1;
+            times[2] += t3 - t2;
+            times[3] += t4 - t3;
+            // y, p and w drop after the last timestamp.
+        }
+    }
+    let [perm, structure, workspace, first] = times.map(mean_us);
+    println!(
+        "  Cold first Jacobian at v_init (us) Y_perm={perm:.4} J_struct={structure:.4} workspace={workspace:.4} initial_power_and_first_fill={first:.4} total={:.4}",
+        mean_us(times.into_iter().sum())
+    );
+}
+
+fn measure(label: &str, nat: &NaturalSystem, input: &Inputs, mut p: Pattern, expected: usize) {
+    let Inputs {
+        y,
+        s,
+        initial,
+        order,
+        ..
+    } = *input;
+    let (cp, ri) = p.csc();
+    let bytes = p.metadata_bytes();
+    println!(
+        "{label} | logical persistent metadata {bytes} B ({:.6} KiB), shared CSC j_col_ptrs + j_row_indices {} B ({:.6} KiB)",
+        bytes as f64 / 1024.,
+        size_of_val(cp) + size_of_val(ri),
+        (size_of_val(cp) + size_of_val(ri)) as f64 / 1024.
+    );
+    let mut w = NewtonWorkspace::new(y.ncols(), &p);
+    warm_up(|| {
+        assert_eq!(
+            solve(y, s, initial, order, &mut p, &mut w).iterations,
+            expected
+        );
+        black_box(&w.v);
+    });
+    cold(nat, input, matches!(p, Pattern::Indirect(_)));
+    let mut isolated = Duration::ZERO;
+    let mut power = Duration::ZERO;
+    let mut combined = Duration::ZERO;
+    let mut in_loop = Duration::ZERO;
+    let mut complete = [Duration::ZERO; BATCHES];
+    for elapsed in &mut complete {
+        // Keep an uninstrumented complete-solve series separate from the
+        // per-iteration profile, so inner timers cannot inflate this total.
+        *elapsed = batch(|| {
+            let report = solve(y, s, initial, order, &mut p, &mut w);
+            black_box(&w.v);
+            assert_eq!(report.iterations, expected);
+        });
+        for _ in 0..REPS {
+            let report = newton::<true>(
+                y,
+                s,
+                initial,
+                order,
+                &mut p,
+                &mut w,
+                TOL,
+                MAX_ITER,
+                None,
+                |_, _| {},
+            )
+            .unwrap();
+            assert_eq!(report.iterations, expected);
+            in_loop += report.fill_time;
+        }
+        isolated += batch(|| {
+            p.fill(y, w.v.as_slice(), w.unit.as_slice(), &mut w.fill);
+            black_box(&w.fill.j_values);
+        });
+        power += batch(|| {
+            w.fill.power(y, w.v.as_slice());
+            black_box(&w.fill.scalc);
+        });
+        combined += batch(|| {
+            w.fill.power(y, w.v.as_slice());
+            p.fill(y, w.v.as_slice(), w.unit.as_slice(), &mut w.fill);
+            black_box(&w.fill.j_values);
+        });
+        check_residual(y, s, &w.v, order, TOL);
+    }
+    assert_eq!(w.klu.analyses, 1);
+    assert_eq!(
+        w.klu.factors, 1,
+        "unexpected fresh factorization during warm solves"
+    );
+    println!(
+        "  In-loop warm Jacobian fill ({expected} actual fills/solve) {:.6} ms/solve, {:.4} us/J",
+        mean_us(in_loop) / 1000.,
+        mean_us(in_loop) / expected as f64
+    );
+    print_solve(complete);
+    println!(
+        "  Isolated warm kernel microbenchmark at convergence: fill={:.4} us/J, S_calc (SpMV + power)={:.4} us, S_calc + fill={:.4} us",
+        mean_us(isolated),
+        mean_us(power),
+        mean_us(combined)
+    );
+}
+
+// Retain historical V0/V1 routines and their 2-norm stopping rule as context.
+// Their returned iteration index is zero based for these nontrivial solves.
+fn legacy(mat: &PowerFlowMat, reference: &Voltage, identity: &[usize], expected: usize, v1: bool) {
+    let label = if v1 { "V1" } else { "V0" };
+    let mut k = CheckedKlu::default();
+    let driver = if v1 {
+        newton_pf_old::<CheckedKlu>
+    } else {
+        newton_pf_v0::<CheckedKlu>
+    };
+    let mut run = || {
+        let (v, i) = driver(
             &mat.y_bus,
             &mat.s_bus,
             &mat.v_bus_init,
-            npv,
-            npq,
-            Some(1e-6),
-            Some(50),
-            &mut s_check,
-            None,
+            mat.npv,
+            mat.npq,
+            Some(TOL),
+            Some(MAX_ITER),
+            &mut k,
         )
-        .expect("V2 solve failed");
-
-        // Prepare patterns & verify exact numerical equivalence
-        let v2_pat = V4JacobianCache::build_from_permuted(
-            mat.y_bus.col_offsets(),
-            mat.y_bus.row_indices(),
-            npv,
-            npq,
-        );
-        let map_perm = CachedMapJacobian::build(
-            mat.y_bus.col_offsets(),
-            mat.y_bus.row_indices(),
-            &perm_active,
-            &perm_pq,
-            &perm_theta,
-            &perm_vm,
-        );
-        let map_nat = CachedMapJacobian::build(
-            nat.y_csc.col_offsets(),
-            nat.y_csc.row_indices(),
-            &nat.active_buses,
-            &nat.pq_buses,
-            &nat.theta_pos,
-            &nat.vm_pos,
-        );
-
-        assert_eq!(v2_pat.j_col_ptrs, map_perm.j_col_ptrs, "{name}: col_ptrs mismatch");
-        assert_eq!(v2_pat.j_row_indices, map_perm.j_row_indices, "{name}: row_idx mismatch");
-
-        let v_norm_p: Vec<Complex64> = v_conv.iter().map(|z| z / z.norm()).collect();
-        let mut ibus_p = vec![Complex64::new(0.0, 0.0); n];
-        let mut scalc_p = vec![Complex64::new(0.0, 0.0); n];
-        csc_matvec_and_scalc(
-            mat.y_bus.col_offsets(),
-            mat.y_bus.row_indices(),
-            mat.y_bus.values(),
-            v_conv.as_slice(),
-            &mut ibus_p,
-            &mut scalc_p,
-        );
-
-        let mut j_v2 = vec![0.0_f64; v2_pat.j_row_indices.len()];
-        let mut j_mp = vec![0.0_f64; map_perm.nnz_j];
-        fill_jacobian_v4::<false>(
-            &mat.y_bus,
-            v_conv.as_slice(),
-            &v_norm_p,
-            &scalc_p,
-            &v2_pat.j_col_ptrs,
-            &v2_pat.pq_ends,
-            &v2_pat.active_ends,
-            &v2_pat.diag_ptrs,
-            npv,
-            npq,
-            &mut j_v2,
-        );
-        map_perm.fill(
-            mat.y_bus.row_indices(),
-            mat.y_bus.values(),
-            v_conv.as_slice(),
-            &v_norm_p,
-            &scalc_p,
-            &mut j_mp,
-        );
-        let max_j_diff = j_v2
-            .iter()
-            .zip(&j_mp)
-            .map(|(a, b)| (a - b).abs())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            max_j_diff < 1e-13,
-            "{name}: V1-map-perm vs V2 Jacobian diff = {max_j_diff:.3e}"
-        );
-
-        // Verify natural V1-map full NR solve matches V2
-        let mut s_nat = KLUSolver::default();
-        let (v_nat_conv, it_nat) = solve_cached_map(
-            &nat.y_csc,
-            &nat.s_bus,
-            &nat.v_init,
-            &nat.active_buses,
-            &nat.pq_buses,
-            &map_nat,
-            &mut s_nat,
-            1e-6,
-            50,
-        )
-        .expect("V1-map-nat solve failed");
-        let v_diff_nat = (0..n)
-            .map(|p| (v_conv[p] - v_nat_conv[mat.from_perm[p]]).norm())
-            .fold(0.0_f64, f64::max);
-        assert!(
-            v_diff_nat < 1e-10,
-            "{name}: V1-map-nat voltage mismatch {v_diff_nat:.3e}"
-        );
-
-        // Natural-order voltage/scalc for V1-map-nat isolated fill timing
-        let mut v_nat = DVector::zeros(n);
-        for p in 0..n {
-            v_nat[mat.from_perm[p]] = v_conv[p];
+        .unwrap();
+        assert_eq!(i + 1, expected, "{label}");
+        v
+    };
+    let v = run();
+    let order = Order::permuted(mat.npq + mat.npv, mat.npq);
+    check_residual(&mat.y_bus, &mat.s_bus, &v, order, TOL);
+    let dv = max_dv(&v, reference, identity);
+    assert!(dv < 1e-12, "{label} delta V {dv:e}");
+    warm_up(|| {
+        black_box(run());
+    });
+    println!("{label} (legacy) iterations={expected}, max |dV|={dv:.3e}");
+    print_solve(std::array::from_fn(|_| {
+        batch(|| {
+            black_box(run());
+        })
+    }));
+    assert_eq!(k.analyses, 1);
+    let ext = mat.y_bus.ncols() - order.a;
+    for cold in [true, false] {
+        let state = if cold { &mat.v_bus_init } else { &v };
+        let unit = state.map(|z| z / z.norm());
+        let mut cache: Option<V1Cache> = None;
+        let mut time = Duration::ZERO;
+        for i in 0..=BATCHES * REPS {
+            if cold {
+                cache = None;
+            }
+            let t = Instant::now();
+            let (dm, da) = if v1 {
+                dSbus_dV(&mat.y_bus, state, &unit)
+            } else {
+                dSbus_dV_old(&mat.y_bus, state, &unit)
+            };
+            let j = if v1 {
+                build_jacobian_cached(&dm, &da, &mut cache, mat.npq, ext)
+            } else {
+                build_jacobian(&dm, &da, mat.npq, ext)
+            };
+            let dt = t.elapsed();
+            black_box((&dm, &da, &j, &cache));
+            if i > 0 {
+                time += dt;
+            }
         }
-        let v_norm_n: Vec<Complex64> = v_nat.iter().map(|z| z / z.norm()).collect();
-        let mut ibus_n = vec![Complex64::new(0.0, 0.0); n];
-        let mut scalc_n = vec![Complex64::new(0.0, 0.0); n];
-        csc_matvec_and_scalc(
-            nat.y_csc.col_offsets(),
-            nat.y_csc.row_indices(),
-            nat.y_csc.values(),
-            v_nat.as_slice(),
-            &mut ibus_n,
-            &mut scalc_n,
-        );
-        let mut j_mn = vec![0.0_f64; map_nat.nnz_j];
-
-        // ── (A) Cold First-Jacobian Construction (from CSR Ybus) ─────────────
-        let (t_yperm, _, _) = bench_batches(BATCHES, repeats, || {
-            let y = permute_csr_to_csc_sort_free(
-                n,
-                nat.y_csr.row_offsets(),
-                nat.y_csr.col_indices(),
-                nat.y_csr.values(),
-                &mat.from_perm,
-                &mat.to_perm,
-            );
-            black_box(y);
-        });
-        // Identity CSR->CSC conversion without permutation (for unpermuted V1-map-nat)
-        let id_perm: Vec<usize> = (0..n).collect();
-        let (t_ycsc_nat, _, _) = bench_batches(BATCHES, repeats, || {
-            let y = permute_csr_to_csc_sort_free(
-                n,
-                nat.y_csr.row_offsets(),
-                nat.y_csr.col_indices(),
-                nat.y_csr.values(),
-                &id_perm,
-                &id_perm,
-            );
-            black_box(y);
-        });
-
-        let v_init_norm_p = mat.v_bus_init.map(|z| z / z.norm());
-
-        let (t_cold_v0, _, _) = bench_batches(BATCHES, repeats, || {
-            let (dm, da) = dSbus_dV_old(&mat.y_bus, &mat.v_bus_init, &v_init_norm_p);
-            let j = build_jacobian(&dm, &da, npq, n_ext);
-            black_box(j);
-        });
-        let (t_cold_v1, _, _) = bench_batches(BATCHES, repeats, || {
-            let (dm, da) = dSbus_dV(&mat.y_bus, &mat.v_bus_init, &v_init_norm_p);
-            let mut c: Option<V1Cache> = None;
-            let j = build_jacobian_cached(&dm, &da, &mut c, npq, n_ext);
-            black_box((j, c));
-        });
-        let (t_sym_map_nat, _, _) = bench_batches(BATCHES, repeats, || {
-            let p = CachedMapJacobian::build(
-                nat.y_csc.col_offsets(),
-                nat.y_csc.row_indices(),
-                &nat.active_buses,
-                &nat.pq_buses,
-                &nat.theta_pos,
-                &nat.vm_pos,
-            );
-            black_box(p);
-        });
-        let (t_sym_map_perm, _, _) = bench_batches(BATCHES, repeats, || {
-            let p = CachedMapJacobian::build(
-                mat.y_bus.col_offsets(),
-                mat.y_bus.row_indices(),
-                &perm_active,
-                &perm_pq,
-                &perm_theta,
-                &perm_vm,
-            );
-            black_box(p);
-        });
-        let (t_sym_v2, _, _) = bench_batches(BATCHES, repeats, || {
-            let p = V4JacobianCache::build_from_permuted(
-                mat.y_bus.col_offsets(),
-                mat.y_bus.row_indices(),
-                npv,
-                npq,
-            );
-            black_box(p);
-        });
-
-        // ── (B) Warm Per-Iteration Isolated Assembly ─────────────────────────
-        let v_conv_norm_dv = DVector::from_vec(v_norm_p.clone());
-        let (t_iter_v0, _, _) = bench_batches(BATCHES, repeats, || {
-            let (dm, da) = dSbus_dV_old(&mat.y_bus, &v_conv, &v_conv_norm_dv);
-            let j = build_jacobian(&dm, &da, npq, n_ext);
-            black_box(j);
-        });
-        let mut v1_cache: Option<V1Cache> = None;
-        let (t_iter_v1, _, _) = bench_batches(BATCHES, repeats, || {
-            let (dm, da) = dSbus_dV(&mat.y_bus, &v_conv, &v_conv_norm_dv);
-            let j = build_jacobian_cached(&dm, &da, &mut v1_cache, npq, n_ext);
-            black_box(j);
-        });
-        let (t_iter_map_nat, _, _) = bench_batches(BATCHES, repeats, || {
-            map_nat.fill(
-                nat.y_csc.row_indices(),
-                nat.y_csc.values(),
-                v_nat.as_slice(),
-                &v_norm_n,
-                &scalc_n,
-                &mut j_mn,
-            );
-            black_box(&j_mn);
-        });
-        let (t_iter_map_perm, _, _) = bench_batches(BATCHES, repeats, || {
-            map_perm.fill(
-                mat.y_bus.row_indices(),
-                mat.y_bus.values(),
-                v_conv.as_slice(),
-                &v_norm_p,
-                &scalc_p,
-                &mut j_mp,
-            );
-            black_box(&j_mp);
-        });
-        let (t_iter_v2, _, _) = bench_batches(BATCHES, repeats, || {
-            fill_jacobian_v4::<false>(
-                &mat.y_bus,
-                v_conv.as_slice(),
-                &v_norm_p,
-                &scalc_p,
-                &v2_pat.j_col_ptrs,
-                &v2_pat.pq_ends,
-                &v2_pat.active_ends,
-                &v2_pat.diag_ptrs,
-                npv,
-                npq,
-                &mut j_v2,
-            );
-            black_box(&j_v2);
-        });
-        let (t_scalc, _, _) = bench_batches(BATCHES, repeats, || {
-            csc_matvec_and_scalc(
-                mat.y_bus.col_offsets(),
-                mat.y_bus.row_indices(),
-                mat.y_bus.values(),
-                v_conv.as_slice(),
-                &mut ibus_p,
-                &mut scalc_p,
-            );
-            black_box(&scalc_p);
-        });
-
-        // ── (C) Complete Iteration-Loop Solve (shared KLU, reused symbolic) ──
-        let solve_reps = (repeats / 3).max(10);
-        let mut s_v0 = KLUSolver::default();
-        let (t_solve_v0, _, _) = bench_batches(BATCHES, solve_reps, || {
-            let r = newton_pf_v0(
-                &mat.y_bus, &mat.s_bus, &mat.v_bus_init, npv, npq, Some(1e-6), Some(50), &mut s_v0,
-            );
-            black_box(r).unwrap();
-        });
-        let mut s_v1 = KLUSolver::default();
-        let (t_solve_v1, _, _) = bench_batches(BATCHES, solve_reps, || {
-            let r = newton_pf_old(
-                &mat.y_bus, &mat.s_bus, &mat.v_bus_init, npv, npq, Some(1e-6), Some(50), &mut s_v1,
-            );
-            black_box(r).unwrap();
-        });
-        let mut s_mn = KLUSolver::default();
-        let (t_solve_map_nat, _, _) = bench_batches(BATCHES, solve_reps, || {
-            let r = solve_cached_map(
-                &nat.y_csc,
-                &nat.s_bus,
-                &nat.v_init,
-                &nat.active_buses,
-                &nat.pq_buses,
-                &map_nat,
-                &mut s_mn,
-                1e-6,
-                50,
-            );
-            black_box(r).unwrap();
-        });
-        let mut s_mp = KLUSolver::default();
-        let (t_solve_map_perm, _, _) = bench_batches(BATCHES, solve_reps, || {
-            let r = solve_cached_map(
-                &mat.y_bus,
-                &mat.s_bus,
-                &mat.v_bus_init,
-                &perm_active,
-                &perm_pq,
-                &map_perm,
-                &mut s_mp,
-                1e-6,
-                50,
-            );
-            black_box(r).unwrap();
-        });
-        let mut s_v2 = KLUSolver::default();
-        let mut v2_cache = crate::basic::newtonpf::NewtonCache::default();
-        let (t_solve_v2, _, _) = bench_batches(BATCHES, solve_reps, || {
-            let r = newton_pf(
-                &mat.y_bus,
-                &mat.s_bus,
-                &mat.v_bus_init,
-                npv,
-                npq,
-                Some(1e-6),
-                Some(50),
-                &mut s_v2,
-                Some(&mut v2_cache),
-            );
-            black_box(r).unwrap();
-        });
-
-        // Estimate cold first-Jacobian totals (CSR->CSC + sym + first fill + scalc where needed)
-        let cold_v0_tot = t_yperm + t_cold_v0;
-        let cold_v1_tot = t_yperm + t_cold_v1;
-        let cold_map_nat_tot = t_ycsc_nat + t_sym_map_nat + t_scalc + t_iter_map_nat;
-        let cold_map_perm_tot = t_yperm + t_sym_map_perm + t_scalc + t_iter_map_perm;
-        let cold_v2_tot = t_yperm + t_sym_v2 + t_scalc + t_iter_v2;
-
-        // Memory footprint of cached map vs V2 prefix cache (bytes)
-        let map_bytes = (map_nat.pq_both_y.len() * 5
-            + map_nat.pq_ponly_y.len() * 3
-            + map_nat.pv_both_y.len() * 3
-            + map_nat.pv_ponly_y.len() * 2)
-            * std::mem::size_of::<u32>()
-            + (map_nat.pq_diag_j11.len() * 4 + map_nat.pv_diag_j11.len())
-                * std::mem::size_of::<u32>();
-        let v2_meta_bytes =
-            (v2_pat.pq_ends.len() + v2_pat.active_ends.len() + v2_pat.diag_ptrs.len())
-                * std::mem::size_of::<usize>();
-
+        let boundary = if cold {
+            "initial (prepared CSC)"
+        } else {
+            "isolated converged"
+        };
         println!(
-            "--- {name} (n={n}, npq={npq}, npv={npv}, nnz(Y)={}, nnz(J)={}, iters={n_iter}/{it_nat}) ---",
-            mat.y_bus.nnz(),
-            v2_pat.j_row_indices.len()
+            "  Legacy {boundary} derivatives + assembly {:.4} us/J",
+            mean_us(time)
         );
-        println!("  [Verify] max |J_V1map_perm - J_V2| = {max_j_diff:.2e}, max |V_nat - V_V2| = {v_diff_nat:.2e}");
-        println!(
-            "  [Meta Memory] V1-map dest tables = {:.1} KB  vs  V2 prefix metadata = {:.1} KB ({:.1}x smaller)",
-            map_bytes as f64 / 1024.0,
-            v2_meta_bytes as f64 / 1024.0,
-            map_bytes as f64 / v2_meta_bytes as f64
-        );
-        println!("  [Cold 1st Jacobian (us)]");
-        println!(
-            "    V0 (MATPOWER)      : perm={:7.2}  sym/fill={:8.2}  total={:8.2}  ({:.2}x vs V2)",
-            t_yperm, t_cold_v0, cold_v0_tot, cold_v0_tot / cold_v2_tot
-        );
-        println!(
-            "    V1 (3-step)        : perm={:7.2}  sym/fill={:8.2}  total={:8.2}  ({:.2}x vs V2)",
-            t_yperm, t_cold_v1, cold_v1_tot, cold_v1_tot / cold_v2_tot
-        );
-        println!(
-            "    V1-map (natural)   : conv={:7.2}  sym_map ={:8.2}  S+fill={:7.2}  total={:8.2}  ({:.2}x vs V2; sym {:.2}x)",
-            t_ycsc_nat,
-            t_sym_map_nat,
-            t_scalc + t_iter_map_nat,
-            cold_map_nat_tot,
-            cold_map_nat_tot / cold_v2_tot,
-            t_sym_map_nat / t_sym_v2
-        );
-        println!(
-            "    V1-map (permuted)  : perm={:7.2}  sym_map ={:8.2}  S+fill={:7.2}  total={:8.2}  ({:.2}x vs V2; sym {:.2}x)",
-            t_yperm,
-            t_sym_map_perm,
-            t_scalc + t_iter_map_perm,
-            cold_map_perm_tot,
-            cold_map_perm_tot / cold_v2_tot,
-            t_sym_map_perm / t_sym_v2
-        );
-        println!(
-            "    V2 (Proposed)      : perm={:7.2}  sym_pref={:8.2}  S+fill={:7.2}  total={:8.2}  (1.00x)",
-            t_yperm,
-            t_sym_v2,
-            t_scalc + t_iter_v2,
-            cold_v2_tot
-        );
-
-        println!("  [Warm Per-Iteration Fill (us) & Total over {n_iter} iters (ms)]");
-        println!("    S_calc alone       : {:8.3} us/iter", t_scalc);
-        for (lbl, t_it, t_slv) in [
-            ("V0 (MATPOWER)    ", t_iter_v0, t_solve_v0),
-            ("V1 (3-step)      ", t_iter_v1, t_solve_v1),
-            ("V1-map (natural) ", t_iter_map_nat, t_solve_map_nat),
-            ("V1-map (permuted)", t_iter_map_perm, t_solve_map_perm),
-            ("V2 (Proposed)    ", t_iter_v2, t_solve_v2),
-        ] {
-            println!(
-                "    {lbl}: {:8.3} us/iter  ({:6.2}x) | {n_iter}-iter J={:7.4} ms | full solve={:7.4} ms ({:5.2}x)",
-                t_it,
-                t_it / t_iter_v2,
-                t_it * n_iter as f64 / 1000.0,
-                t_slv / 1000.0,
-                t_slv / t_solve_v2
-            );
-        }
-        println!();
     }
 }
 
-// ─── EXPERIMENT 2: Comment 3 (Pure Solver Dynamic Sequences, ZERO ECS) ───────
-
 #[test]
-#[ignore = "TPWRS R2 Exp 2; run with --release --features klu (or klu_dyn) -- --ignored --nocapture"]
-fn bench_tpwrs_r2_exp2_dynamic_sequences() {
-    println!("\n======================================================================");
-    println!("TPWRS R2 — EXP 2 (Comment 3): Pure Solver Dynamic Sequences (Zero ECS)");
-    println!("======================================================================\n");
+#[ignore = "TPWRS R2 Exp 1"]
+fn bench_tpwrs_r2_exp1_indirect_v2() {
+    println!("Exp 1 | Indirect V2 vs V2 | 10 x 30, 2 s warmup per driver");
+    for Case {
+        name,
+        mat,
+        iterations,
+        ..
+    } in load_cases()
+    {
+        let nat = build_natural_system(&mat);
+        let n = mat.y_bus.ncols();
+        let id: Vec<_> = (0..n).collect();
+        let order = Order::permuted(mat.npq + mat.npv, mat.npq);
+        let perm = Inputs {
+            y: &mat.y_bus,
+            s: &mat.s_bus,
+            initial: &mat.v_bus_init,
+            order,
+            from: &mat.from_perm,
+            to: &mat.to_perm,
+        };
+        let natural = Inputs {
+            y: &nat.y_csc,
+            s: &nat.s_bus,
+            initial: &nat.v_init,
+            order: Order::natural(&nat.active_buses, &nat.pq_buses),
+            from: &id,
+            to: &id,
+        };
+        let mut direct = Pattern::build(perm.y, order, false);
+        let mut indirect = Pattern::build(perm.y, order, true);
+        let mut general = Pattern::build(natural.y, natural.order, true);
+        assert_eq!(direct.csc(), indirect.csc());
+        let mut wd = NewtonWorkspace::new(n, &direct);
+        let mut wi = NewtonWorkspace::new(n, &indirect);
+        let mut wn = NewtonWorkspace::new(n, &general);
+        let mut trace = Vec::with_capacity(iterations);
+        let rd = newton::<false>(
+            perm.y,
+            perm.s,
+            perm.initial,
+            order,
+            &mut direct,
+            &mut wd,
+            TOL,
+            MAX_ITER,
+            None,
+            |_, j| {
+                assert!(j.iter().all(|x| x.is_finite()));
+                trace.push(j.to_vec());
+            },
+        )
+        .unwrap();
+        assert_eq!(trace.len(), iterations);
+        let mut delta = 0.0_f64;
+        let ri = newton::<false>(
+            perm.y,
+            perm.s,
+            perm.initial,
+            order,
+            &mut indirect,
+            &mut wi,
+            TOL,
+            MAX_ITER,
+            None,
+            |i, j| {
+                assert_eq!(j.len(), trace[i].len());
+                for (&x, &y) in j.iter().zip(&trace[i]) {
+                    assert!(x.is_finite());
+                    delta = delta.max((x - y).abs());
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(delta, 0.0, "{name} Jacobian mismatch");
+        drop(trace);
+        let rn = solve(
+            natural.y,
+            natural.s,
+            natural.initial,
+            natural.order,
+            &mut general,
+            &mut wn,
+        );
+        for r in [rd, ri, rn] {
+            assert_eq!(r.iterations, iterations, "{name}");
+        }
+        for v in [&wd.v, &wi.v] {
+            check_residual(perm.y, perm.s, v, order, TOL);
+        }
+        check_residual(natural.y, natural.s, &wn.v, natural.order, TOL);
+        let dv = max_dv(&wd.v, &wi.v, &id);
+        let dv_nat = max_dv(&wd.v, &wn.v, &mat.from_perm);
+        assert!(dv < 1e-12 && dv_nat < 1e-12, "{name} {dv:e} {dv_nat:e}");
+        println!(
+            "\n{name} | {iterations} iterations, same-order max entrywise Delta J={delta:.2} across all fills, max |dV|={dv:.3e}, natural max |dV|={dv_nat:.3e}"
+        );
+        measure("V2-ind (natural)", &nat, &natural, general, iterations);
+        measure("V2-ind (permuted)", &nat, &perm, indirect, iterations);
+        measure("V2", &nat, &perm, direct, iterations);
+        for v1 in [false, true] {
+            legacy(&mat, &wd.v, &id, iterations, v1);
+        }
+    }
+}
 
-    for (name, mat, _) in load_cases() {
-        if name == "IEEE 39" {
+// Experiment 2. All indices below refer to the permuted Ybus unless noted.
+struct PhysicalLine {
+    id: i64,
+    ends: [usize; 2],
+    stamp: [Complex64; 4], // ff, tt, ft, tf
+}
+
+fn physical_lines(world: &mut World, mat: &PowerFlowMat) -> Vec<PhysicalLine> {
+    let common = world.resource::<PFCommonData>();
+    let inv_s = 1. / common.sbase;
+    let omega = common.wbase;
+    let mut zbase = vec![0.; mat.y_bus.ncols()];
+    for (idx, vn) in world.query::<(&BusMatrixIndex, &VNominal)>().iter(world) {
+        let kv = vn.0.0;
+        zbase[idx.0] = (kv * kv) * inv_s;
+    }
+    let mut corridors = HashMap::new();
+    let key = |f: usize, t: usize| (f.min(t), f.max(t));
+    let mut branches = world.query_filtered::<
+        (&FromBusMatrixIndex, &ToBusMatrixIndex, &Port4MatPatch),
+        Without<OutOfService>,
+    >();
+    for (f, t, _) in branches.iter(world) {
+        *corridors.entry(key(f.0, t.0)).or_insert(0usize) += 1;
+    }
+    let mut lines = Vec::new();
+    for (id, f, t, params, patch) in world
+        .query_filtered::<(
+            &LineID,
+            &FromBusMatrixIndex,
+            &ToBusMatrixIndex,
+            &LineParams,
+            &Port4MatPatch,
+        ), (Without<OutOfService>, Without<TransformerDevice>)>()
+        .iter(world)
+    {
+        if params.parallel != 1 || f.0 == t.0 || corridors[&key(f.0, t.0)] != 1 {
             continue;
         }
-        let n = mat.y_bus.ncols();
-        let npq = mat.npq;
-        let npv = mat.npv;
-        let n_active = npq + npv;
-        let nat = build_natural_system(&mat);
+        let pi = closed_line_patch(params, omega);
+        if pi != patch.0 {
+            continue;
+        } // e.g. an open terminal
+        assert!(zbase[f.0] > 0.);
+        let pu = pi.scale(zbase[f.0]);
+        lines.push(PhysicalLine {
+            id: id.0,
+            ends: [mat.to_perm[f.0], mat.to_perm[t.0]],
+            stamp: [pu[(0, 0)], pu[(1, 1)], pu[(0, 1)], pu[(1, 0)]],
+        });
+    }
+    lines.sort_unstable_by_key(|line| line.id);
+    lines
+}
 
-        // Base solve
-        let mut base_klu = KLUSolver::default();
-        let mut base_cache = crate::basic::newtonpf::NewtonCache::default();
-        let (v_base, base_it) = newton_pf(
-            &mat.y_bus,
-            &mat.s_bus,
-            &mat.v_bus_init,
-            npv,
-            npq,
-            Some(1e-6),
-            Some(50),
-            &mut base_klu,
-            Some(&mut base_cache),
-        )
-        .expect("Base solve failed");
+fn slot(y: &Ybus, row: usize, col: usize) -> Option<usize> {
+    let start = y.col_offsets()[col];
+    let offset = y.row_indices()[start..y.col_offsets()[col + 1]]
+        .binary_search(&row)
+        .ok()?;
+    Some(start + offset)
+}
 
-        // Find real non-islanding off-diagonal pairs (r < c) in permuted Ybus
-        let cp = mat.y_bus.col_offsets();
-        let ri = mat.y_bus.row_indices();
-        let vals = mat.y_bus.values();
-        let mut candidates: Vec<(usize, usize, usize, usize, usize, usize, Complex64)> = Vec::new();
-        for c in 0..n_active {
-            for p in cp[c]..cp[c + 1] {
-                let r = ri[p];
-                if r < c && r < n_active && vals[p].norm() > 1e-6 {
-                    // Find symmetric (c, r), diagonal (r, r), diagonal (c, c)
-                    let p_ji = cp[r] + ri[cp[r]..cp[r + 1]].binary_search(&c).unwrap_or(usize::MAX);
-                    let p_rr = cp[r] + ri[cp[r]..cp[r + 1]].binary_search(&r).unwrap_or(usize::MAX);
-                    let p_cc = cp[c] + ri[cp[c]..cp[c + 1]].binary_search(&c).unwrap_or(usize::MAX);
-                    if p_ji < vals.len() && p_rr < vals.len() && p_cc < vals.len() {
-                        // Simple π-branch series admittance y_series = -Y_rc
-                        let y_ser = -vals[p];
-                        // Ensure remaining diagonal stays non-tiny (avoid islanding)
-                        if (vals[p_rr] - y_ser).norm() > 0.1 && (vals[p_cc] - y_ser).norm() > 0.1 {
-                            candidates.push((r, c, p, p_ji, p_rr, p_cc, y_ser));
-                        }
-                    }
-                }
+fn connected_without(graph: &[Vec<usize>], [f, t]: [usize; 2]) -> bool {
+    let mut visited = vec![false; graph.len()];
+    let mut queue = VecDeque::from([f]);
+    visited[f] = true;
+    while let Some(i) = queue.pop_front() {
+        for &j in &graph[i] {
+            if visited[j] || (i == f && j == t) || (i == t && j == f) {
+                continue;
             }
+            visited[j] = true;
+            queue.push_back(j);
         }
+    }
+    visited.into_iter().all(|v| v)
+}
 
-        // Filter up to 50 converging outages
-        let mut y_work = mat.y_bus.clone();
-        let mut valid_outages = Vec::new();
-        for cand in candidates.into_iter().take(200) {
-            let (_r, _c, p_ij, p_ji, p_rr, p_cc, y_ser) = cand;
-            let orig = [
-                y_work.values()[p_ij],
-                y_work.values()[p_ji],
-                y_work.values()[p_rr],
-                y_work.values()[p_cc],
-            ];
-            {
-                let v = y_work.values_mut();
-                v[p_ij] = Complex64::new(0.0, 0.0);
-                v[p_ji] = Complex64::new(0.0, 0.0);
-                v[p_rr] -= y_ser;
-                v[p_cc] -= y_ser;
-            }
-            if newton_pf(
-                &y_work,
-                &mat.s_bus,
-                &v_base,
-                npv,
-                npq,
-                Some(1e-6),
-                Some(20),
-                &mut base_klu,
-                Some(&mut base_cache),
-            )
-            .is_ok()
-            {
-                valid_outages.push(cand);
-            }
-            {
-                let v = y_work.values_mut();
-                v[p_ij] = orig[0];
-                v[p_ji] = orig[1];
-                v[p_rr] = orig[2];
-                v[p_cc] = orig[3];
-            }
-            if valid_outages.len() >= 50 {
-                break;
-            }
+struct Outage<'a> {
+    line: &'a PhysicalLine,
+    slots: [usize; 4],
+}
+
+impl Outage<'_> {
+    fn apply(&self, values: &mut [Complex64]) -> [Complex64; 4] {
+        let saved = self.slots.map(|i| values[i]);
+        for (i, delta) in self.slots.into_iter().zip(self.line.stamp) {
+            values[i] -= delta;
         }
-
-        // ── (A) N-1 Pattern-Preserving Outage Sequence (0 symbolic rebuilds) ─
-        let mut total_patch_us = 0.0;
-        let mut total_solve_us = 0.0;
-        let mut total_iters = 0usize;
-        let reps = 5usize;
-        for _ in 0..reps {
-            for &(_r, _c, p_ij, p_ji, p_rr, p_cc, y_ser) in &valid_outages {
-                let t0 = Instant::now();
-                let orig = [
-                    y_work.values()[p_ij],
-                    y_work.values()[p_ji],
-                    y_work.values()[p_rr],
-                    y_work.values()[p_cc],
-                ];
-                {
-                    let v = y_work.values_mut();
-                    v[p_ij] = Complex64::new(0.0, 0.0);
-                    v[p_ji] = Complex64::new(0.0, 0.0);
-                    v[p_rr] -= y_ser;
-                    v[p_cc] -= y_ser;
-                }
-                let t1 = Instant::now();
-                let (_, it) = newton_pf(
-                    &y_work,
-                    &mat.s_bus,
-                    &v_base,
-                    npv,
-                    npq,
-                    Some(1e-6),
-                    Some(20),
-                    &mut base_klu,
-                    Some(&mut base_cache),
-                )
-                .unwrap();
-                let t2 = Instant::now();
-                {
-                    let v = y_work.values_mut();
-                    v[p_ij] = orig[0];
-                    v[p_ji] = orig[1];
-                    v[p_rr] = orig[2];
-                    v[p_cc] = orig[3];
-                }
-                let t3 = Instant::now();
-                total_patch_us += ((t1 - t0) + (t3 - t2)).as_secs_f64() * 1e6;
-                total_solve_us += (t2 - t1).as_secs_f64() * 1e6;
-                total_iters += it;
-            }
+        saved
+    }
+    fn restore(&self, values: &mut [Complex64], saved: [Complex64; 4]) {
+        for (i, value) in self.slots.into_iter().zip(saved) {
+            values[i] = value;
         }
-        let n_runs = (valid_outages.len() * reps) as f64;
+    }
 
-        // ── (B) Structural Topology-Change Sequence (dropped entries -> full rebuild) ─
-        let topo_cases: Vec<_> = valid_outages.iter().take(10).copied().collect();
-        let mut topo_perm_us = 0.0;
-        let mut topo_jsym_us = 0.0;
-        let mut topo_solve_us = 0.0;
-        let mut topo_iters = 0usize;
-        for &cand in &topo_cases {
-            let (r_p, c_p, _, _, _, _, y_ser) = cand;
-            let r_nat = mat.from_perm[r_p];
-            let c_nat = mat.from_perm[c_p];
-            // Build modified natural CSR with (r_nat, c_nat) & (c_nat, r_nat) structurally removed
-            let mut coo = CooMatrix::new(n, n);
-            for (r, c, &val) in nat.y_csr.triplet_iter() {
-                if (r == r_nat && c == c_nat) || (r == c_nat && c == r_nat) {
+    fn deleted_csr(&self, nat: &NaturalSystem, mat: &PowerFlowMat) -> CsrMatrix<Complex64> {
+        let y = &nat.y_csr;
+        let [f, t] = self.line.ends.map(|i| mat.from_perm[i]);
+        let n = y.nrows();
+        let mut rp = exact(n + 1);
+        let mut ci = exact(y.nnz() - 2);
+        let mut vals = exact(y.nnz() - 2);
+        rp.push(0);
+        for i in 0..n {
+            for p in y.row_offsets()[i]..y.row_offsets()[i + 1] {
+                let j = y.col_indices()[p];
+                if (i == f && j == t) || (i == t && j == f) {
                     continue;
                 }
-                let new_val = if (r == r_nat && c == r_nat) || (r == c_nat && c == c_nat) {
-                    val - y_ser
-                } else {
-                    val
-                };
-                coo.push(r, c, new_val);
-            }
-            let mod_csr = CsrMatrix::from(&coo);
-
-            for _ in 0..reps {
-                let t0 = Instant::now();
-                let y_new = permute_csr_to_csc_sort_free(
-                    n,
-                    mod_csr.row_offsets(),
-                    mod_csr.col_indices(),
-                    mod_csr.values(),
-                    &mat.from_perm,
-                    &mat.to_perm,
-                );
-                let t1 = Instant::now();
-                let pat = V4JacobianCache::build_from_permuted(
-                    y_new.col_offsets(),
-                    y_new.row_indices(),
-                    npv,
-                    npq,
-                );
-                let t2 = Instant::now();
-                let mut cache = crate::basic::newtonpf::NewtonCache {
-                    npv,
-                    npq,
-                    j_values: vec![0.0; pat.j_row_indices.len()],
-                    j_pattern: Some(pat),
-                    ibus: DVector::zeros(n),
-                    F: DVector::zeros(npv + 2 * npq),
-                    s_calc: DVector::zeros(n),
-                    v_m: DVector::zeros(0),
-                    v_a: DVector::zeros(0),
-                };
-                let mut klu = KLUSolver::default();
-                let (_, it) = newton_pf(
-                    &y_new,
-                    &mat.s_bus,
-                    &v_base,
-                    npv,
-                    npq,
-                    Some(1e-6),
-                    Some(20),
-                    &mut klu,
-                    Some(&mut cache),
-                )
-                .unwrap();
-                let t3 = Instant::now();
-                topo_perm_us += (t1 - t0).as_secs_f64() * 1e6;
-                topo_jsym_us += (t2 - t1).as_secs_f64() * 1e6;
-                topo_solve_us += (t3 - t2).as_secs_f64() * 1e6;
-                topo_iters += it;
-            }
-        }
-        let n_topo = (topo_cases.len() * reps) as f64;
-
-        // ── (C) Pure Solver-Level PV-to-PQ Bus-Type Switching (ZERO ECS) ─────
-        // Simulate a 3-event outer Q-limit cascade converting 1, +4, +10 PV buses to PQ
-        let mut ibus_b = vec![Complex64::new(0.0, 0.0); n];
-        let mut scalc_b = vec![Complex64::new(0.0, 0.0); n];
-        csc_matvec_and_scalc(
-            mat.y_bus.col_offsets(),
-            mat.y_bus.row_indices(),
-            mat.y_bus.values(),
-            v_base.as_slice(),
-            &mut ibus_b,
-            &mut scalc_b,
-        );
-        // Rank PV buses by |Q_calc| descending
-        let mut pv_ranked: Vec<(usize, f64)> = (npq..n_active)
-            .map(|p| (mat.from_perm[p], scalc_b[p].im))
-            .collect();
-        pv_ranked.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
-
-        let mut sw_perm_us = 0.0;
-        let mut sw_jsym_us = 0.0;
-        let mut sw_solve_us = 0.0;
-        let mut sw_events = 0usize;
-        let mut sw_iters = 0usize;
-        let steps = [1usize, 5, 15].into_iter().filter(|&m| m < npv).collect::<Vec<_>>();
-        for &m in &steps {
-            // New bus partition: move top-m PV buses into PQ, clamp their Q at 0.85 * Q_base
-            let switched: Vec<usize> = pv_ranked.iter().take(m).map(|&(b, _)| b).collect();
-            let mut new_pq = nat.pq_buses.clone();
-            let mut new_pv = Vec::new();
-            for &b in &nat.pv_buses {
-                if switched.contains(&b) {
-                    new_pq.push(b);
-                } else {
-                    new_pv.push(b);
+                let mut v = y.values()[p];
+                if i == j && i == f {
+                    v -= self.line.stamp[0];
                 }
+                if i == j && i == t {
+                    v -= self.line.stamp[1];
+                }
+                ci.push(j);
+                vals.push(v);
             }
-            let new_npq = new_pq.len();
-            let new_npv = new_pv.len();
-            let mut from_p = Vec::with_capacity(n);
-            from_p.extend_from_slice(&new_pq);
-            from_p.extend_from_slice(&new_pv);
-            from_p.extend_from_slice(&nat.slack_buses);
-            let mut to_p = vec![0usize; n];
-            for (new_i, &old_i) in from_p.iter().enumerate() {
-                to_p[old_i] = new_i;
-            }
-            let mut s_new = DVector::zeros(n);
-            let mut v_warm = DVector::zeros(n);
-            for (new_i, &old_i) in from_p.iter().enumerate() {
-                s_new[new_i] = nat.s_bus[old_i];
-                v_warm[new_i] = v_base[mat.to_perm[old_i]];
-            }
-            for &(b, q_base) in pv_ranked.iter().take(m) {
-                let ni = to_p[b];
-                s_new[ni].im = 0.85 * q_base;
-            }
-
-            for _ in 0..reps {
-                let t0 = Instant::now();
-                let y_new = permute_csr_to_csc_sort_free(
-                    n,
-                    nat.y_csr.row_offsets(),
-                    nat.y_csr.col_indices(),
-                    nat.y_csr.values(),
-                    &from_p,
-                    &to_p,
-                );
-                let t1 = Instant::now();
-                let pat = V4JacobianCache::build_from_permuted(
-                    y_new.col_offsets(),
-                    y_new.row_indices(),
-                    new_npv,
-                    new_npq,
-                );
-                let t2 = Instant::now();
-                let mut cache = crate::basic::newtonpf::NewtonCache {
-                    npv: new_npv,
-                    npq: new_npq,
-                    j_values: vec![0.0; pat.j_row_indices.len()],
-                    j_pattern: Some(pat),
-                    ibus: DVector::zeros(n),
-                    F: DVector::zeros(new_npv + 2 * new_npq),
-                    s_calc: DVector::zeros(n),
-                    v_m: DVector::zeros(0),
-                    v_a: DVector::zeros(0),
-                };
-                let mut klu = KLUSolver::default();
-                let (_, it) = newton_pf(
-                    &y_new,
-                    &s_new,
-                    &v_warm,
-                    new_npv,
-                    new_npq,
-                    Some(1e-6),
-                    Some(25),
-                    &mut klu,
-                    Some(&mut cache),
-                )
-                .expect("PV-to-PQ solve failed");
-                let t3 = Instant::now();
-                sw_perm_us += (t1 - t0).as_secs_f64() * 1e6;
-                sw_jsym_us += (t2 - t1).as_secs_f64() * 1e6;
-                sw_solve_us += (t3 - t2).as_secs_f64() * 1e6;
-                sw_iters += it;
-                sw_events += 1;
-            }
+            rp.push(vals.len());
         }
-        let n_sw = sw_events as f64;
-
-        println!("--- {name} (base iters={base_it}) ---");
-        println!(
-            "  [A] N-1 Fixed-Pattern Outages ({} outages, 0 sym rebuilds): patch={:.3} us | solve={:.3} ms | mean_iters={:.2}",
-            valid_outages.len(),
-            total_patch_us / n_runs,
-            (total_solve_us / n_runs) / 1000.0,
-            total_iters as f64 / n_runs
-        );
-        let topo_tot = (topo_perm_us + topo_jsym_us + topo_solve_us) / n_topo;
-        let topo_sym_share = 100.0 * (topo_perm_us + topo_jsym_us) / (topo_perm_us + topo_jsym_us + topo_solve_us);
-        println!(
-            "  [B] Structural Topology Change ({} edits, full rebuild): Yperm={:.3} ms | Alg1={:.3} ms | KLU+NR={:.3} ms | total={:.3} ms | sym_share={:.2}% | mean_iters={:.2}",
-            topo_cases.len(),
-            (topo_perm_us / n_topo) / 1000.0,
-            (topo_jsym_us / n_topo) / 1000.0,
-            (topo_solve_us / n_topo) / 1000.0,
-            topo_tot / 1000.0,
-            topo_sym_share,
-            topo_iters as f64 / n_topo
-        );
-        if sw_events > 0 {
-            let sw_tot = (sw_perm_us + sw_jsym_us + sw_solve_us) / n_sw;
-            let sw_sym_share = 100.0 * (sw_perm_us + sw_jsym_us) / (sw_perm_us + sw_jsym_us + sw_solve_us);
-            println!(
-                "  [C] Pure-Solver PV->PQ Switch ({:?} buses, zero ECS): Yperm={:.3} ms | Alg1={:.3} ms | KLU+NR={:.3} ms | total={:.3} ms | sym_share={:.2}% | mean_iters={:.2}",
-                steps,
-                (sw_perm_us / n_sw) / 1000.0,
-                (sw_jsym_us / n_sw) / 1000.0,
-                (sw_solve_us / n_sw) / 1000.0,
-                sw_tot / 1000.0,
-                sw_sym_share,
-                sw_iters as f64 / n_sw
-            );
-        }
-        println!();
+        assert_eq!(vals.len(), y.nnz() - 2);
+        CsrMatrix::try_from_csr_data(n, n, rp, ci, vals).unwrap()
     }
 }
 
-// ─── EXPERIMENT 3: Comment 5 (Stressed Cases: Backward Error, Fill-in, Conv) ─
+const PATCHES: usize = 50;
+const DELETIONS: usize = 10;
+const TRAJECTORIES: usize = 5;
 
-struct Diagnostics {
-    converged: bool,
-    iters: usize,
-    final_mis: f64,
-    min_vm: f64,
-    max_bwd_err: f64,
-    lnz: usize,
-    unz: usize,
-    nzoff: usize,
-    nblocks: usize,
-    refactor_fallbacks: usize,
-    v: DVector<Complex64>,
-    j0_vals: Vec<f64>,
+fn select_outages(case: &Case) -> Vec<Outage<'_>> {
+    let y = &case.mat.y_bus;
+    let mut graph = vec![Vec::new(); y.ncols()];
+    for (i, j, &v) in y.triplet_iter() {
+        if i != j && v != Complex64::default() {
+            graph[i].push(j);
+            graph[j].push(i);
+        }
+    }
+    let mut selected = Vec::with_capacity(PATCHES);
+    let mut islanding = 0;
+    let mut skipped = 0;
+    for line in &case.lines {
+        let [f, t] = line.ends;
+        let [Some(ff), Some(tt), Some(ft), Some(tf)] =
+            [slot(y, f, f), slot(y, t, t), slot(y, f, t), slot(y, t, f)]
+        else {
+            skipped += 1;
+            continue;
+        };
+        // Also reject any corridor with contributions from other device types.
+        if y.values()[ft] != line.stamp[2] || y.values()[tf] != line.stamp[3] {
+            skipped += 1;
+            continue;
+        }
+        if !connected_without(&graph, line.ends) {
+            islanding += 1;
+            continue;
+        }
+        selected.push(Outage {
+            line,
+            slots: [ff, tt, ft, tf],
+        });
+        if selected.len() == PATCHES {
+            break;
+        }
+    }
+    assert_eq!(selected.len(), PATCHES);
+    println!(
+        "{} | selected by ascending physical LineID before solving, BFS islanding rejects={islanding}, slot/stamp rejects={skipped}, IDs={:?}",
+        case.name,
+        selected.iter().map(|o| o.line.id).collect::<Vec<_>>()
+    );
+    selected
 }
 
+fn rank_pv(mat: &PowerFlowMat, scalc: &[Complex64]) -> Vec<(usize, f64)> {
+    let mut ranked: Vec<_> = (mat.npq..mat.npq + mat.npv)
+        .map(|i| (mat.from_perm[i], scalc[i].im))
+        .collect();
+    ranked.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then(a.0.cmp(&b.0)));
+    ranked
+}
+
+struct Partition {
+    pq: Vec<usize>,
+    from: Vec<usize>,
+    to: Vec<usize>,
+}
+
+fn repartition(nat: &NaturalSystem, clamps: &[(usize, f64)]) -> Partition {
+    let mut pq = nat.pq_buses.clone();
+    pq.extend(clamps.iter().map(|&(b, _)| b));
+    pq.sort_unstable();
+    let mut from = pq.clone();
+    from.extend(
+        nat.pv_buses
+            .iter()
+            .copied()
+            .filter(|b| pq.binary_search(b).is_err()),
+    );
+    assert_eq!(from.len(), nat.active_buses.len());
+    from.extend_from_slice(&nat.slack_buses);
+    let mut to = vec![0; from.len()];
+    for (new, &old) in from.iter().enumerate() {
+        to[old] = new;
+    }
+    Partition { pq, from, to }
+}
+
+fn reorder(v: &Voltage, from: &[usize]) -> Voltage {
+    Voltage::from_iterator(from.len(), from.iter().map(|&b| v[b]))
+}
+
+fn injections(nat: &NaturalSystem, lambda: f64, clamps: &[(usize, f64)], factor: f64) -> Voltage {
+    let mut s = nat.s_bus.scale(lambda);
+    for &(b, q_base) in clamps {
+        s[b].im = factor * q_base;
+    }
+    s
+}
+
+#[derive(Default)]
+struct Stages {
+    setup: Duration,
+    perm: Duration,
+    structure: Duration,
+    workspace: Duration,
+    solve: Duration,
+    iterations: usize,
+    events: usize,
+}
+
+impl Stages {
+    // t0 precedes the CSR edit or partition change. t1 precedes conversion.
+    fn rebuild(
+        &mut self,
+        t0: Instant,
+        t1: Instant,
+        y: Ybus,
+        s: &Voltage,
+        initial: &Voltage,
+        order: Order,
+    ) -> Voltage {
+        let t2 = Instant::now();
+        let mut p = Pattern::build(&y, order, false);
+        let t3 = Instant::now();
+        let mut w = NewtonWorkspace::new(y.ncols(), &p);
+        let t4 = Instant::now();
+        let report = solve(&y, s, initial, order, &mut p, &mut w);
+        let t5 = Instant::now();
+        assert_eq!(w.klu.analyses, 1);
+        check_residual(&y, s, &w.v, order, TOL);
+        self.setup += t1 - t0;
+        self.perm += t2 - t1;
+        self.structure += t3 - t2;
+        self.workspace += t4 - t3;
+        self.solve += t5 - t4;
+        self.iterations += report.iterations;
+        self.events += 1;
+        w.v
+    }
+    fn print(&self, label: &str, events: usize) {
+        assert_eq!(self.events, events * TRAJECTORIES);
+        let ms = |d: Duration| d.as_secs_f64() * 1000. / self.events as f64;
+        let total = self.setup + self.perm + self.structure + self.workspace + self.solve;
+        let share = |d: Duration| 100. * d.as_secs_f64() / total.as_secs_f64();
+        println!(
+            "  {label} ({events} events x {TRAJECTORIES}, ms/event) setup={:.6} Y_perm={:.6} Alg. 1={:.6} workspace={:.6} KLU+NR={:.6} total={:.6} mean_iters={:.2}",
+            ms(self.setup),
+            ms(self.perm),
+            ms(self.structure),
+            ms(self.workspace),
+            ms(self.solve),
+            ms(total),
+            self.iterations as f64 / self.events as f64
+        );
+        println!(
+            "    symbolic share (Y_perm + Alg. 1)/total={:.6}%, Alg. 1 alone={:.6}%, including setup={:.6}%",
+            share(self.perm + self.structure),
+            share(self.structure),
+            share(self.setup + self.perm + self.structure)
+        );
+    }
+}
+
+// Both symbolic counters are attached to actual build/analyze calls.
+#[derive(Default)]
+struct FixedPattern {
+    pattern: Option<Pattern>,
+    builds: usize,
+}
+
+impl FixedPattern {
+    fn get(&mut self, y: &Ybus, order: Order) -> &mut Pattern {
+        self.pattern.get_or_insert_with(|| {
+            self.builds += 1;
+            Pattern::build(y, order, false)
+        })
+    }
+}
+
+// Amortize timer granularity separately from the actual event timings.
+// Each patch has its own values buffer, so even shared buses see the base
+// diagonal on every application. No matrix copies occur inside the timers.
+fn patch_microbenchmark(y: &Ybus, outages: &[Outage]) {
+    let mut buffers = vec![y.values().to_vec(); outages.len()];
+    let mut saved = vec![[Complex64::default(); 4]; outages.len()];
+    let mut times = [Duration::ZERO; 3];
+    for _ in 0..BATCHES * REPS {
+        let t0 = Instant::now();
+        for event in outages {
+            black_box(event);
+        }
+        let t1 = Instant::now();
+        for ((event, values), backup) in outages.iter().zip(&mut buffers).zip(&mut saved) {
+            *backup = event.apply(values);
+        }
+        black_box(&buffers);
+        let t2 = Instant::now();
+        for ((event, values), &backup) in outages.iter().zip(&mut buffers).zip(&saved) {
+            event.restore(values, backup);
+        }
+        black_box(&buffers);
+        let t3 = Instant::now();
+        times[0] += t1 - t0;
+        times[1] += t2 - t1;
+        times[2] += t3 - t2;
+    }
+    assert!(buffers.iter().all(|v| v == y.values()));
+    let [baseline, apply, restore] = times.map(|d| mean_us(d) * 1000. / outages.len() as f64);
+    println!(
+        "    Batched microbenchmark (raw ns/line) apply + save={apply:.2} restore={restore:.2} empty loop={baseline:.2}"
+    );
+}
+
+#[test]
+#[ignore = "TPWRS R2 Exp 2"]
+fn bench_tpwrs_r2_exp2_dynamic_sequences() {
+    println!("Exp 2 | physical N-1, structural deletions and sequential PV-to-PQ");
+    for case in load_cases().filter(|c| c.name != "IEEE 39") {
+        let outages = select_outages(&case);
+        let mat = &case.mat;
+        let nat = build_natural_system(mat);
+        let order = Order::permuted(mat.npq + mat.npv, mat.npq);
+        let mut y = mat.y_bus.clone();
+        let mut cache = FixedPattern::default();
+        let p = cache.get(&y, order);
+        let mut w = NewtonWorkspace::new(y.ncols(), p);
+        let base = solve(&y, &mat.s_bus, &mat.v_bus_init, order, p, &mut w);
+        assert_eq!(base.iterations, case.iterations);
+        let v_base = w.v.clone();
+        let ranked = rank_pv(mat, &w.fill.scalc);
+        let before = (cache.builds, w.klu.analyses);
+        assert_eq!(before, (1, 1));
+        let mut references = Vec::with_capacity(DELETIONS);
+        let mut apply = Duration::ZERO;
+        let mut nr = Duration::ZERO;
+        let mut restore = Duration::ZERO;
+        let mut baseline = Duration::ZERO;
+        let mut iters = 0;
+        for rep in 0..TRAJECTORIES {
+            for (idx, event) in outages.iter().enumerate() {
+                let empty = Instant::now();
+                black_box(event);
+                baseline += empty.elapsed();
+                let t0 = Instant::now();
+                let saved = event.apply(y.values_mut());
+                let t1 = Instant::now();
+                let result = newton::<false>(
+                    &y,
+                    &mat.s_bus,
+                    &v_base,
+                    order,
+                    cache.get(&y, order),
+                    &mut w,
+                    TOL,
+                    MAX_ITER,
+                    None,
+                    |_, _| {},
+                );
+                let t2 = Instant::now();
+                event.restore(y.values_mut(), saved);
+                let t3 = Instant::now();
+                apply += t1 - t0;
+                nr += t2 - t1;
+                restore += t3 - t2;
+                iters += result
+                    .unwrap_or_else(|| panic!("nonconvergent N-1 LineID {}", event.line.id))
+                    .iterations;
+                if rep == 0 && idx < DELETIONS {
+                    references.push(w.v.clone());
+                }
+                assert_eq!(event.slots.map(|i| y.values()[i]), saved);
+            }
+        }
+        assert_eq!(y, mat.y_bus);
+        let rebuilds = cache.builds - before.0;
+        let analyses = w.klu.analyses - before.1;
+        assert_eq!((rebuilds, analyses), (0, 0));
+        let runs = (PATCHES * TRAJECTORIES) as f64;
+        let ns = |d: Duration| d.as_secs_f64() * 1e9 / runs;
+        println!(
+            "  Fixed pattern ({PATCHES} x {TRAJECTORIES}) symbolic rebuilds={rebuilds} KLU analyses={analyses} nonconvergent=0 mean_iters={:.2}",
+            iters as f64 / runs
+        );
+        println!(
+            "    raw apply + save={:.2} ns solve={:.6} ms restore={:.2} ns total={:.6} ms empty timer baseline={:.2} ns",
+            ns(apply),
+            ns(nr) / 1e6,
+            ns(restore),
+            ns(apply + nr + restore) / 1e6,
+            ns(baseline)
+        );
+
+        patch_microbenchmark(&y, &outages);
+        let mut deletion = Stages::default();
+        let mut switching = Stages::default();
+        let steps = [1, 5, 15];
+        assert!(mat.npv >= steps[2]);
+        for _ in 0..TRAJECTORIES {
+            for (event, reference) in outages[..DELETIONS].iter().zip(&references) {
+                let start = Instant::now();
+                let csr = event.deleted_csr(&nat, mat);
+                let perm = Instant::now();
+                let y = convert(&csr, &mat.from_perm, &mat.to_perm);
+                let v = deletion.rebuild(start, perm, y, &mat.s_bus, &v_base, order);
+                let dv = v
+                    .iter()
+                    .zip(reference)
+                    .map(|(a, b)| {
+                        let d = (a - b).norm();
+                        assert!(d.is_finite());
+                        d
+                    })
+                    .fold(0., f64::max);
+                assert!(
+                    dv < 1e-10,
+                    "LineID {} retained/deleted delta V {dv:e}",
+                    event.line.id
+                );
+            }
+
+            // One trajectory per repetition. Only the exogenous event schedule
+            // (base |Q| ranking) is preselected. Earlier clamps remain fixed.
+            let mut previous = v_base.clone();
+            let mut previous_to = mat.to_perm.clone();
+            for m in steps {
+                let start = Instant::now();
+                let clamps = &ranked[..m];
+                let part = repartition(&nat, clamps);
+                let order = Order::permuted(nat.active_buses.len(), part.pq.len());
+                let s = reorder(&injections(&nat, 1., clamps, 0.85), &part.from);
+                let initial = Voltage::from_iterator(
+                    previous.len(),
+                    part.from.iter().map(|&b| previous[previous_to[b]]),
+                );
+                let perm = Instant::now();
+                let y = convert(&nat.y_csr, &part.from, &part.to);
+                previous = switching.rebuild(start, perm, y, &s, &initial, order);
+                previous_to = part.to;
+            }
+        }
+        deletion.print("Structural deletion (first 10 selected IDs)", DELETIONS);
+        switching.print(
+            "Sequential PV->PQ (1, 5, 15 cumulative, fixed 0.85 Q_base)",
+            steps.len(),
+        );
+    }
+}
+
+// Experiment 3. Diagnostics are collected outside all timed benchmarks.
 /// Compute ||J * dx - rhs||_inf / (||J||_inf * ||dx||_inf + ||rhs||_inf)
 fn backward_error_inf(
     n: usize,
@@ -1499,6 +1777,13 @@ fn backward_error_inf(
             row_abs_sum[r] += a.abs();
         }
     }
+    assert!(
+        res.iter()
+            .chain(&row_abs_sum)
+            .chain(dx)
+            .chain(rhs)
+            .all(|x| x.is_finite())
+    );
     let j_inf = row_abs_sum.into_iter().fold(0.0_f64, f64::max);
     let dx_inf = dx.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
     let rhs_inf = rhs.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
@@ -1508,546 +1793,227 @@ fn backward_error_inf(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f64, f64::max);
     let denom = j_inf * dx_inf + rhs_inf;
-    if denom > 0.0 { err_inf / denom } else { 0.0 }
+    assert!(denom.is_finite() && denom > 0.0);
+    err_inf / denom
 }
 
-/// Solve with full KLU diagnostics on either unpermuted (`CachedMapJacobian`) or
-/// `[PQ|PV|slack]`-permuted (`V4JacobianCache` + `fill_jacobian_v4`).
-#[allow(clippy::too_many_arguments)]
-fn run_diagnosed_nr(
-    y_csc: &CscMatrix<Complex64>,
-    s_bus: &DVector<Complex64>,
-    v_init: &DVector<Complex64>,
-    active_buses: &[usize],
-    pq_buses: &[usize],
-    use_v2_prefix: bool,
-    npv: usize,
-    npq: usize,
-    theta_pos: &[Option<usize>],
-    vm_pos: &[Option<usize>],
-    tol: f64,
-    max_iter: usize,
-) -> Diagnostics {
-    let n = v_init.len();
-    let a = active_buses.len();
-    let q = pq_buses.len();
-    let n_state = a + q;
-
-    let v2_pat = if use_v2_prefix {
-        Some(V4JacobianCache::build_from_permuted(
-            y_csc.col_offsets(),
-            y_csc.row_indices(),
-            npv,
-            npq,
-        ))
-    } else {
-        None
-    };
-    let map_pat = if !use_v2_prefix {
-        Some(CachedMapJacobian::build(
-            y_csc.col_offsets(),
-            y_csc.row_indices(),
-            active_buses,
-            pq_buses,
-            theta_pos,
-            vm_pos,
-        ))
-    } else {
-        None
-    };
-
-    let (col_ptrs, row_idx, nnz_j) = if let Some(ref p) = v2_pat {
-        (p.j_col_ptrs.clone(), p.j_row_indices.clone(), p.j_row_indices.len())
-    } else {
-        let p = map_pat.as_ref().unwrap();
-        (p.j_col_ptrs.clone(), p.j_row_indices.clone(), p.nnz_j)
-    };
-
-    let mut v = v_init.clone();
-    let mut v_m: Vec<f64> = v.iter().map(|z| z.norm()).collect();
-    let mut v_a: Vec<f64> = v.iter().map(|z| z.arg()).collect();
-    let mut v_norm: Vec<Complex64> = v
-        .iter()
-        .zip(&v_m)
-        .map(|(z, &m)| if m > 0.0 { z / m } else { Complex64::new(1.0, 0.0) })
+// Verify the entire permutation of the sparsity pattern before reading
+// either numeric array. Each original column maps bijectively to a target.
+fn relative_jacobian(
+    orig: &Pattern,
+    perm: &Pattern,
+    j_orig: &[f64],
+    j_perm: &[f64],
+    order: Order,
+    to: &[usize],
+) -> f64 {
+    let (cp, ri) = orig.csc();
+    let (pp, pr) = perm.csc();
+    let n = order.a + order.q;
+    assert_eq!(cp.len(), n + 1);
+    assert_eq!(pp.len(), n + 1);
+    assert_eq!(cp[n], ri.len());
+    assert_eq!(pp[n], pr.len());
+    assert_eq!(ri.len(), pr.len());
+    assert_eq!(ri.len(), j_orig.len());
+    assert_eq!(pr.len(), j_perm.len());
+    let state: Vec<_> = (0..order.a)
+        .map(|i| to[order.angle(i)])
+        .chain((0..order.q).map(|i| order.a + to[order.magnitude(i)]))
         .collect();
-    let mut ibus = vec![Complex64::new(0.0, 0.0); n];
-    let mut scalc = vec![Complex64::new(0.0, 0.0); n];
-    let mut f_vec = vec![0.0_f64; n_state];
-    let mut j_values = vec![0.0_f64; nnz_j];
-    let mut j0_vals = Vec::new();
-
-    let mut klu = KLUSolver::default();
-    let mut ap_i64: Vec<i64> = col_ptrs.iter().map(|&x| x as i64).collect();
-    let mut ai_i64: Vec<i64> = row_idx.iter().map(|&x| x as i64).collect();
-    let mut iter = 0usize;
-    let mut max_bwd_err = 0.0_f64;
-    let mut refactor_fallbacks = 0usize;
-    let mut converged = false;
-    let mut final_mis;
-
-    loop {
-        csc_matvec_and_scalc(
-            y_csc.col_offsets(),
-            y_csc.row_indices(),
-            y_csc.values(),
-            v.as_slice(),
-            &mut ibus,
-            &mut scalc,
-        );
-        let mut norm = 0.0_f64;
-        for (idx, &b) in active_buses.iter().enumerate() {
-            let val = scalc[b].re - s_bus[b].re;
-            f_vec[idx] = val;
-            if !val.is_finite() {
-                norm = f64::NAN;
-                break;
-            }
-            norm = norm.max(val.abs());
+    let mut sorted = state.clone();
+    sorted.sort_unstable();
+    assert!(sorted.into_iter().eq(0..n));
+    let mut mapped = exact(ri.len());
+    for c in 0..n {
+        let pc = state[c];
+        let src = &ri[cp[c]..cp[c + 1]];
+        let dst = &pr[pp[pc]..pp[pc + 1]];
+        assert_eq!(src.len(), dst.len());
+        assert!(src.windows(2).chain(dst.windows(2)).all(|r| r[0] < r[1]));
+        for &r in src {
+            let offset = dst
+                .binary_search(&state[r])
+                .expect("mapped Jacobian structure mismatch");
+            mapped.push(pp[pc] + offset);
         }
-        if norm.is_finite() {
-            for (idx, &b) in pq_buses.iter().enumerate() {
-                let val = scalc[b].im - s_bus[b].im;
-                f_vec[a + idx] = val;
-                if !val.is_finite() {
-                    norm = f64::NAN;
-                    break;
-                }
-                norm = norm.max(val.abs());
-            }
-        }
-        final_mis = norm;
-        if !norm.is_finite() {
-            break;
-        }
-        if norm < tol {
-            converged = true;
-            break;
-        }
-        if iter >= max_iter {
-            break;
-        }
-
-        if let Some(ref p) = v2_pat {
-            fill_jacobian_v4::<false>(
-                y_csc,
-                v.as_slice(),
-                &v_norm,
-                &scalc,
-                &p.j_col_ptrs,
-                &p.pq_ends,
-                &p.active_ends,
-                &p.diag_ptrs,
-                npv,
-                npq,
-                &mut j_values,
-            );
-        } else {
-            map_pat.as_ref().unwrap().fill(
-                y_csc.row_indices(),
-                y_csc.values(),
-                v.as_slice(),
-                &v_norm,
-                &scalc,
-                &mut j_values,
-            );
-        }
-        if iter == 0 {
-            j0_vals = j_values.clone();
-        }
-
-        let rhs = f_vec.clone();
-        let status = unsafe {
-            if klu.0.symbolic.is_null() {
-                klu.0.solve_sym(ap_i64.as_mut_ptr(), ai_i64.as_mut_ptr(), n_state as i64);
-            }
-            let mut st = if klu.0.numeric.is_null() {
-                klu.0.factor(ap_i64.as_mut_ptr(), ai_i64.as_mut_ptr(), j_values.as_mut_ptr())
-            } else {
-                let r = klu.0.refactor(
-                    ap_i64.as_mut_ptr(),
-                    ai_i64.as_mut_ptr(),
-                    j_values.as_mut_ptr(),
-                    n_state as i64,
-                );
-                if r != 0 {
-                    refactor_fallbacks += 1;
-                    klu.0.factor(ap_i64.as_mut_ptr(), ai_i64.as_mut_ptr(), j_values.as_mut_ptr())
-                } else {
-                    0
-                }
-            };
-            st |= klu.0.solve(f_vec.as_mut_ptr(), n_state as i64, 1);
-            st
-        };
-        if status != 0 {
-            break;
-        }
-        let bwd = backward_error_inf(n_state, &col_ptrs, &row_idx, &j_values, &f_vec, &rhs);
-        max_bwd_err = max_bwd_err.max(bwd);
-
-        for (idx, &b) in active_buses.iter().enumerate() {
-            v_a[b] -= f_vec[idx];
-        }
-        for (idx, &b) in pq_buses.iter().enumerate() {
-            v_m[b] -= f_vec[a + idx];
-        }
-        for &b in active_buses {
-            let (s, c) = v_a[b].sin_cos();
-            v_norm[b] = Complex64::new(c, s);
-            v[b] = Complex64::new(v_m[b] * c, v_m[b] * s);
-        }
-        iter += 1;
     }
+    let mut max_j_scale = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    for (&x, k) in j_orig.iter().zip(mapped) {
+        let y = j_perm[k];
+        assert!(x.is_finite() && y.is_finite());
+        max_abs = max_abs.max((x - y).abs());
+        max_j_scale = max_j_scale.max(x.abs());
+    }
+    assert!(max_j_scale > 0.);
+    let relative = max_abs / max_j_scale;
+    assert!(relative.is_finite());
+    relative
+}
 
-    let (lnz, unz, nzoff, nblocks) = unsafe {
-        if !klu.0.numeric.is_null() {
-            (
-                (*klu.0.numeric).lnz as usize,
-                (*klu.0.numeric).unz as usize,
-                (*klu.0.numeric).nzoff as usize,
-                (*klu.0.numeric).nblocks as usize,
-            )
+const STRESS_TOL: f64 = 1e-8;
+const STRESS_LIMIT: usize = 20;
+
+fn stress_bracket(mut converges: impl FnMut(f64) -> bool) -> (f64, f64) {
+    let mut lo = 1.;
+    let mut hi = 1.25;
+    assert!(converges(lo), "base endpoint failed");
+    while converges(hi) {
+        assert!(hi < 8., "no failing upper endpoint");
+        lo = hi;
+        hi = (hi * 1.25).min(8.);
+    }
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if converges(mid) {
+            lo = mid;
         } else {
-            (0, 0, 0, 0)
+            hi = mid;
         }
+    }
+    assert!(
+        converges(lo) && !converges(hi),
+        "invalid flat-start convergence bracket"
+    );
+    (lo, hi)
+}
+
+fn diagnosed(label: &str, input: &Inputs, p: &mut Pattern) -> (Voltage, usize, Vec<f64>) {
+    let mut w = NewtonWorkspace::new(input.y.ncols(), p);
+    let mut d = Diagnostics {
+        j0: vec![0.; w.fill.j_values.len()],
+        rhs: vec![0.; w.f.len()],
+        max_bwd: 0.,
     };
-    let min_vm = v.iter().map(|z| z.norm()).fold(f64::INFINITY, f64::min);
-
-    Diagnostics {
-        converged,
-        iters: iter,
-        final_mis,
-        min_vm,
-        max_bwd_err,
-        lnz,
-        unz,
-        nzoff,
-        nblocks,
-        refactor_fallbacks,
-        v,
-        j0_vals,
-    }
+    let r = newton::<false>(
+        input.y,
+        input.s,
+        input.initial,
+        input.order,
+        p,
+        &mut w,
+        STRESS_TOL,
+        STRESS_LIMIT,
+        Some(&mut d),
+        |_, _| {},
+    )
+    .unwrap_or_else(|| panic!("{label} failed to converge"));
+    check_residual(input.y, input.s, &w.v, input.order, STRESS_TOL);
+    assert!(r.iterations > 0 && r.mismatch < STRESS_TOL && d.max_bwd.is_finite());
+    let min_vm = w.v.iter().map(|z| z.norm()).fold(f64::INFINITY, f64::min);
+    // The checked factor call established a live numeric handle owned by w.
+    let k = &w.klu.solver.0;
+    let numeric = unsafe { k.numeric.as_ref() }.expect("missing KLU factors");
+    println!(
+        "  {label} converged iters={} min|V|={min_vm:.5} mis={:.3e} max backward error={:.3e} stored lnz+unz={} nzoff={} nblocks={} fb={}",
+        r.iterations,
+        r.mismatch,
+        d.max_bwd,
+        numeric.lnz + numeric.unz,
+        numeric.nzoff,
+        numeric.nblocks,
+        w.klu.fallbacks
+    );
+    (w.v, r.iterations, d.j0)
 }
 
 #[test]
-#[ignore = "TPWRS R2 Exp 3; run with --release --features klu (or klu_dyn) -- --ignored --nocapture"]
+#[ignore = "TPWRS R2 Exp 3"]
 fn bench_tpwrs_r2_exp3_stressed_accuracy() {
-    println!("\n======================================================================");
-    println!("TPWRS R2 — EXP 3 (Comment 5): Stressed Cases (Unpermuted vs Permuted)");
-    println!("======================================================================\n");
-
-    for (name, mat, _) in load_cases() {
-        let n = mat.y_bus.ncols();
-        let npq = mat.npq;
-        let npv = mat.npv;
-        let n_active = npq + npv;
+    println!(
+        "Exp 3 | empirical flat-start convergence limit, scaled specified net injections, tol={STRESS_TOL:e}, cap={STRESS_LIMIT}, 0.3 < |V| < 2.0"
+    );
+    for Case { name, mat, .. } in load_cases() {
         let nat = build_natural_system(&mat);
-
-        // Find loading limit lambda_max via binary search on V2 (requiring physical finite V with min|V| > 0.3)
-        let check_ok = |y: &CscMatrix<Complex64>, s: &DVector<Complex64>, vi: &DVector<Complex64>, npv_c: usize, npq_c: usize| -> bool {
-            let mut k = KLUSolver::default();
-            match newton_pf(y, s, vi, npv_c, npq_c, Some(1e-8), Some(20), &mut k, None) {
-                Ok((v_sol, _)) => v_sol.iter().all(|z| z.is_finite() && z.norm() > 0.3 && z.norm() < 2.0),
-                Err(_) => false,
-            }
-        };
-        let mut lo = 1.0_f64;
-        let mut hi = 1.25_f64;
-        while check_ok(&mat.y_bus, &mat.s_bus.scale(hi), &mat.v_bus_init, npv, npq) && hi < 8.0 {
-            lo = hi;
-            hi *= 1.25;
-        }
-        for _ in 0..16 {
-            let mid = 0.5 * (lo + hi);
-            if check_ok(&mat.y_bus, &mat.s_bus.scale(mid), &mat.v_bus_init, npv, npq) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let lam_stress = (0.985 * lo).max(1.0);
-
-        // Build permuted state maps for diagnostics
-        let perm_active: Vec<usize> = (0..n_active).collect();
-        let perm_pq: Vec<usize> = (0..npq).collect();
-        let perm_theta: Vec<Option<usize>> =
-            (0..n).map(|i| if i < n_active { Some(i) } else { None }).collect();
-        let perm_vm: Vec<Option<usize>> =
-            (0..n).map(|i| if i < npq { Some(i) } else { None }).collect();
-
-        // Scenario 1: High-loading near voltage collapse (flat start, lambda = 0.985 * lambda_max)
-        let s_nat_stress = nat.s_bus.scale(lam_stress);
-        let s_perm_stress = mat.s_bus.scale(lam_stress);
-
-        let d_orig = run_diagnosed_nr(
-            &nat.y_csc,
-            &s_nat_stress,
-            &nat.v_init,
-            &nat.active_buses,
-            &nat.pq_buses,
-            false,
-            npv,
-            npq,
-            &nat.theta_pos,
-            &nat.vm_pos,
-            1e-8,
-            40,
-        );
-        let d_perm = run_diagnosed_nr(
+        let n = mat.y_bus.ncols();
+        let order = Order::permuted(mat.npq + mat.npv, mat.npq);
+        let mut base_pattern = Pattern::build(&mat.y_bus, order, false);
+        let mut base = NewtonWorkspace::new(n, &base_pattern);
+        newton::<false>(
             &mat.y_bus,
-            &s_perm_stress,
+            &mat.s_bus,
             &mat.v_bus_init,
-            &perm_active,
-            &perm_pq,
-            true,
-            npv,
-            npq,
-            &perm_theta,
-            &perm_vm,
-            1e-8,
-            40,
-        );
-
-        // Compare entrywise Jacobian at iteration 0 (exact permutation matching)
-        let map_nat = CachedMapJacobian::build(
-            nat.y_csc.col_offsets(),
-            nat.y_csc.row_indices(),
-            &nat.active_buses,
-            &nat.pq_buses,
-            &nat.theta_pos,
-            &nat.vm_pos,
-        );
-        let v2_pat = V4JacobianCache::build_from_permuted(
-            mat.y_bus.col_offsets(),
-            mat.y_bus.row_indices(),
-            npv,
-            npq,
-        );
-        // Map natural state index -> permuted state index
-        let n_state = n_active + npq;
-        let mut state_nat_to_perm = vec![0usize; n_state];
-        for (l, &b) in nat.active_buses.iter().enumerate() {
-            state_nat_to_perm[l] = mat.to_perm[b];
-        }
-        for (l, &b) in nat.pq_buses.iter().enumerate() {
-            state_nat_to_perm[n_active + l] = n_active + mat.to_perm[b];
-        }
-        let mut max_j_abs = 0.0_f64;
-        let mut max_j_scale = 1.0_f64;
-        for c_nat in 0..n_state {
-            let c_perm = state_nat_to_perm[c_nat];
-            let p_start = v2_pat.j_col_ptrs[c_perm];
-            let p_end = v2_pat.j_col_ptrs[c_perm + 1];
-            let p_rows = &v2_pat.j_row_indices[p_start..p_end];
-            for idx in map_nat.j_col_ptrs[c_nat]..map_nat.j_col_ptrs[c_nat + 1] {
-                let r_nat = map_nat.j_row_indices[idx];
-                let r_perm = state_nat_to_perm[r_nat];
-                let pos = p_rows.binary_search(&r_perm).expect("J pattern mismatch");
-                let a_val = d_orig.j0_vals[idx];
-                let b_val = d_perm.j0_vals[p_start + pos];
-                max_j_abs = max_j_abs.max((a_val - b_val).abs());
-                max_j_scale = max_j_scale.max(a_val.abs());
-            }
-        }
-        let v_diff = (0..n)
-            .map(|p| (d_perm.v[p] - d_orig.v[mat.from_perm[p]]).norm())
-            .fold(0.0_f64, f64::max);
-
-        println!(
-            "--- {name} | Stressed Voltage Collapse (lambda={lam_stress:.4}, lambda_max~{lo:.4}) ---"
-        );
-        println!(
-            "  Jacobian entry diff (iter 0): max_abs={:.3e}  max_rel={:.3e}",
-            max_j_abs,
-            max_j_abs / max_j_scale
-        );
-        println!(
-            "  Unpermuted : conv={} iters={:2} min|V|={:.4} mis={:.2e} max_bwd={:.2e} | KLU L+U={} (L={}, U={}, nzoff={}, nblk={}, fb={})",
-            d_orig.converged,
-            d_orig.iters,
-            d_orig.min_vm,
-            d_orig.final_mis,
-            d_orig.max_bwd_err,
-            d_orig.lnz + d_orig.unz,
-            d_orig.lnz,
-            d_orig.unz,
-            d_orig.nzoff,
-            d_orig.nblocks,
-            d_orig.refactor_fallbacks
-        );
-        println!(
-            "  Permuted V2: conv={} iters={:2} min|V|={:.4} mis={:.2e} max_bwd={:.2e} | KLU L+U={} (L={}, U={}, nzoff={}, nblk={}, fb={})",
-            d_perm.converged,
-            d_perm.iters,
-            d_perm.min_vm,
-            d_perm.final_mis,
-            d_perm.max_bwd_err,
-            d_perm.lnz + d_perm.unz,
-            d_perm.lnz,
-            d_perm.unz,
-            d_perm.nzoff,
-            d_perm.nblocks,
-            d_perm.refactor_fallbacks
-        );
-        println!("  Max |V_perm - P*V_orig| = {:.3e}\n", v_diff);
-
-        // Scenario 2: Post-Q-limit stressed case (top ~20% PV buses clamped to PQ + stressed load)
-        let m_clamp = (npv / 5).max(1);
-        let mut ibus_b = vec![Complex64::new(0.0, 0.0); n];
-        let mut scalc_b = vec![Complex64::new(0.0, 0.0); n];
-        let mut k0 = KLUSolver::default();
-        let (v_base, _) = newton_pf(
-            &mat.y_bus, &mat.s_bus, &mat.v_bus_init, npv, npq, Some(1e-8), Some(30), &mut k0, None,
+            order,
+            &mut base_pattern,
+            &mut base,
+            STRESS_TOL,
+            MAX_ITER,
+            None,
+            |_, _| {},
         )
-        .unwrap();
-        csc_matvec_and_scalc(
-            mat.y_bus.col_offsets(),
-            mat.y_bus.row_indices(),
-            mat.y_bus.values(),
-            v_base.as_slice(),
-            &mut ibus_b,
-            &mut scalc_b,
-        );
-        let mut pv_ranked: Vec<(usize, f64)> = (npq..n_active)
-            .map(|p| (mat.from_perm[p], scalc_b[p].im))
-            .collect();
-        pv_ranked.sort_by(|a, b| b.1.abs().partial_cmp(&a.1.abs()).unwrap());
-        let clamped: Vec<(usize, f64)> = pv_ranked.into_iter().take(m_clamp).collect();
-
-        let mut q_pq = nat.pq_buses.clone();
-        let mut q_pv = Vec::new();
-        let mut s_nat_q = nat.s_bus.clone();
-        for &b in &nat.pv_buses {
-            if let Some(&(_, qb)) = clamped.iter().find(|&&(cb, _)| cb == b) {
-                q_pq.push(b);
-                s_nat_q[b].im = 0.75 * qb;
+        .expect("base solve");
+        let ranked = rank_pv(&mat, &base.fill.scalc);
+        let id: Vec<_> = (0..n).collect();
+        for m in [0, (mat.npv / 5).max(1)] {
+            let clamps = &ranked[..m];
+            let scenario = if m == 0 {
+                "high loading"
             } else {
-                q_pv.push(b);
-            }
+                "Q-limited, fixed 0.75 Q_base"
+            };
+            let part = repartition(&nat, clamps);
+            let q_active = &nat.active_buses; // switching leaves the active set unchanged
+            let q_pq = &part.pq;
+            let to_q = &part.to;
+            let original = Order::natural(q_active, q_pq);
+            let permuted = Order::permuted(q_active.len(), q_pq.len());
+            let y = convert(&nat.y_csr, &part.from, to_q);
+            let initial = reorder(&nat.v_init, &part.from);
+            let mut p = Pattern::build(&y, permuted, false);
+            let mut trial = |lambda: f64| {
+                let s = reorder(&injections(&nat, lambda, clamps, 0.75), &part.from);
+                // Each flat-start trial has a fresh KLU pivot history.
+                let mut w = NewtonWorkspace::new(n, &p);
+                newton::<false>(
+                    &y,
+                    &s,
+                    &initial,
+                    permuted,
+                    &mut p,
+                    &mut w,
+                    STRESS_TOL,
+                    STRESS_LIMIT,
+                    None,
+                    |_, _| {},
+                )
+                .is_some()
+                    && w.v
+                        .iter()
+                        .all(|z| z.is_finite() && z.norm() > 0.3 && z.norm() < 2.)
+            };
+            let (lo, hi) = stress_bracket(&mut trial);
+            let lambda = (lo * if m == 0 { 0.985 } else { 0.98 }).max(1.);
+            assert!(trial(lambda));
+            println!(
+                "\n{name} | {scenario} ({m} PV->PQ), lambda={lambda:.7}, empirical flat-start limit [pass={lo:.8}, fail={hi:.8}]"
+            );
+            let s = injections(&nat, lambda, clamps, 0.75);
+            let sp = reorder(&s, &part.from);
+            let nat_input = Inputs {
+                y: &nat.y_csc,
+                s: &s,
+                initial: &nat.v_init,
+                order: original,
+                from: &id,
+                to: &id,
+            };
+            let perm_input = Inputs {
+                y: &y,
+                s: &sp,
+                initial: &initial,
+                order: permuted,
+                from: &part.from,
+                to: to_q,
+            };
+            let mut orig = Pattern::build(&nat.y_csc, original, true);
+            let (v, i, j) = diagnosed("unpermuted", &nat_input, &mut orig);
+            let (vp, ip, jp) = diagnosed("permuted V2", &perm_input, &mut p);
+            assert_eq!(i, ip, "{name} {scenario}");
+            let rel = relative_jacobian(&orig, &p, &j, &jp, original, to_q);
+            let dv = max_dv(&vp, &v, &part.from);
+            println!("  Rel Delta J (iteration 0)={rel:.6e} max |dV|={dv:.6e}");
+            assert!(rel < 1e-12 && dv < 1e-10);
         }
-        q_pq.sort_unstable();
-        q_pv.sort_unstable();
-        let mut q_active = Vec::with_capacity(n_active);
-        q_active.extend_from_slice(&q_pq);
-        q_active.extend_from_slice(&q_pv);
-        q_active.sort_unstable();
-        let mut q_theta = vec![None; n];
-        for (idx, &b) in q_active.iter().enumerate() {
-            q_theta[b] = Some(idx);
-        }
-        let mut q_vm = vec![None; n];
-        for (idx, &b) in q_pq.iter().enumerate() {
-            q_vm[b] = Some(idx);
-        }
-
-        let mut from_q = Vec::with_capacity(n);
-        from_q.extend_from_slice(&q_pq);
-        from_q.extend_from_slice(&q_pv);
-        from_q.extend_from_slice(&nat.slack_buses);
-        let mut to_q = vec![0usize; n];
-        for (ni, &oi) in from_q.iter().enumerate() {
-            to_q[oi] = ni;
-        }
-        let y_q_perm = permute_csr_to_csc_sort_free(
-            n,
-            nat.y_csr.row_offsets(),
-            nat.y_csr.col_indices(),
-            nat.y_csr.values(),
-            &from_q,
-            &to_q,
-        );
-        let mut s_perm_q = DVector::zeros(n);
-        let mut v_perm_q = DVector::zeros(n);
-        for (ni, &oi) in from_q.iter().enumerate() {
-            s_perm_q[ni] = s_nat_q[oi];
-            v_perm_q[ni] = nat.v_init[oi];
-        }
-        let q_npq = q_pq.len();
-        let q_npv = q_pv.len();
-
-        // Find stressed loading for Q-limited system
-        let mut qlo = 1.0_f64;
-        let mut qhi = 1.25_f64;
-        while check_ok(&y_q_perm, &s_perm_q.scale(qhi), &v_perm_q, q_npv, q_npq) && qhi < 8.0 {
-            qlo = qhi;
-            qhi *= 1.25;
-        }
-        for _ in 0..14 {
-            let mid = 0.5 * (qlo + qhi);
-            if check_ok(&y_q_perm, &s_perm_q.scale(mid), &v_perm_q, q_npv, q_npq) {
-                qlo = mid;
-            } else {
-                qhi = mid;
-            }
-        }
-        let q_lam = (0.98 * qlo).max(1.0);
-        let qp_active: Vec<usize> = (0..n_active).collect();
-        let qp_pq: Vec<usize> = (0..q_npq).collect();
-        let qp_theta: Vec<Option<usize>> =
-            (0..n).map(|i| if i < n_active { Some(i) } else { None }).collect();
-        let qp_vm: Vec<Option<usize>> =
-            (0..n).map(|i| if i < q_npq { Some(i) } else { None }).collect();
-
-        let dq_orig = run_diagnosed_nr(
-            &nat.y_csc,
-            &s_nat_q.scale(q_lam),
-            &nat.v_init,
-            &q_active,
-            &q_pq,
-            false,
-            q_npv,
-            q_npq,
-            &q_theta,
-            &q_vm,
-            1e-8,
-            40,
-        );
-        let dq_perm = run_diagnosed_nr(
-            &y_q_perm,
-            &s_perm_q.scale(q_lam),
-            &v_perm_q,
-            &qp_active,
-            &qp_pq,
-            true,
-            q_npv,
-            q_npq,
-            &qp_theta,
-            &qp_vm,
-            1e-8,
-            40,
-        );
-        let vq_diff = (0..n)
-            .map(|p| (dq_perm.v[p] - dq_orig.v[from_q[p]]).norm())
-            .fold(0.0_f64, f64::max);
-
-        println!(
-            "--- {name} | Q-Limited ({m_clamp} PV->PQ) + Stressed (lambda={q_lam:.4}, lambda_max~{qlo:.4}) ---"
-        );
-        println!(
-            "  Unpermuted : conv={} iters={:2} min|V|={:.4} mis={:.2e} max_bwd={:.2e} | KLU L+U={} (nzoff={}, nblk={}, fb={})",
-            dq_orig.converged,
-            dq_orig.iters,
-            dq_orig.min_vm,
-            dq_orig.final_mis,
-            dq_orig.max_bwd_err,
-            dq_orig.lnz + dq_orig.unz,
-            dq_orig.nzoff,
-            dq_orig.nblocks,
-            dq_orig.refactor_fallbacks
-        );
-        println!(
-            "  Permuted V2: conv={} iters={:2} min|V|={:.4} mis={:.2e} max_bwd={:.2e} | KLU L+U={} (nzoff={}, nblk={}, fb={})",
-            dq_perm.converged,
-            dq_perm.iters,
-            dq_perm.min_vm,
-            dq_perm.final_mis,
-            dq_perm.max_bwd_err,
-            dq_perm.lnz + dq_perm.unz,
-            dq_perm.nzoff,
-            dq_perm.nblocks,
-            dq_perm.refactor_fallbacks
-        );
-        println!("  Max |V_perm - P*V_orig| = {:.3e}\n", vq_diff);
     }
 }
