@@ -553,6 +553,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                 iters: iters + free,
                 audit,
                 orient: t.clone(),
+                reversed: false,
                 event: None,
             });
         };
@@ -702,13 +703,16 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                     )));
                 }
             }
-            if (next.lambda - record.lambda) * (self.coords().lambda - record.lambda) < 0. {
-                return Err(CorrectorFailure::MaxIterations);
-            }
+            // A smooth maximum can put the landing below an increasing corner.
+            // Defer the displacement check until the landing tangent is available.
+            let reversed = (next.lambda - record.lambda)
+                * (self.host().state().loading_alpha - record.lambda)
+                < 0.;
             return Ok(Trial::Accepted {
                 iters,
                 audit,
                 orient: out,
+                reversed,
                 event: Some((record, nose)),
             });
         }
@@ -856,6 +860,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         let mut faces = Vec::new();
         while report.points.len() < o.max_points {
             let t = &tangent.tangent;
+            let was_lower = report.nose.is_some();
             self.save_checkpoint();
             let attempt = if fast
                 && let Some((next, iters, audit)) =
@@ -878,6 +883,7 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                         iters,
                         audit,
                         orient,
+                        reversed,
                         event,
                     }) => self
                         .compute_tangent(
@@ -888,8 +894,19 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                         )
                         .map_err(CorrectorFailure::LinearSolveFailed)
                         .and_then(|next| {
-                            if next.tangent.dot(&orient) > 0. {
-                                Ok((next, iters, audit, event))
+                            let post_snb = !was_lower
+                                && event
+                                    .as_ref()
+                                    .is_some_and(|(r, _)| r.kind == EventKind::RegularSwitch)
+                                && orient.lambda > 0.
+                                && next.tangent.lambda <= 0.;
+                            if next.tangent.dot(&orient) > 0. && (!reversed || post_snb) {
+                                Ok((
+                                    next,
+                                    iters,
+                                    audit,
+                                    event.map(|(r, z)| (r, z, orient, post_snb)),
+                                ))
                             } else {
                                 Err(CorrectorFailure::MaxIterations)
                             }
@@ -913,9 +930,11 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                     continue;
                 }
             };
-            let was_lower = report.nose.is_some();
             let mut sample = None;
-            if let Some((mut r, nose)) = event {
+            let mut corner = None;
+            let smooth_snb =
+                event.is_none() && !was_lower && t.lambda > 0. && next.tangent.lambda <= 0.;
+            if let Some((mut r, nose, out, post_snb)) = event {
                 r.accepted_index = Some(report.points.len());
                 if !was_lower && r.kind == EventKind::LimitInducedFold {
                     report.nose = Some(nose);
@@ -929,19 +948,27 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                             })
                             .collect(),
                     };
+                } else if post_snb {
+                    corner = Some((nose, out));
                 }
                 log.events.push(r)
-            } else if !was_lower && t.lambda > 0. && next.tangent.lambda <= 0. {
+            }
+            if smooth_snb || corner.is_some() {
+                // apply_prediction recorded the actual plane distance, including any
+                // reduction for inactive constraints and the post-switch shrink.
+                let (t, h) = corner
+                    .as_ref()
+                    .map_or((t, step), |(_, out)| (out, self.predicted_step));
                 report.bifurcation = BifurcationType::SaddleNode;
                 if fast {
                     let right = point(self, iters, &next);
-                    let nose = hermite_nose(
-                        report.points.last().unwrap(),
-                        t,
-                        &right,
-                        &next.tangent,
-                        step,
-                    );
+                    let prev = report.points.last().unwrap();
+                    let (lambda, voltage) = corner
+                        .as_ref()
+                        .map_or((prev.lambda, &prev.voltage), |(z, _)| {
+                            (z.lambda, &z.voltage)
+                        });
+                    let nose = hermite_nose(lambda, voltage, t, &right, &next.tangent, h);
                     log.events.push(saddle_record(
                         nose.lambda,
                         audit.residual,
@@ -950,10 +977,16 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                     report.nose = Some(nose);
                     sample = Some(right);
                 } else {
+                    // Only now is it safe to replace the incident checkpoint.
+                    let from_right = corner.is_some();
+                    if from_right {
+                        self.save_checkpoint();
+                    }
                     let (critical, record) = self.refine_snb(
                         t,
-                        next.tangent.lambda,
-                        step,
+                        &next.tangent,
+                        from_right,
+                        h,
                         &o,
                         opts.track_spectral,
                         stats,
@@ -962,11 +995,13 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
                     report.nose = Some(critical);
                     log.events.push(record);
                     self.rollback_checkpoint();
-                    self.set_purpose(EvaluationPurpose::FreeCorrector);
-                    let pred = self.apply_prediction(t, step);
-                    (iters, audit) = self
-                        .correct(&pred, t, EvaluationPurpose::FreeCorrector, &o, stats)
-                        .map_err(|e| format!("{e:?}"))?;
+                    if !from_right {
+                        self.set_purpose(EvaluationPurpose::FreeCorrector);
+                        let pred = self.apply_prediction(t, h);
+                        (iters, audit) = self
+                            .correct(&pred, t, EvaluationPurpose::FreeCorrector, &o, stats)
+                            .map_err(|e| format!("{e:?}"))?;
+                    }
                     next = self.compute_tangent(
                         Some(t),
                         opts.track_spectral,
@@ -1008,7 +1043,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
     fn refine_snb(
         &mut self,
         t: &Plane,
-        right: f64,
+        right: &Plane,
+        from_right: bool,
         step: f64,
         o: &CpfOptions,
         track: bool,
@@ -1016,7 +1052,8 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
         iterations: &mut usize,
     ) -> Result<(CpfNose, EventRecord), String> {
         let (mut lo, mut hi) = (0., step);
-        let (mut a, mut b) = (t.lambda, right);
+        let (mut a, mut b) = (t.lambda, right.lambda);
+        let projection = t.dot(right);
         let mut discarded: Option<(f64, f64)> = None;
         loop {
             // Invert t_lambda(s) at zero. Start with the bracket secant,
@@ -1037,7 +1074,14 @@ impl<S: Solve + Default + Send + Sync + 'static> KronCpfKernel<S> {
             };
             *iterations += 1;
             self.rollback_checkpoint();
-            let pred = self.apply_prediction(t, mid);
+            // The plane normal stays t. Predicting from the validated right
+            // endpoint along -u by (h-s)/(t.u) targets the same plane s.
+            let pred = if from_right {
+                self.tangent_raw_scale *= -1.;
+                self.apply_prediction(right, (step - mid) / projection)
+            } else {
+                self.apply_prediction(t, mid)
+            };
             let (iters, audit) = self
                 .correct(&pred, t, EvaluationPurpose::FreeCorrector, o, stats)
                 .map_err(|e| format!("{e:?}"))?;
@@ -1092,7 +1136,8 @@ fn saddle_record(lambda: f64, residual: f64, spectral: SpectralDiagnostics) -> E
 }
 
 fn hermite_nose(
-    left: &CpfPointRecord,
+    lambda: f64,
+    voltage: &DVector<num_complex::Complex64>,
     t: &Plane,
     right: &CpfPointRecord,
     u: &Plane,
@@ -1105,7 +1150,7 @@ fn hermite_nose(
     let end = step / t.dot(u);
     let a = step * t.lambda;
     let c = end * u.lambda;
-    let b = 3. * (right.lambda - left.lambda) - a - c;
+    let b = 3. * (right.lambda - lambda) - a - c;
     let root = (b * b - a * c).sqrt();
     let x = if b <= 0. {
         a / (a + root - b)
@@ -1120,9 +1165,9 @@ fn hermite_nose(
         Complex64::from_polar(t.vm[i], v.arg()) + v * Complex64::new(0., t.va[i])
     };
     CpfNose {
-        lambda: left.lambda + h * (right.lambda - left.lambda) + dh0 * a + dh1 * c,
-        voltage: DVector::from_fn(left.voltage.len(), |i, _| {
-            let (v, w) = (left.voltage[i], right.voltage[i]);
+        lambda: lambda + h * (right.lambda - lambda) + dh0 * a + dh1 * c,
+        voltage: DVector::from_fn(voltage.len(), |i, _| {
+            let (v, w) = (voltage[i], right.voltage[i]);
             v + (w - v) * h + dv(v, t, i) * (dh0 * step) + dv(w, u, i) * (dh1 * end)
         }),
     }
@@ -1132,6 +1177,7 @@ pub(super) enum Trial {
         iters: usize,
         audit: Audit,
         orient: Plane,
+        reversed: bool,
         event: Option<(EventRecord, CpfNose)>,
     },
     Boundary(EventRecord),
