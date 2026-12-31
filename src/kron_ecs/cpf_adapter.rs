@@ -857,6 +857,7 @@ impl<S: Solve + Default + Send + Sync + 'static> CpfKernel for KronCpfKernel<S> 
             if let Ok(super::nonsmooth_cpf::Trial::Accepted {
                 iters,
                 orient,
+                reversed: false,
                 event,
                 ..
             }) = trial

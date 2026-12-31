@@ -20,6 +20,7 @@ fn trace(
         false,
         EventMode::ExactEvents,
         true,
+        None,
     )
 }
 
@@ -32,6 +33,7 @@ fn trace_mode(
     native: bool,
     mode: EventMode,
     track_spectral: bool,
+    step_max: Option<f64>,
 ) -> (CpfStudyReport, EventReport) {
     let net = load_csv_zip(&format!("{}/{}", env!("CARGO_MANIFEST_DIR"), case)).unwrap();
     let mut app = default_app();
@@ -82,7 +84,7 @@ fn trace_mode(
         track_spectral,
         cpf: CpfOptions {
             step0: 0.15,
-            step_max: if lower >= 30 { 0.15 } else { 0.4 },
+            step_max: step_max.unwrap_or(if lower >= 30 { 0.15 } else { 0.4 }),
             step_min: 1e-6,
             max_points: 500,
             ..Default::default()
@@ -490,6 +492,50 @@ fn fast_exhaustion() {
 
 const IEEE300: &str = "src/kron_ecs/nonsmooth_cpf/case300.zip";
 #[test]
+fn ieee300_snb_on_switch_landing() {
+    for native in [false, true] {
+        for mode in [EventMode::FastBounce, EventMode::ExactEvents] {
+            let exact = mode == EventMode::ExactEvents;
+            let lower = 2;
+            let (r, l) = trace_mode(
+                IEEE300,
+                0.7,
+                lower,
+                true,
+                false,
+                native,
+                mode,
+                exact,
+                Some(0.30),
+            );
+            assert_eq!(r.bifurcation, BifurcationType::SaddleNode);
+            let i = r.points.iter().position(|p| p.t_lambda <= 0.).unwrap();
+            assert_eq!(r.points.len(), i + 1 + lower);
+            let mut folds = l
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.kind == EventKind::SaddleNode);
+            let (j, fold) = folds.next().unwrap();
+            assert!(folds.next().is_none());
+            let switch = &l.events[j - 1];
+            assert_eq!(switch.kind, EventKind::RegularSwitch);
+            assert_eq!(switch.constraints[0].bus, 124);
+            assert_eq!(switch.accepted_index, Some(i));
+            assert!(switch.outgoing.as_ref().unwrap().lambda > 0.);
+            assert_eq!(fold.accepted_index, None);
+            assert_eq!(r.nose.as_ref().unwrap().lambda, fold.lambda);
+            assert!(fold.lambda > switch.lambda && fold.lambda >= r.points[i].lambda);
+            assert_eq!(l.snb_iterations > 0, exact);
+            if exact {
+                assert!((fold.lambda - 0.9813928181).abs() < 1e-8);
+                assert!(fold.spectral.sigma_min_augmented.unwrap() < 1e-7);
+            }
+        }
+    }
+}
+
+#[test]
 fn fast_ieee() {
     for (case, qlim, rvc, native, lower) in [
         (IEEE118, false, false, false, 2),
@@ -507,6 +553,7 @@ fn fast_ieee() {
             native,
             EventMode::FastBounce,
             false,
+            None,
         );
         assert_eq!(l.snb_iterations, 0);
         let i = r.points.iter().position(|p| p.t_lambda < 0.).unwrap();
@@ -563,6 +610,7 @@ fn benchmark_modes() {
                     native,
                     mode,
                     false,
+                    None,
                 )
             };
             run();
