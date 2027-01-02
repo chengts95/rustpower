@@ -1081,8 +1081,7 @@ Q
     fn legacy_patch_conversion_and_subdomain_ties_preserve_ratings() {
         use crate::basic::ecs::elements::Port4MatPatch;
         use crate::kron_ecs::{
-            StaticNode, V2CaseExportOptions, prepare_world_for_v2_case,
-            tear_v2_case_into_composite,
+            StaticNode, V2CaseExportOptions, prepare_world_for_v2_case, tear_v2_case_into_composite,
         };
         use nalgebra::Matrix2;
         use std::collections::HashMap;

@@ -108,7 +108,7 @@ Hot-loop Newton-Raphson solve time (cached `Ybus` and solver workspace on invari
 
 ```toml
 [dependencies]
-rustpower = "0.6.1"
+rustpower = "0.6.2"
 ```
 
 Available Cargo features:

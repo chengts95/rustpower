@@ -109,7 +109,10 @@ impl LoadPandapowerNet for World {
             let e = world.spawn_empty().id();
             buffer.insert_bundle(world, e, b);
             buffer.insert(world, e, PPBusID(bus.index));
-            if let Some((x, y)) = bus.geo_xy().or_else(|| geo_by_pp_id.get(&bus.index).copied()) {
+            if let Some((x, y)) = bus
+                .geo_xy()
+                .or_else(|| geo_by_pp_id.get(&bus.index).copied())
+            {
                 buffer.insert(world, e, BusGeo { x, y });
             }
         }
@@ -364,8 +367,7 @@ mod tests {
         use crate::io::pandapower::{Bus, BusGeodata};
 
         // 1. IEEE 39 embedded JSON carries 39 `bus_geodata` entries
-        let ieee39: Network =
-            serde_json::from_str(crate::testcases::case_ieee39::IEEE_39).unwrap();
+        let ieee39: Network = serde_json::from_str(crate::testcases::case_ieee39::IEEE_39).unwrap();
         assert_eq!(ieee39.bus_geodata.as_ref().map(Vec::len), Some(39));
         let mut w39 = World::new();
         w39.try_load_pandapower_net(&ieee39).unwrap();

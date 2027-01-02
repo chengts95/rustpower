@@ -1105,9 +1105,9 @@ fn detect_archive_format(path: &Path) -> Result<V2ArchiveFormat, String> {
         #[cfg(feature = "arrow")]
         "zip" => Ok(V2ArchiveFormat::ArrowZip),
         #[cfg(not(feature = "arrow"))]
-        "zip" => Err(
-            "Arrow .zip archive requires the `arrow` feature; use `.toml` or `.msgpack`".into(),
-        ),
+        "zip" => {
+            Err("Arrow .zip archive requires the `arrow` feature; use `.toml` or `.msgpack`".into())
+        }
         other => Err(format!(
             "unsupported v2 archive extension `.{other}` (expected `.toml`, `.msgpack`, or `.zip`)"
         )),
@@ -1244,10 +1244,7 @@ fn convert_raw_patches_to_pi_branch(world: &mut World) {
         } else {
             PiBranch::from_admittance_matrix_pu(y_pu, rate_a_mva)
         };
-        world
-            .entity_mut(ent)
-            .remove::<Port4MatPatch>()
-            .insert(pb);
+        world.entity_mut(ent).remove::<Port4MatPatch>().insert(pb);
     }
 }
 

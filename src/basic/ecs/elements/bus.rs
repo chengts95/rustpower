@@ -70,7 +70,9 @@ impl Default for VNominal {
 pub struct Zone(pub String);
 /// Optional 2D bus coordinates (e.g. geographic lon/lat or schematic x/y).
 /// Ignored by all power-flow/CPF solvers and preserved in Aurora/Arrow archives.
-#[derive(Component, Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Component, Debug, Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize,
+)]
 pub struct BusGeo {
     pub x: f64,
     pub y: f64,

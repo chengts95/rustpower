@@ -159,7 +159,8 @@ impl NativeGlobalWorkspace {
         self.aux_vsc_u.fill([0.0; 2]);
         self.aux_pcc_row.resize(n_aux, [0., 1., 0.]);
         self.aux_pcc_row.fill([0., 1., 0.]);
-        self.vsc_freq_u.resize(self.vsc_freq_stencils.len(), [0.0; 3]);
+        self.vsc_freq_u
+            .resize(self.vsc_freq_stencils.len(), [0.0; 3]);
         self.vsc_freq_u.fill([0.0; 3]);
     }
 
@@ -172,7 +173,13 @@ impl NativeGlobalWorkspace {
         q_flat: &Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
         q_ds: &Query<(&PermIdx, &DistributedSlack)>,
         q_rvc: &Query<(&PermIdx, &CoordinatedRvc)>,
-        q_vsc: &Query<(Entity, Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl)>,
+        q_vsc: &Query<(
+            Entity,
+            Option<&PermIdx>,
+            &PowerPort,
+            &VscConverter,
+            &VscControl,
+        )>,
         q_star: &Query<(&PermIdx, &PowerPort, &StarPlant)>,
         has_cpf: bool,
         ws: &mut MatrixWorkspace<S>,
@@ -609,7 +616,8 @@ impl NativeGlobalWorkspace {
                 pcc_pos,
             });
         }
-        self.vsc_freq_u.resize(self.vsc_freq_stencils.len(), [0.0; 3]);
+        self.vsc_freq_u
+            .resize(self.vsc_freq_stencils.len(), [0.0; 3]);
 
         self.rhs.resize(total_dim, 0.0);
         ws.j_values.clear();
@@ -634,7 +642,13 @@ pub fn native_global_compile_system<S: Solve + Default + Send + Sync + 'static>(
     q_flat: Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
-    q_vsc: Query<(Entity, Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl)>,
+    q_vsc: Query<(
+        Entity,
+        Option<&PermIdx>,
+        &PowerPort,
+        &VscConverter,
+        &VscControl,
+    )>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
     mut ws: ResMut<MatrixWorkspace<S>>,
     mut native: ResMut<NativeGlobalWorkspace>,
@@ -746,7 +760,13 @@ pub fn native_global_eval_system(
     mut state: ResMut<HostState>,
     mut q_ds: Query<(&PermIdx, &DistributedSlack, &mut CoordValue), Without<CoordinatedRvc>>,
     mut q_rvc: Query<(&PermIdx, &CoordinatedRvc, &mut CoordValue), Without<DistributedSlack>>,
-    q_vsc: Query<(Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl, &VscState)>,
+    q_vsc: Query<(
+        Option<&PermIdx>,
+        &PowerPort,
+        &VscConverter,
+        &VscControl,
+        &VscState,
+    )>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant, &StarPlantState)>,
     mut q_dyn: Query<(
         &PermIdx,
@@ -1108,7 +1128,13 @@ pub fn native_global_update_system<S: Solve + Default + Send + Sync + 'static>(
     q_flat: Query<(&PermIdx, &FlatControl, &TieActiveInterchangeState)>,
     q_ds: Query<(&PermIdx, &DistributedSlack)>,
     q_rvc: Query<(&PermIdx, &CoordinatedRvc)>,
-    q_vsc: Query<(Entity, Option<&PermIdx>, &PowerPort, &VscConverter, &VscControl)>,
+    q_vsc: Query<(
+        Entity,
+        Option<&PermIdx>,
+        &PowerPort,
+        &VscConverter,
+        &VscControl,
+    )>,
     q_star: Query<(&PermIdx, &PowerPort, &StarPlant)>,
     cpf: Option<Res<CpfBorderState>>,
     mut state: ResMut<HostState>,

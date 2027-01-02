@@ -531,11 +531,7 @@ impl Network {
             .collect())
     }
 
-    fn extract_impedances(
-        &self,
-        py: Python<'_>,
-        df: Bound<'_, PyAny>,
-    ) -> PyResult<Vec<Impedance>> {
+    fn extract_impedances(&self, py: Python<'_>, df: Bound<'_, PyAny>) -> PyResult<Vec<Impedance>> {
         let from_bus = Self::get_int_vec(&df, "from_bus")?;
         if from_bus.is_empty() {
             return Ok(Vec::new());

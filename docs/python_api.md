@@ -455,7 +455,7 @@ Low-level stateful Newton-Raphson solver designed for high-throughput iterations
 
 ### Module-Level Functions
 
-- `rustpower.version() -> str`: Returns the crate/package version (e.g. `"0.6.1"`).
+- `rustpower.version() -> str`: Returns the crate/package version (e.g. `"0.6.2"`).
 - `rustpower.features() -> list[str]`: Returns list of compiled features (`"faer"`, `"qdldl"`, `"klu"`, `"arrow"`, etc.).
 - `rustpower.load_csv_zip(path: str) -> Network`: Parse a pandapower CSV-ZIP archive into a `Network` data structure.
 

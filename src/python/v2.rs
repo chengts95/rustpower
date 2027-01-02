@@ -112,12 +112,7 @@ impl PySimState {
     #[pyo3(signature = (bus_id, vm_pu, va_deg=0.0))]
     fn set_bus_voltage(&mut self, bus_id: i64, vm_pu: f64, va_deg: f64) {
         let v_pu = Complex64::from_polar(vm_pu, va_deg.to_radians());
-        if let Some(entry) = self
-            .inner
-            .bus_voltages
-            .iter_mut()
-            .find(|x| x.bus == bus_id)
-        {
+        if let Some(entry) = self.inner.bus_voltages.iter_mut().find(|x| x.bus == bus_id) {
             entry.v_pu = v_pu;
         } else {
             self.inner
@@ -520,7 +515,12 @@ impl PyCase {
 
     /// Save this Tier-1 `Case` to `.toml`, `.msgpack`, or `.zip` (auto-dispatched by extension).
     #[pyo3(signature = (path, *, name=None, coord_crs=None))]
-    fn save(&mut self, path: &str, name: Option<String>, coord_crs: Option<String>) -> PyResult<()> {
+    fn save(
+        &mut self,
+        path: &str,
+        name: Option<String>,
+        coord_crs: Option<String>,
+    ) -> PyResult<()> {
         let mut opts = self.export_opts.clone();
         if name.is_some() {
             opts.name = name;
@@ -550,7 +550,12 @@ impl PyCase {
     }
 
     /// Bulk-attach `BusGeo(x, y)` coordinates from parallel lists `(bus_ids, xs, ys)`.
-    fn set_bus_geo_bulk(&mut self, bus_ids: Vec<i64>, xs: Vec<f64>, ys: Vec<f64>) -> PyResult<usize> {
+    fn set_bus_geo_bulk(
+        &mut self,
+        bus_ids: Vec<i64>,
+        xs: Vec<f64>,
+        ys: Vec<f64>,
+    ) -> PyResult<usize> {
         if bus_ids.len() != xs.len() || bus_ids.len() != ys.len() {
             return Err(PyValueError::new_err(
                 "bus_ids, xs, and ys must have identical lengths",
@@ -690,7 +695,8 @@ impl PySolver {
             .map_err(PyRuntimeError::new_err)?;
         match backend {
             "global" => {
-                builder = builder.add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default());
+                builder =
+                    builder.add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default());
             }
             "schur" => {}
             other => {
@@ -812,7 +818,9 @@ pub fn export_v2_case<'py>(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         match ext.as_str() {
-            "raw" => build_v2_case_world_from_psse_raw(p, &opts).map_err(PyRuntimeError::new_err)?,
+            "raw" => {
+                build_v2_case_world_from_psse_raw(p, &opts).map_err(PyRuntimeError::new_err)?
+            }
             "json" => {
                 let net = load_pandapower_json(&path_str);
                 build_v2_case_world_from_pandapower(&net, &opts).map_err(PyRuntimeError::new_err)?
@@ -838,10 +846,7 @@ pub fn export_v2_case<'py>(
     if let Some(sp) = state_path
         && !report.initial_state.bus_voltages.is_empty()
     {
-        report
-            .initial_state
-            .save(sp)
-            .map_err(PyIOError::new_err)?;
+        report.initial_state.save(sp).map_err(PyIOError::new_err)?;
     }
 
     let mut case = PyCase {

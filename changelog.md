@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.6.2] - 2027-01-01
+
+### Added
+
+- **Generalized Finite-Element Power Flow (GFEM-PF) & Native v2 Modeling (`kron_ecs`)**
+  - Add native 5-segment contiguous `HostGrid` and zero-allocation `GlobalAugmentedMatrixPlugin` direct-fill solver alongside Dual-Kron condensation (`SubstructurePolicy::DualKron | FlattenAll`).
+  - Add self-contained device and substructure archetypes: first-class `PiBranch`, native 3-winding `Trafo3W` (supporting exact zero-impedance windings without auxiliary star buses), `GsuPlant`, `StarPlant`, `BusGeo`, and zero-DOF fixed-voltage Slack hosts (`n_state == 0`).
+  - Add composable recursive subnetworks (`SubdomainHost`), same-parent-bus Channel-A parallel-tie collapse (`k_max = 0`), zero-Slack angle-droop islands, zero-rebuild live `N-1`/`N-2` islanding & reclosure, and `Tier 1` `FrozenExternalEquivalent` localized second-order subgrid equivalents.
+  - Add `FrequencyDroop` active-power sharing on grid-forming (GFM) VSCs coupled to island-wide `DistributedSlack` (`rho`) with consistent terminal tangents (`w_eff = dP/drho`, `dQ/drho`) and decoupled `d`-axis actuation of lossy DC power bounds.
+- **Nonsmooth Event-Bordered Continuation Power Flow (`kron_ecs::nonsmooth_cpf`)**
+  - Rewrite GFEM nonsmooth CPF with in-place event-bordered Schur localization, single-device slope ratio `mu`, multi-device directional Schur-LCP, and exact `D`-level recursive subnetwork LIB penetration.
+  - Make `EventMode::FastBounce` default with cubic Hermite SNB estimation (zero bisections) and gated spectral SVD diagnostics, plus post-switch smooth SNB detection when a `RegularSwitch` landing crosses a saddle-node bifurcation.
+- **Cold-Start Robustness, Experimental N-1, v2 Archives & Python Module**
+  - Add pure-matrix recursive DC cold-start (`dc_init`) with unambiguous phase-shift extraction (`150 deg` Yd5), slack-overflow loss balancing, signed susceptance, and 1-step linearized `Q-V` warmup.
+  - Integrate single-loop Box-MCP Q-limits, RVC, base-adapted Delta-Schur warm start, and pluggable Global/Wavefront-Schur backends into experimental N-1 screening.
+  - Add 3-tier `Case`/`State`/`Result` Aurora archive export with `[metadata]` schema/version/tier headers, pandapower `bus_geodata`/`geo` import (`BusGeo`), unified v2 export API, and the `rustpower.v2` Python module.
+
+### Fixed
+
+- Route Box-MCP `Lower <-> Upper` transitions through `Interior` and enforce a `>= 1.0` `gamma` floor after scaling, stabilizing cold-start Q-limited solves up to 70,000-bus systems (`ACTIVSg70k`, 0 KKT violations).
+- Preserve branch and 2W/3W transformer thermal ratings (`RATEA/B/C`, `RATA1..3`) across PSS/E `.raw` import, `v1 -> v2` patch lifting, and subdomain tearing.
+- Unify VSC `PccVoltage` onto linear-in-`lambda_q` complementarity and decouple lossy DC power limits to `d`-axis actuation to prevent Hessian singularities under `p_dc_min`.
+- Fix `prepare_qlim` rejection when plant condensation empties the host active set (`#18`) and preserve pandapower JSON DataFrame indices, `sn_mva`, and `f_hz`.
+- Detect smooth SNB crossings occurring during a `RegularSwitch` post-corner landing step in both `FastBounce` and `ExactEvents` modes across `Schur` and `NativeGlobal` backends.
+
 ## [0.6.1] - 2026-12-04
 
 ### Added

@@ -448,7 +448,8 @@ fn apply_dc_angles_to_host<S: Solve + Default + Send + Sync + 'static>(
                     let b_val = if i == j {
                         -vals[idx].im
                     } else {
-                        let (_, phi_ij) = extract_dc_branch_b_phi_signed(vals[idx], vals[mirror[idx]], false);
+                        let (_, phi_ij) =
+                            extract_dc_branch_b_phi_signed(vals[idx], vals[mirror[idx]], false);
                         if phi_ij == 0.0 {
                             -vals[idx].im
                         } else {
@@ -676,54 +677,54 @@ fn dc_condense_recursive<S: Solve + Default + Send + Sync + 'static>(
     let allow_loss_balance = grandchildren.is_empty() && child_tie_perms.is_empty();
     let mut build_and_solve =
         |signed_b: bool| -> Result<(usize, Vec<usize>, Vec<f64>, Vec<Vec<f64>>), String> {
-        let (n_unknown, perm_to_dc, pinned_theta, mut coo, mut rhs) =
-            assemble_local_dc_system(host, child_tie_perms, signed_b, allow_loss_balance);
+            let (n_unknown, perm_to_dc, pinned_theta, mut coo, mut rhs) =
+                assemble_local_dc_system(host, child_tie_perms, signed_b, allow_loss_balance);
 
-        for (_, gc) in &grandchildren {
-            if gc.solved_as_island || gc.active_ties.is_empty() {
-                continue;
-            }
-            let b_act = gc.active_ties.len();
-            for r in 0..b_act {
-                let p_r = gc.active_ties[r].1;
-                let ur = perm_to_dc[p_r];
-                if ur == usize::MAX {
+            for (_, gc) in &grandchildren {
+                if gc.solved_as_island || gc.active_ties.is_empty() {
                     continue;
                 }
-                rhs[ur] += gc.p_schur_rhs[r];
-                for q in 0..b_act {
-                    let val = gc.b_schur[r * b_act + q];
-                    if val.abs() <= 1e-15 {
+                let b_act = gc.active_ties.len();
+                for r in 0..b_act {
+                    let p_r = gc.active_ties[r].1;
+                    let ur = perm_to_dc[p_r];
+                    if ur == usize::MAX {
                         continue;
                     }
-                    let p_q = gc.active_ties[q].1;
-                    let uq = perm_to_dc[p_q];
-                    if uq != usize::MAX {
-                        coo.push(ur, uq, val);
-                    } else {
-                        rhs[ur] -= val * pinned_theta[p_q];
+                    rhs[ur] += gc.p_schur_rhs[r];
+                    for q in 0..b_act {
+                        let val = gc.b_schur[r * b_act + q];
+                        if val.abs() <= 1e-15 {
+                            continue;
+                        }
+                        let p_q = gc.active_ties[q].1;
+                        let uq = perm_to_dc[p_q];
+                        if uq != usize::MAX {
+                            coo.push(ur, uq, val);
+                        } else {
+                            rhs[ur] -= val * pinned_theta[p_q];
+                        }
                     }
                 }
             }
-        }
 
-        // 3. Solve `(1 + b_parent_act)` RHS columns: column 0 = theta_0, columns 1.. = tie sensitivities.
-        let b_p = parent_active_ties.len();
-        let mut rhs_cols = Vec::with_capacity(1 + b_p);
-        rhs_cols.push(rhs);
-        for &(c_perm, b_tie, _) in child_tie_perms {
-            let mut col = vec![0.0_f64; n_unknown];
-            if c_perm < perm_to_dc.len() {
-                let u = perm_to_dc[c_perm];
-                if u != usize::MAX {
-                    col[u] += b_tie;
+            // 3. Solve `(1 + b_parent_act)` RHS columns: column 0 = theta_0, columns 1.. = tie sensitivities.
+            let b_p = parent_active_ties.len();
+            let mut rhs_cols = Vec::with_capacity(1 + b_p);
+            rhs_cols.push(rhs);
+            for &(c_perm, b_tie, _) in child_tie_perms {
+                let mut col = vec![0.0_f64; n_unknown];
+                if c_perm < perm_to_dc.len() {
+                    let u = perm_to_dc[c_perm];
+                    if u != usize::MAX {
+                        col[u] += b_tie;
+                    }
                 }
+                rhs_cols.push(col);
             }
-            rhs_cols.push(col);
-        }
-        solve_dc_multi_rhs::<S>(&coo, &mut rhs_cols)?;
-        Ok((n_unknown, perm_to_dc, pinned_theta, rhs_cols))
-    };
+            solve_dc_multi_rhs::<S>(&coo, &mut rhs_cols)?;
+            Ok((n_unknown, perm_to_dc, pinned_theta, rhs_cols))
+        };
 
     let (n_unknown, perm_to_dc, pinned_theta, mut rhs_cols) = match build_and_solve(true) {
         Ok(v) => v,

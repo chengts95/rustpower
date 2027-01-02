@@ -848,7 +848,9 @@ fn v2_smib_zero_dof_slack_host_with_gsu_plant_pv_and_vsc() {
 fn v2_one_line_pandapower_editor_export_and_auto_dispatch() {
     use bevy_archive::prelude::{Archive, AuroraWorldManifest};
     use rustpower::io::pandapower::{BusGeodata, load_csv_zip};
-    use rustpower::prelude::ecs::elements::{BusGeo, OutOfService, Port4MatPatch, TransformerDevice};
+    use rustpower::prelude::ecs::elements::{
+        BusGeo, OutOfService, Port4MatPatch, TransformerDevice,
+    };
 
     let dir = env!("CARGO_MANIFEST_DIR");
     let mut net = load_csv_zip(&format!("{dir}/cases/IEEE118/data.zip")).unwrap();
@@ -895,7 +897,10 @@ fn v2_one_line_pandapower_editor_export_and_auto_dispatch() {
     assert_eq!(loaded.query::<&Port4MatPatch>().iter(&loaded).count(), 0);
     assert_eq!(loaded.query::<&OutOfService>().iter(&loaded).count(), 0);
     for tr in loaded.query::<&TransformerDevice>().iter(&loaded) {
-        assert!(tr.i0_percent >= 0.0, "negative i0_percent was not sanitized");
+        assert!(
+            tr.i0_percent >= 0.0,
+            "negative i0_percent was not sanitized"
+        );
     }
 
     // Save MsgPack via `save_v2_case_with_options`, solve from cold start with `init_with_dc = true`

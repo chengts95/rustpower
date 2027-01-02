@@ -534,7 +534,9 @@ fn assemble_local_kkt(
             j_z_rho[0] = -freq_weight * inv_vs;
         }
         VscActiveControl::FrequencyDroop { .. } => {
-            unreachable!("FrequencyDroop delegates inner evaluation to AcPower(p_ref + weight * rho)")
+            unreachable!(
+                "FrequencyDroop delegates inner evaluation to AcPower(p_ref + weight * rho)"
+            )
         }
         VscActiveControl::DcPower { p_dc_in_pu } => {
             let net_loss_term = r_tot * i2 + conv.p_loss_0_pu - p_dc_in_pu;
@@ -614,10 +616,9 @@ fn assemble_local_kkt(
         a[1][k] += layout.inv_wq * iq;
 
         let scale_i = layout.inv_wp.min(layout.inv_wq);
-        if frozen.map_or(
-            scale_i * mu_i + MCP_GAMMA * g_i > 0.0,
-            |f| f.flags.current_circle,
-        ) {
+        if frozen.map_or(scale_i * mu_i + MCP_GAMMA * g_i > 0.0, |f| {
+            f.flags.current_circle
+        }) {
             flags.current_circle = true;
             f[k] = g_i;
             a[k][0] = ip;
@@ -646,10 +647,9 @@ fn assemble_local_kkt(
         j_zs[1][1] += layout.inv_wq * xf * mu_e;
 
         let scale_e = layout.inv_wp.min(layout.inv_wq);
-        if frozen.map_or(
-            scale_e * mu_e + MCP_GAMMA * g_e > 0.0,
-            |f| f.flags.modulation_ceiling,
-        ) {
+        if frozen.map_or(scale_e * mu_e + MCP_GAMMA * g_e > 0.0, |f| {
+            f.flags.modulation_ceiling
+        }) {
             flags.modulation_ceiling = true;
             f[k] = g_e;
             a[k][0] = dg_dip;
@@ -2173,8 +2173,8 @@ mod tests {
     #[test]
     fn vsc_frequency_droop_pure_gfm_and_mixed_synchronous_island_with_soc_and_valve_limits() {
         use crate::kron_ecs::{
-            CoordMemberCase, DistributedSlackCase, DynamicNode, KronHostBuilder,
-            LocalReactiveCtrl, PinVm, StaticNode, SubstructurePolicy,
+            CoordMemberCase, DistributedSlackCase, DynamicNode, KronHostBuilder, LocalReactiveCtrl,
+            PinVm, StaticNode, SubstructurePolicy,
         };
         use crate::prelude::ecs::elements::{
             BusID, FromBus, KV, LineParams, PFCommonData, Pair, PiBranch, TargetBus, TargetPMW,
@@ -2222,14 +2222,12 @@ mod tests {
             enforce_limits: true,
             members: Vec::new(), // Zero synchronous generators!
         });
-        let mut host = KronHostBuilder::<DefaultSolver>::from_v2_case(
-            &mut case,
-            SubstructurePolicy::DualKron,
-        )
-        .unwrap()
-        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
-        .add_plugin(VscPlugin::default())
-        .build();
+        let mut host =
+            KronHostBuilder::<DefaultSolver>::from_v2_case(&mut case, SubstructurePolicy::DualKron)
+                .unwrap()
+                .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+                .add_plugin(VscPlugin::default())
+                .build();
 
         let gfm1 = host.spawn_vsc_on_bus(
             0,
@@ -2241,7 +2239,11 @@ mod tests {
                 },
                 reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.02 },
             },
-            Some(VscValveLimits::new(11.2, f64::INFINITY, VscPriority::ActiveFirst)),
+            Some(VscValveLimits::new(
+                11.2,
+                f64::INFINITY,
+                VscPriority::ActiveFirst,
+            )),
             Some(VscDcEnvelope::battery_soc(
                 10.0, 10.0, 0.5, 0.15, 0.95, 4000.0, 100.0, 0.25, 0.938, 0.938,
             )),
@@ -2256,7 +2258,11 @@ mod tests {
                 },
                 reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.01 },
             },
-            Some(VscValveLimits::new(6.0, f64::INFINITY, VscPriority::ActiveFirst)),
+            Some(VscValveLimits::new(
+                6.0,
+                f64::INFINITY,
+                VscPriority::ActiveFirst,
+            )),
             Some(VscDcEnvelope::battery_soc(
                 5.0, 5.0, 0.5, 0.15, 0.95, 2000.0, 100.0, 0.25, 0.938, 0.938,
             )),
@@ -2284,19 +2290,20 @@ mod tests {
         let sym1 = r1.symbolic_builds;
 
         // Warm SoC mutation: cap gfm1 at 2.0 pu discharge -> gfm2 automatically picks up remainder with 0 symbolic rebuilds!
-        host.world_mut()
-            .entity_mut(gfm1)
-            .insert(VscDcEnvelope {
-                p_dc_min_pu: -10.0,
-                p_dc_max_pu: 2.0,
-            });
+        host.world_mut().entity_mut(gfm1).insert(VscDcEnvelope {
+            p_dc_min_pu: -10.0,
+            p_dc_max_pu: 2.0,
+        });
         let r2 = host.solve(&opts);
         assert!(r2.converged, "warm SoC cap failed: {:?}", r2.error);
         let st1b = *host.world().entity(gfm1).get::<VscState>().unwrap();
         let st2b = *host.world().entity(gfm2).get::<VscState>().unwrap();
         assert!((st1b.p_dc_in_pu - 2.0).abs() < 1e-10);
         assert!(st2b.p_ac_inj_pu > 4.0);
-        assert_eq!(r2.symbolic_builds, sym1, "warm VscDcEnvelope edit must not rebuild KLU");
+        assert_eq!(
+            r2.symbolic_builds, sym1,
+            "warm VscDcEnvelope edit must not rebuild KLU"
+        );
 
         // 2. Mixed island: synchronous DistributedSlack generator + distant GFM behind a long high-angle line.
         let mut mixed = World::new();
@@ -2350,7 +2357,11 @@ mod tests {
                 },
                 reactive: VscReactiveControl::PccVoltage { v_set_pu: 1.0 },
             },
-            Some(VscValveLimits::new(11.2, f64::INFINITY, VscPriority::ActiveFirst)),
+            Some(VscValveLimits::new(
+                11.2,
+                f64::INFINITY,
+                VscPriority::ActiveFirst,
+            )),
             Some(VscDcEnvelope {
                 p_dc_min_pu: -10.0,
                 p_dc_max_pu: 10.0,
@@ -2415,14 +2426,12 @@ mod tests {
             members: Vec::new(),
         });
 
-        let mut host = KronHostBuilder::<DefaultSolver>::from_v2_case(
-            &mut case,
-            SubstructurePolicy::DualKron,
-        )
-        .unwrap()
-        .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
-        .add_plugin(VscPlugin::default())
-        .build();
+        let mut host =
+            KronHostBuilder::<DefaultSolver>::from_v2_case(&mut case, SubstructurePolicy::DualKron)
+                .unwrap()
+                .add_plugin(GlobalAugmentedMatrixPlugin::<DefaultSolver>::default())
+                .add_plugin(VscPlugin::default())
+                .build();
 
         let conv = || {
             let mut c = VscConverter::new(0.005, 0.06);
@@ -2537,8 +2546,7 @@ mod tests {
             p_dc_min_pu: -3.0,
             p_dc_max_pu: 3.0,
         });
-        host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm2] =
-            Complex64::new(-2.40, -1.40);
+        host.world_mut().resource_mut::<HostGrid>().s_base_pu[perm2] = Complex64::new(-2.40, -1.40);
         for (idx, (lbl, prio)) in [
             ("5a. I_max=1.60 ActFirst", VscPriority::ActiveFirst),
             ("5b. I_max=1.60 AngPres", VscPriority::AnglePreserving),
