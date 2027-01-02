@@ -8,7 +8,10 @@
 //! - [`remote_rvc`]: cross-grid remote voltage control (`RemoteRvcPlugin`).
 
 pub mod bus_components;
+pub mod delta_branch;
 pub mod gates;
+pub mod gfem_oltc;
+pub mod gfem_pst;
 pub mod meshed_pv;
 pub mod poi_rvc;
 pub mod remote_rvc;
@@ -18,7 +21,10 @@ pub mod terminal;
 pub mod vsc;
 
 pub use bus_components::*;
+pub use delta_branch::*;
 pub use gates::*;
+pub use gfem_oltc::*;
+pub use gfem_pst::*;
 pub use meshed_pv::*;
 pub use poi_rvc::*;
 pub use remote_rvc::*;
